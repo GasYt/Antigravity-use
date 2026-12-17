@@ -88,6 +88,9 @@ def test_policy_config_cache_and_invalidation(tmp_path):
     c1 = load_policy_config(cfg_path)
     c2 = load_policy_config(cfg_path)
     assert c1.protect_host_app is True
+    assert c1.visual_indicator is True
+    assert c1.ambient_hud is True
+    assert c1.auto_focus_target is True
     # 返回副本，外部修改不污染缓存
     c1.allowlist.append("mutated.exe")
     assert "mutated.exe" not in load_policy_config(cfg_path).allowlist
@@ -98,9 +101,97 @@ def test_policy_config_cache_and_invalidation(tmp_path):
     assert c2.protect_host_app is True
 
     save_policy_config(
-        PolicyConfig(visual_indicator=True, confirm_title_keywords=["Pay", "支付"]),
+        PolicyConfig(
+            visual_indicator=True,
+            ambient_hud=False,
+            auto_focus_target=False,
+            confirm_title_keywords=["Pay", "支付"],
+        ),
         path=cfg_path,
     )
     c4 = load_policy_config(cfg_path)
     assert c4.visual_indicator is True
+    assert c4.ambient_hud is False
+    assert c4.auto_focus_target is False
     assert c4.confirm_title_keywords == ["pay", "支付"]
+
+
+def test_plugin_json_valid_and_version_matches():
+    import json
+    import tomllib
+    from pathlib import Path
+    import agyuse
+
+    repo_root = Path(__file__).resolve().parent.parent
+    manifest = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert manifest["name"] == "agyuse"
+    assert manifest["version"] == agyuse.__version__
+    assert pyproject["project"]["version"] == agyuse.__version__
+
+
+def test_policy_confirm_title_hotkey_allow_validation_and_audit_rotation(monkeypatch, tmp_path):
+    from agyuse import policy as policy_mod
+
+    cfg_path = tmp_path / "policy.json"
+    audit_path = tmp_path / "audit.jsonl"
+    save_policy_config(
+        PolicyConfig(
+            confirm_mode="balanced",
+            confirm_hotkeys=["ctrl+shift+q"],
+            confirm_title_keywords=["支付", "checkout"],
+        ),
+        path=cfg_path,
+    )
+    monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
+    engine = PolicyEngine(config_path=cfg_path, audit_path=audit_path)
+
+    # 1. matches_confirm_title & matches_confirm_hotkey
+    assert engine.matches_confirm_title("Stripe Checkout Page") == "checkout"
+    assert engine.matches_confirm_title("记事本") is None
+    assert engine.matches_confirm_hotkey(["Shift", "Ctrl", "Q"]) == "ctrl+shift+q"
+    assert engine.matches_confirm_hotkey(["ctrl", "c"]) is None
+
+    # 2. validate_allow_process
+    assert engine.validate_allow_process("")[0] is False
+    assert engine.validate_allow_process("   ")[0] is False
+    assert engine.validate_allow_process("consent.exe")[0] is False
+    assert engine.validate_allow_process("antigravity.exe")[0] is False
+    assert engine.validate_allow_process("wechat.exe")[0] is True
+
+    # 3. requires_confirmation（白名单静默放行，敏感标题/热键/confirm_required 均要求确认）
+    note_win = _win("notepad.exe")
+    assert engine.requires_confirmation(note_win, "click")[0] is False
+    assert engine.requires_confirmation(note_win, "hotkey", keys=["ctrl", "shift", "q"])[0] is True
+    pay_win = WindowInfo(1002, 999, "msedge.exe", "支付宝收银台", Rect(0, 0, 800, 600), True, False, False)
+    assert engine.requires_confirmation(pay_win, "click")[0] is True
+    assert engine.requires_confirmation(_win("pwsh.exe"), "type")[0] is True
+
+    # 4. write_audit_log 超过阈值自动轮转至 audit.jsonl.1
+    monkeypatch.setattr(policy_mod, "_AUDIT_LOG_MAX_BYTES", 256)
+    audit_path.write_text("x" * 500, encoding="utf-8")
+    engine.write_audit_log("computer_act", "click", note_win, True, "allow", "ok")
+    rotated = audit_path.with_name(audit_path.name + ".1")
+    assert rotated.exists() and rotated.stat().st_size >= 500
+    assert audit_path.exists() and audit_path.stat().st_size < 500
+
+
+def test_failsafe_edge_detection_0x8001_and_virtual_screen_corner(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    fs = FailsafeMonitor(lock_path=tmp_path / "failsafe.lock")
+
+    # 1. 0x8001 短按低位（0x0001）即可触发 Esc 检测
+    fake_user32 = SimpleNamespace(GetAsyncKeyState=lambda vk: 0x0001 if vk == 0x1B else 0)
+    monkeypatch.setattr("ctypes.windll", SimpleNamespace(user32=fake_user32))
+    assert fs._is_hotkey_pressed("esc") is True
+
+    # 2. 虚拟桌面外角检测：左侧有扩展屏 [-1920, 0, 2560, 1600] 时，主屏 (0,0) 不误触，虚拟外角 (-1920,0) 离开再进入触发
+    monkeypatch.setattr("agyuse.failsafe.get_virtual_screen_rect", lambda: Rect(-1920, 0, 2560, 1600))
+    pos = {"xy": (100, 100)}
+    monkeypatch.setattr("agyuse.failsafe.get_cursor_pos", lambda: pos["xy"])
+    assert fs._is_in_corner() is False  # arm corner
+    pos["xy"] = (0, 0)
+    assert fs._is_in_corner() is False  # 主屏左上角不是虚拟桌面外角，绝不误触
+    pos["xy"] = (-1918, 2)
+    assert fs._is_in_corner() is True

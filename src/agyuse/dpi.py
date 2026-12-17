@@ -12,10 +12,14 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
-# MonitorFromPoint / DPI 查询常量
+# MonitorFromPoint / MonitorFromWindow / DPI / DisplaySettings 查询常量
 MONITOR_DEFAULTTOPRIMARY = 1
+MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+CCHDEVICENAME = 32
+CCHFORMNAME = 32
+ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
 
 _DPI_INITIALIZED = False
 
@@ -39,8 +43,150 @@ class MONITORINFOEXW(ctypes.Structure):
         ("rcMonitor", RECT),
         ("rcWork", RECT),
         ("dwFlags", wintypes.DWORD),
-        ("szDevice", wintypes.WCHAR * 32),
+        ("szDevice", wintypes.WCHAR * CCHDEVICENAME),
     ]
+
+
+class _DEVMODEW_PRINTER(ctypes.Structure):
+    _fields_ = [
+        ("dmOrientation", ctypes.c_short),
+        ("dmPaperSize", ctypes.c_short),
+        ("dmPaperLength", ctypes.c_short),
+        ("dmPaperWidth", ctypes.c_short),
+        ("dmScale", ctypes.c_short),
+        ("dmCopies", ctypes.c_short),
+        ("dmDefaultSource", ctypes.c_short),
+        ("dmPrintQuality", ctypes.c_short),
+    ]
+
+
+class _DEVMODEW_DISPLAY(ctypes.Structure):
+    _fields_ = [
+        ("dmPosition", POINT),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+    ]
+
+
+class _DEVMODEW_UNION(ctypes.Union):
+    _anonymous_ = ("_display",)
+    _fields_ = [
+        ("_printer", _DEVMODEW_PRINTER),
+        ("_display", _DEVMODEW_DISPLAY),
+    ]
+
+
+class _DEVMODEW_DISPLAYFLAGS(ctypes.Union):
+    _fields_ = [
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmNup", wintypes.DWORD),
+    ]
+
+
+class DEVMODEW(ctypes.Structure):
+    _anonymous_ = ("_u1", "_u2")
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * CCHDEVICENAME),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("_u1", _DEVMODEW_UNION),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * CCHFORMNAME),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("_u2", _DEVMODEW_DISPLAYFLAGS),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL,
+    wintypes.HMONITOR,
+    wintypes.HDC,
+    ctypes.POINTER(RECT),
+    wintypes.LPARAM,
+)
+
+
+def _configure_win32_prototypes() -> None:
+    """配置本模块调用的 Win32 ctypes 原型，避免 64 位句柄截断。"""
+    try:
+        user32 = ctypes.windll.user32
+    except Exception:
+        return
+
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+    except AttributeError:
+        pass
+    try:
+        user32.SetProcessDPIAware.argtypes = []
+        user32.SetProcessDPIAware.restype = wintypes.BOOL
+    except AttributeError:
+        pass
+
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC,
+        ctypes.POINTER(RECT),
+        MONITORENUMPROC,
+        wintypes.LPARAM,
+    ]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    user32.EnumDisplaySettingsW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(DEVMODEW),
+    ]
+    user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+    user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+
+    try:
+        shcore = ctypes.windll.shcore
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        shcore.GetDpiForMonitor.argtypes = [
+            wintypes.HMONITOR,
+            ctypes.c_int,
+            ctypes.POINTER(wintypes.UINT),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        shcore.GetDpiForMonitor.restype = ctypes.c_long
+    except Exception:
+        pass
+
+
+_configure_win32_prototypes()
 
 
 @dataclass(frozen=True)
@@ -66,7 +212,7 @@ class Rect:
 
 @dataclass(frozen=True)
 class MonitorInfo:
-    """单个物理显示器的元数据与 DPI 信息。"""
+    """单个物理显示器的元数据、刷新率与 DPI 信息。"""
 
     id: int
     device: str
@@ -75,6 +221,8 @@ class MonitorInfo:
     work_area: Rect
     dpi_x: int
     dpi_y: int
+    refresh_hz: int = 60
+    device_name: str = ""
 
     @property
     def scale(self) -> float:
@@ -90,6 +238,7 @@ class MonitorInfo:
             "resolution": [self.physical_rect.width, self.physical_rect.height],
             "dpi": [self.dpi_x, self.dpi_y],
             "scale": self.scale,
+            "refresh_hz": self.refresh_hz,
         }
 
 
@@ -134,8 +283,26 @@ def get_virtual_screen_rect() -> Rect:
     return Rect(vx, vy, vx + vw, vy + vh)
 
 
+def _query_refresh_hz(device_name: str) -> int:
+    """读取指定显示器当前刷新率（Hz），异常或 <=1 时回退 60。"""
+    if not device_name:
+        return 60
+    try:
+        devmode = DEVMODEW()
+        devmode.dmSize = ctypes.sizeof(DEVMODEW)
+        if ctypes.windll.user32.EnumDisplaySettingsW(
+            device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(devmode)
+        ):
+            hz = int(devmode.dmDisplayFrequency)
+            if hz > 1:
+                return hz
+    except Exception:
+        pass
+    return 60
+
+
 def list_monitors() -> list[MonitorInfo]:
-    """枚举当前系统所有显示器及其物理分辨率与有效 DPI。"""
+    """枚举当前系统所有显示器及其物理分辨率、刷新率与有效 DPI。"""
     enable_dpi_awareness()
     user32 = ctypes.windll.user32
     try:
@@ -144,13 +311,6 @@ def list_monitors() -> list[MonitorInfo]:
         shcore = None
 
     monitors: list[MonitorInfo] = []
-    MonitorEnumProc = ctypes.WINFUNCTYPE(
-        wintypes.BOOL,
-        wintypes.HMONITOR,
-        wintypes.HDC,
-        ctypes.POINTER(RECT),
-        wintypes.LPARAM,
-    )
 
     def _callback(hmon, _hdc, _lprc, _lparam) -> bool:
         info = MONITORINFOEXW()
@@ -171,11 +331,13 @@ def list_monitors() -> list[MonitorInfo]:
             except Exception:
                 pass
 
+        dev_name = str(info.szDevice or "")
+        refresh_hz = _query_refresh_hz(dev_name)
         idx = len(monitors)
         monitors.append(
             MonitorInfo(
                 id=idx,
-                device=info.szDevice,
+                device=dev_name,
                 is_primary=bool(info.dwFlags & 1),
                 physical_rect=Rect(
                     info.rcMonitor.left,
@@ -191,11 +353,13 @@ def list_monitors() -> list[MonitorInfo]:
                 ),
                 dpi_x=int(dpi_x.value),
                 dpi_y=int(dpi_y.value),
+                refresh_hz=refresh_hz,
+                device_name=dev_name,
             )
         )
         return True
 
-    cb = MonitorEnumProc(_callback)
+    cb = MONITORENUMPROC(_callback)
     user32.EnumDisplayMonitors(None, None, cb, 0)
     return monitors
 
@@ -209,7 +373,78 @@ def get_primary_monitor() -> MonitorInfo:
     if mons:
         return mons[0]
     vr = get_virtual_screen_rect()
-    return MonitorInfo(0, "PRIMARY", True, vr, vr, 96, 96)
+    return MonitorInfo(0, "PRIMARY", True, vr, vr, 96, 96, 60, "PRIMARY")
+
+
+def _point_to_rect_dist_sq(px: int, py: int, rect: Rect) -> int:
+    max_x = max(rect.left, rect.right - 1)
+    max_y = max(rect.top, rect.bottom - 1)
+    dx = rect.left - px if px < rect.left else (px - max_x if px > max_x else 0)
+    dy = rect.top - py if py < rect.top else (py - max_y if py > max_y else 0)
+    return dx * dx + dy * dy
+
+
+def get_monitor_for_point(
+    px: int,
+    py: int,
+    monitors: list[MonitorInfo] | None = None,
+) -> MonitorInfo:
+    """按物理坐标返回所在显示器（支持负坐标多屏）；越界时返回距离最近的显示器。"""
+    mons = list_monitors() if monitors is None else list(monitors)
+    if not mons:
+        return get_primary_monitor()
+
+    ipx, ipy = int(px), int(py)
+    for m in mons:
+        r = m.physical_rect
+        if r.left <= ipx < r.right and r.top <= ipy < r.bottom:
+            return m
+
+    return min(mons, key=lambda m: _point_to_rect_dist_sq(ipx, ipy, m.physical_rect))
+
+
+def get_monitor_for_hwnd(
+    hwnd: int,
+    monitors: list[MonitorInfo] | None = None,
+) -> MonitorInfo:
+    """按窗口矩形中心点（或 MonitorFromWindow）返回目标窗口所在显示器。"""
+    enable_dpi_awareness()
+    mons = list_monitors() if monitors is None else list(monitors)
+    if not mons:
+        return get_primary_monitor()
+
+    if isinstance(hwnd, int) and hwnd > 0:
+        user32 = ctypes.windll.user32
+        try:
+            if user32.IsWindow(hwnd):
+                rc = RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    w = int(rc.right - rc.left)
+                    h = int(rc.bottom - rc.top)
+                    if w > 0 and h > 0 and rc.left > -30000 and rc.top > -30000:
+                        cx = (int(rc.left) + int(rc.right)) // 2
+                        cy = (int(rc.top) + int(rc.bottom)) // 2
+                        return get_monitor_for_point(cx, cy, mons)
+
+                hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                if hmon:
+                    minfo = MONITORINFOEXW()
+                    minfo.cbSize = ctypes.sizeof(MONITORINFOEXW)
+                    if user32.GetMonitorInfoW(hmon, ctypes.byref(minfo)):
+                        dev_name = str(minfo.szDevice or "")
+                        for m in mons:
+                            if dev_name and (m.device_name == dev_name or m.device == dev_name):
+                                return m
+                        cx = (int(minfo.rcMonitor.left) + int(minfo.rcMonitor.right)) // 2
+                        cy = (int(minfo.rcMonitor.top) + int(minfo.rcMonitor.bottom)) // 2
+                        return get_monitor_for_point(cx, cy, mons)
+        except Exception:
+            pass
+
+    for m in mons:
+        if m.is_primary:
+            return m
+    return mons[0]
 
 
 def get_cursor_pos() -> tuple[int, int]:

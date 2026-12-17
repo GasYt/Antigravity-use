@@ -1,5 +1,49 @@
 # 更新日志 (Changelog)
 
+## [v0.5.0] - 2026-12-18
+
+### 极致省上下文与毫秒级提速（借鉴 Gemini & Claude Computer Use 最新实践）
+- **增量 UIA 差分观测（`diff=True`）**（`observer.py`, `server.py`）：
+  - 连续观测同一目标窗口时自动对比上次快照，无变化直接返回 `unchanged (N nodes)`（<30 字符），有变化仅输出 `+新增 / ~变更 / -移除` 差分行；连续 5 轮同窗操作 UIA 字符累计再降 **70%+**（较 v0.2.0 原始 JSON 累计降幅 **94%+**）。
+- **极简动作回执 & MCP Schema/规则瘦身**（`executor.py`, `server.py`, `rules/AGENTS.md`）：
+  - `computer_act` / `computer_batch` 成功时仅返回超短紧凑 JSON（`separators=(",",":")`，单批回执 `< 60 chars`）；进一步压缩 `server.py` 工具描述与 `rules/AGENTS.md` 常驻提示词。
+- **毫秒级控制提速**（`input_win32.py`, `executor.py`, `uia.py`）：
+  - `click_physical` 与 `scroll_physical` 合并定位与动作单批 `SendInput`（消除固定空等），`send_unicode_text` 单批扩容至 256 事件，`send_hotkey` 与批处理步间等待压至 `5ms`；
+  - `uia.py` 跨进程 COM 提前短路：纯容器跳过 `Name`/`AutomationId`/`IsEnabled`/`ValuePattern` 等高开销读取，仅值控件查询 `ValuePattern`/`IsPassword`，显著加速 `computer_observe`。
+- **原生刷新率虚拟小鼠标与常驻 HUD 升级**（`visual_indicator.py`, `overlay_hud.py`, `dpi.py`, `executor.py`, `observer.py`）：
+  - 基于 `PeekMessageW` + `dwmapi.DwmFlush()`（不可用时按显示器真实 `refresh_hz` 回退）的原生帧率动画引擎，支持 `easeOutCubic` 滑行、差异化点击波纹、拖拽/滑屏实时跟随与全动作脱敏微标签；
+  - 虚拟小鼠标与极光 HUD 统一为常驻 `SW_HIDE` 单线程复用，消除销毁竞态与冷启动阻塞；支持多屏混合 DPI、4 象限边缘翻转及 `WDA_EXCLUDEFROMCAPTURE` 截屏防自污染兜底。
+- **全量安全护栏、Hooks 与工程收口**（`policy.py`, `pre_tool_use.py`, `uia.py`, `background_win32.py`, `input_win32.py`, `failsafe.py`, `tests/`）：
+  - 接入敏感标题关键词与高危热键拦截、`balanced` 确认策略、审计日志零明文密码与 10MB 轮转、64 位 Win32 ctypes 原型、UIA STA 强超时与根窗口防穿窗校验、现代框架跳过 `PostMessage` 假成功、剪贴板富文本保护及密码框黑框遮罩；
+  - 修复 `PreToolUse` 对 `release_hud` 与后台无焦点模式的误拦截；同步 `pyproject.toml`/`uv.lock`/`SKILL.md`/`README`，全仓补齐至 76 项单元测试全部通过。
+
+## [v0.4.0] - 2026-12-17
+
+### 新增与优化
+- **Google AI Studio Computer Use 能力对齐（桌面 + 手机投屏/模拟器）**（`input_win32.py`, `background_win32.py`, `executor.py`, `server.py`）：
+  - **原子文本输入（`type` / `type_text_at`）**：新增可选 `(x, y)` 定位点击、`clear_before_typing`（原子全选清空）与 `press_enter`（输入后回车），单次调用替代 3–4 轮往返（前后台均支持）；
+  - **移动端/投屏高频手势与导航**：新增 `long_press` / `long_press_at`（默认 650ms 长按）、`swipe`（缓动插值滑屏，支持终点坐标或 `direction` + `magnitude`）、`scroll` 方向幅度模式（`direction` + `magnitude`，含水平滚轮）及 `go_back` / `go_forward` 导航动作；
+  - **结构化 `safety_decision` 协议**：策略拦截返回统一携带 `safety_decision`（`blocked` / `require_confirmation`）与 `tier`，支持显式 `safety_acknowledgement=true` 仅对 `require_confirmation` 放行并写入审计日志（绝不绕过 `blocked` 硬阻断）。
+- **Antigravity 专属四色极光柔雾、深空黑曜石毛玻璃 HUD 与克制光标光斑**（`overlay_hud.py`, `visual_indicator.py`, `config.py`）：
+  - `DesktopOverlayHUD` 升级为 `75~95px` 自适应极简四色极光柔雾（Google 蓝 `#4285F4` → 星云紫 `#8B5CF6` → 暖金琥珀 `#F59E0B` → 翡翠青绿 `#34A853`，峰值 `alpha=84/255` 平滑高斯衰减至 `0`）+ 深空黑曜石毛玻璃顶部 HUD（`1.5px` 极光流光细描边 + 红黄绿三点 + `AGYUse 正在控制 · Esc 退出`），支持 `exclude_from_capture` 抓拍开关；
+  - `visual_indicator` 默认开启（`true`），升级为 `UpdateLayeredWindow` Premultiplied BGRA 蓝紫金克制径向光标光斑（半径 `26px`）。
+
+## [v0.3.0] - 2026-12-17
+
+### 新增与优化
+- **上下文极限瘦身（单次观测体积下降 75%+）**（`uia.py`, `observer.py`, `executor.py`, `server.py`, `rules/AGENTS.md`）：
+  - `computer_observe` 默认开启 `compact=true`，以极简单行 DSL（如 `e1 Button "保存" [420,880] #focused`）替代冗余 JSON，默认 `max_uia_nodes` 降至 `50`；
+  - 默认截图降为 `960px` / JPEG quality 72，默认 `auto_screenshot_on_sparse_uia=false`（仅显式请求或 UIA 节点为 0 时附带截图）；
+  - `computer_act` / `computer_batch` 返回精简结果，去除重复的静态显示器与窗口元数据；精简 `rules/AGENTS.md` 与工具 docstring。
+- **后台/被遮挡窗口感知与无焦点操控**（`background_win32.py`, `observer.py`, `executor.py`, `config.py`）：
+  - `computer_observe(target="hwnd:N" / "process:app.exe")` 优先使用 Win32 `PrintWindow` 抓取被遮挡窗口画面；
+  - `computer_act` / `computer_batch` 支持 `background_mode="auto"`（UIA Pattern / `PostMessage` 无焦点操作），并在不支持后台交互且 `auto_focus_target=true` 时平滑置前白名单窗口，消除用户切回聊天窗口导致的误报漂移中断。
+- **按需局部原图高清裁剪与内存缓冲释放**（`observer.py`, `server.py`，借鉴 OpenAI Codex / Skydive `@oai/sky`）：
+  - `computer_observe` 新增 `crop_box: [x1, y1, x2, y2]`（`norm_1000`），仅截取密集 UI 局部物理原图（不拉伸、更省视觉 Token），并在抓屏编码后显式 `img.close()` 释放 Pillow 图像缓冲防长会话内存上涨。
+- **桌面极光羽化氛围光与顶部毛玻璃微胶囊 HUD**（`overlay_hud.py`, `config.py`, `executor.py`, `server.py`）：
+  - 重构 `DesktopOverlayHUD` 为 Pillow 32-bit Premultiplied BGRA + Win32 `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_ALPHA)`，呈现极淡无硬边高斯羽化氛围光（最大不透明度 ~33%）与 2x 超采样毛玻璃微胶囊；
+  - 新增 `computer_policy(op="release_hud")` 显式释放防残留，执行异常/策略拦截或 Failsafe 触发时立即自动收起 HUD。
+
 ## [v0.2.0] - 2026-12-17
 
 ### 新增与优化

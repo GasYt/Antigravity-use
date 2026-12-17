@@ -2,20 +2,29 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>AGYUse</h1>
   <p><strong>原生 Google Antigravity Windows 桌面 Computer Use 插件</strong></p>
-  <p>UIA Tree-first + 按需视觉双模态 · 150%+ 高 DPI 一等映射 · 中文 IME 三级无损输入 · 四层可配置安全护栏</p>
+  <p>增量 UIA 差分（多轮省 94%+ 上下文）· 毫秒级批处理 · 后台无焦点操控 · Google/Claude Computer Use 对齐 · Antigravity 极光 HUD</p>
 
   <p>
     <a href="https://github.com/GasYt/AGY-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/AGY-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
   </p>
 
   <p>
-    <strong>简体中文</strong> | <a href="README_EN.md">English</a>
+    <strong>简体中文</strong> | <a href="README_EN.md">English</a> · <em>更多语言正在同步中</em>
+  </p>
+
+  <p>
+    <img src="assets/hud-preview.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="420" />
   </p>
 </div>
+
+> [!NOTE]
+> - **平台支持**：当前版本仅完成 **Windows 10/11** 平台开发，**Linux** 与 **macOS** 适配版本正在开发中，即将推出。
+> - **多语言支持**：当前暂时仅提供 **简体中文** 与 **English**，更多语言正在同步中。
 
 ---
 
@@ -25,11 +34,11 @@
 
 | 能力维度 | 传统截图型 GUI 工具 | AGYUse |
 | :--- | :--- | :--- |
-| **桌面感知模式** | 每次都全屏截图，Token 消耗大、文字识别易误判 | **UIA Tree-first + 按需内联截图**（支持 SoM `e1, e2...` 编号与自动密码脱敏） |
-| **高 DPI 缩放（150%/200%）** | 常出现逻辑/物理像素混用导致的点击偏位 | 启动即锁定 `PER_MONITOR_AWARE_V2`，全链路 **`norm_1000` 统一坐标系** |
-| **中文输入法（微软拼音）** | 直接模拟按键常漏字、吞字或变成英文拼音字母 | **三级降级**：UIA `ValuePattern` → `KEYEVENTF_UNICODE` → 原子剪贴板恢复 |
-| **动作延迟** | 一动一截、每步多轮模型往返 | **`computer_batch` 单次最多 12 步原子执行**，末步统一返回最新观测 |
-| **安全护栏** | 缺少进程边界或容易自我批准确认按钮 | **四层可控护栏**：物理 `Esc` Failsafe、进程分级、宿主保护与 `PreToolUse` 钩子 |
+| **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA DSL（实测瘦身 79%+）+ 按需 `crop_box` 局部高清裁剪**（默认不附带隐式大图） |
+| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **`PrintWindow` 后台抓屏 + UIA Pattern / `PostMessage` 无焦点操控**，必要时平滑聚焦白名单窗口 |
+| **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Google Computer Use**：原子 `type_text_at`（`clear_before_typing`/`press_enter`）、`long_press`、`swipe`、`go_back`/`go_forward` |
+| **高 DPI 与中文输入** | 150%+ 缩放点击偏位，微软拼音漏字串码 | `PER_MONITOR_AWARE_V2` + `norm_1000` 坐标系；**UIA `ValuePattern` → `KEYEVENTF_UNICODE` → 剪贴板无损恢复** |
+| **视觉反馈与安全护栏** | 无状态感知或硬阻断缺乏协议 | **Antigravity 四色极光柔雾 + 深空黑曜石毛玻璃 HUD + 原生刷新率（VSync）虚拟小鼠标与动作微标签**；物理 `Esc` Failsafe + 敏感标题/热键 + `safety_decision` 确认协议 |
 
 ---
 
@@ -85,11 +94,11 @@ cd AGY-use
 
 | 工具 | 职责 | 关键参数 |
 | :--- | :--- | :--- |
-| **`computer_observe`** | 采集精简 UIA 树并按需内联回传压缩截图，签发 30s `observation_id` 租约 | `target`, `include_uia`, `include_screenshot`, `annotate_uia` |
-| **`computer_act`** | 执行单步点击、双击、右键、拖拽、滚动、文本输入、按键或窗口置前 | `observation_id`, `action`, `ref_id` 或 `(x, y)`, `input_method` |
-| **`computer_batch`** | 顺序执行最多 12 步动作，遇安全拦截立即中止，末步统一观测 | `observation_id`, `steps[]`, `observe_after`, `include_screenshot` |
-| **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放）与可见顶层窗口 | `include_minimized`, `process_filter` |
-| **`computer_policy`** | 查询与管理白名单、宿主保护开关、确认层级与 Failsafe 急停解锁 | `op`, `process_name`, `enabled`, `confirm_mode`, `failsafe_hotkey` |
+| **`computer_observe`** | 采集增量差分紧凑 UIA DSL（多轮省 94%+ 上下文）并按需 `PrintWindow` / `crop_box` 局部高清截屏 | `target`, `compact`, `diff`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
+| **`computer_act`** | 单步受控交互：原子输入（`type_text_at` 含 `clear_before_typing`/`press_enter`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、后台无焦点与 `safety_decision` | `observation_id`, `action`, `ref_id` 或 `(x, y)`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | 顺序执行最多 12 步动作，遇安全拦截立即中止，末步统一返回增量差分观测 | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放、刷新率）与可见顶层窗口 | `include_minimized`, `process_filter` |
+| **`computer_policy`** | 13 项策略与覆盖层管理：白名单（`allow_process`/`remove_process`）、宿主保护、确认模式/标题关键词、虚拟小鼠标与 HUD（含免确认 `release_hud`）、自动聚焦、Failsafe 热键与解锁 | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
 
 ---
 
@@ -99,15 +108,27 @@ cd AGY-use
 
 ```json
 {
-  "allowlist": ["notepad.exe", "calc.exe", "mspaint.exe", "explorer.exe", "msedge.exe", "chrome.exe"],
-  "confirm_required": ["pwsh.exe", "powershell.exe", "cmd.exe", "wt.exe", "code.exe", "regedit.exe"],
+  "allowlist": [
+    "notepad.exe", "calc.exe", "mspaint.exe", "explorer.exe",
+    "msedge.exe", "chrome.exe", "firefox.exe",
+    "winword.exe", "excel.exe", "powerpnt.exe"
+  ],
+  "confirm_required": [
+    "pwsh.exe", "powershell.exe", "cmd.exe", "wt.exe", "windowsterminal.exe",
+    "code.exe", "cursor.exe", "devenv.exe",
+    "regedit.exe", "taskmgr.exe", "mmc.exe", "control.exe", "systemsettings.exe"
+  ],
   "host_processes": ["antigravity.exe"],
   "protect_host_app": true,
   "auto_approve_confirm_tier": false,
   "confirm_mode": "balanced",
   "confirm_hotkeys": [],
   "confirm_title_keywords": ["支付", "收银台", "付款", "checkout", "payment", "billing", "2fa", "两步验证", "双因素", "授权登录"],
-  "visual_indicator": false,
+  "visual_indicator": true,
+  "ambient_hud": true,
+  "cursor_smooth_move": true,
+  "cursor_idle_sec": 2.0,
+  "auto_focus_target": true,
   "failsafe_hotkey": "esc",
   "failsafe_corner": true
 }

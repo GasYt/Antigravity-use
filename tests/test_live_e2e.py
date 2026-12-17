@@ -22,15 +22,17 @@ pytestmark = pytest.mark.skipif(
 def test_live_dpi_cursor_alignment():
     enable_dpi_awareness()
     mon = get_primary_monitor()
-    assert mon.physical_rect.width == 2560
-    assert mon.physical_rect.height == 1600
-    assert mon.dpi_x == 144
+    assert mon.physical_rect.width >= 800
+    assert mon.physical_rect.height >= 600
+    assert mon.dpi_x >= 96
 
-    move_physical(1280, 800)
+    target_x = mon.physical_rect.left + mon.physical_rect.width // 2
+    target_y = mon.physical_rect.top + mon.physical_rect.height // 2
+    move_physical(target_x, target_y)
     time.sleep(0.05)
     cx, cy = get_cursor_pos()
-    assert abs(cx - 1280) <= 1
-    assert abs(cy - 800) <= 1
+    assert abs(cx - target_x) <= 2
+    assert abs(cy - target_y) <= 2
 
 
 def test_live_notepad_batch_chinese_and_screenshot(tmp_path):

@@ -6,6 +6,7 @@ import ctypes
 import threading
 import time
 from ctypes import wintypes
+from typing import Callable
 
 from agyuse.dpi import enable_dpi_awareness, get_virtual_screen_rect, physical_to_sendinput_abs
 from agyuse.failsafe import FailsafeMonitor
@@ -132,6 +133,8 @@ VK_MAP: dict[str, int] = {
     "rctrl": 0xA3,
     "lalt": 0xA4,
     "ralt": 0xA5,
+    "browser_back": 0xA6,
+    "browser_forward": 0xA7,
 }
 
 EXTENDED_VKS: frozenset[int] = frozenset(
@@ -160,6 +163,12 @@ def _configure_win32_prototypes() -> None:
     user32.GetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
     user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.GetClipboardSequenceNumber.argtypes = []
+    user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+    user32.VkKeyScanW.restype = ctypes.c_short
 
     kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
     kernel32.GlobalAlloc.restype = ctypes.c_void_p
@@ -178,19 +187,42 @@ def _send_inputs(events: list[INPUT]) -> int:
     if not events:
         return 0
     arr = (INPUT * len(events))(*events)
-    return int(ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)))
+    sent = int(ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT)))
+    if sent < len(events):
+        raise RuntimeError(
+            f"SendInput 仅注入 {sent}/{len(events)} 条事件（可能受 UIPI 提权隔离或系统策略拦截）。"
+        )
+    return sent
+
+
+def resolve_vk_with_modifiers(key_name: str) -> tuple[int, list[int]]:
+    """将友好键名或单字符解析为 (Win32 虚拟键码, 隐式修饰键列表)。"""
+    raw = (key_name or "").strip()
+    k = raw.lower()
+    if k in VK_MAP:
+        return VK_MAP[k], []
+    if len(raw) == 1:
+        ch = raw.lower() if (raw.isascii() and raw.isalpha()) else raw
+        scan = int(ctypes.windll.user32.VkKeyScanW(ch))
+        if scan != -1:
+            vk = scan & 0xFF
+            shift_state = (scan >> 8) & 0xFF
+            if vk != 0xFF:
+                mods: list[int] = []
+                if shift_state & 0x01:
+                    mods.append(0x10)  # VK_SHIFT
+                if shift_state & 0x02:
+                    mods.append(0x11)  # VK_CONTROL
+                if shift_state & 0x04:
+                    mods.append(0x12)  # VK_MENU (Alt)
+                return vk, mods
+    raise ValueError(f"未知按键名称: {key_name!r}")
 
 
 def resolve_vk(key_name: str) -> int:
-    """将友好键名或单字符解析为 Win32 虚拟键码。"""
-    k = (key_name or "").strip().lower()
-    if k in VK_MAP:
-        return VK_MAP[k]
-    if len(k) == 1:
-        vk = ctypes.windll.user32.VkKeyScanW(ord(k)) & 0xFF
-        if vk != 0xFF:
-            return vk
-    raise ValueError(f"未知按键名称: {key_name!r}")
+    """将友好键名或单字符解析为 Win32 虚拟键码（向后兼容接口）。"""
+    vk, _mods = resolve_vk_with_modifiers(key_name)
+    return vk
 
 
 def release_all_inputs() -> None:
@@ -201,7 +233,10 @@ def release_all_inputs() -> None:
         events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags)))
     for mflag in (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP):
         events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=mflag)))
-    _send_inputs(events)
+    try:
+        _send_inputs(events)
+    except RuntimeError:
+        pass
 
 
 def move_physical(px: int, py: int) -> None:
@@ -221,7 +256,79 @@ def move_physical(px: int, py: int) -> None:
 
 
 def click_physical(px: int, py: int, button: str = "left", clicks: int = 1) -> None:
-    """在指定物理像素坐标执行单/双击。"""
+    """在指定物理像素坐标执行单/双击（合并定位与点击 SendInput 批次以压缩延迟）。"""
+    enable_dpi_awareness()
+    vr = get_virtual_screen_rect()
+    ax, ay = physical_to_sendinput_abs(px, py, vr)
+    if button == "right":
+        down, up = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+    elif button == "middle":
+        down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+    else:
+        down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+    move_ev = INPUT(
+        type=INPUT_MOUSE,
+        mi=MOUSEINPUT(
+            dx=ax,
+            dy=ay,
+            dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        ),
+    )
+    n_clicks = max(1, clicks)
+    _send_inputs(
+        [
+            move_ev,
+            INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down)),
+            INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
+        ]
+    )
+    for _ in range(1, n_clicks):
+        time.sleep(0.015)
+        _send_inputs(
+            [
+                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down)),
+                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
+            ]
+        )
+
+
+def drag_physical(
+    sx: int,
+    sy: int,
+    ex: int,
+    ey: int,
+    steps: int = 10,
+    on_step: Callable[[int, int], None] | None = None,
+) -> None:
+    """从物理起点平滑拖拽到物理终点。"""
+    n_steps = max(2, int(steps))
+    move_physical(sx, sy)
+    time.sleep(0.005)
+    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))])
+    try:
+        for i in range(1, n_steps + 1):
+            ix = round(sx + (ex - sx) * (i / n_steps))
+            iy = round(sy + (ey - sy) * (i / n_steps))
+            move_physical(ix, iy)
+            if on_step is not None:
+                try:
+                    on_step(ix, iy)
+                except Exception:
+                    pass
+            time.sleep(0.004)
+    finally:
+        _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
+
+
+def long_press_physical(
+    px: int,
+    py: int,
+    duration_ms: int = 650,
+    button: str = "left",
+) -> None:
+    """在指定物理坐标执行长按（适配移动端投屏/触控菜单与长按拖拽）。"""
+    ms = max(150, min(5000, int(duration_ms)))
     move_physical(px, py)
     time.sleep(0.015)
     if button == "right":
@@ -230,36 +337,61 @@ def click_physical(px: int, py: int, button: str = "left", clicks: int = 1) -> N
         down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
     else:
         down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
-
-    for idx in range(max(1, clicks)):
-        _send_inputs(
-            [
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down)),
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
-            ]
-        )
-        if idx + 1 < clicks:
-            time.sleep(0.04)
+    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down))])
+    try:
+        time.sleep(ms / 1000.0)
+    finally:
+        _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up))])
 
 
-def drag_physical(sx: int, sy: int, ex: int, ey: int, steps: int = 10) -> None:
-    """从物理起点平滑拖拽到物理终点。"""
+def swipe_physical(
+    sx: int,
+    sy: int,
+    ex: int,
+    ey: int,
+    duration_ms: int = 280,
+    steps: int = 16,
+    on_step: Callable[[int, int], None] | None = None,
+) -> None:
+    """平滑缓动滑屏手势（适配 scrcpy/Android 模拟器与触控列表滚动）。"""
+    ms = max(80, min(3000, int(duration_ms)))
+    n_steps = max(6, min(40, int(steps)))
+    step_delay = (ms / 1000.0) / n_steps
     move_physical(sx, sy)
-    time.sleep(0.02)
+    time.sleep(0.015)
     _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))])
-    for i in range(1, max(2, steps) + 1):
-        ix = round(sx + (ex - sx) * (i / steps))
-        iy = round(sy + (ey - sy) * (i / steps))
-        move_physical(ix, iy)
-        time.sleep(0.01)
-    _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
+    try:
+        for i in range(1, n_steps + 1):
+            t = i / n_steps
+            ease = 3.0 * t * t - 2.0 * t * t * t
+            ix = round(sx + (ex - sx) * ease)
+            iy = round(sy + (ey - sy) * ease)
+            move_physical(ix, iy)
+            if on_step is not None:
+                try:
+                    on_step(ix, iy)
+                except Exception:
+                    pass
+            time.sleep(step_delay)
+    finally:
+        _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
 
 
 def scroll_physical(px: int, py: int, dy: int = 0, dx: int = 0) -> None:
-    """在指定物理坐标位置执行垂直/水平滚轮滚动（单位：notch 刻度，正数向上/向右）。"""
-    move_physical(px, py)
-    time.sleep(0.01)
-    events: list[INPUT] = []
+    """在指定物理坐标位置执行垂直/水平滚轮滚动（合并移动与滚轮单批 SendInput）。"""
+    enable_dpi_awareness()
+    vr = get_virtual_screen_rect()
+    ax, ay = physical_to_sendinput_abs(px, py, vr)
+    events: list[INPUT] = [
+        INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(
+                dx=ax,
+                dy=ay,
+                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            ),
+        )
+    ]
     if dy != 0:
         events.append(
             INPUT(
@@ -280,8 +412,16 @@ def scroll_physical(px: int, py: int, dy: int = 0, dx: int = 0) -> None:
 
 
 def send_hotkey(keys: list[str], failsafe: FailsafeMonitor | None = None) -> None:
-    """按顺序按下并逆序释放组合键（支持单键或快捷键）。"""
-    vks = [resolve_vk(k) for k in keys if k and k.strip()]
+    """按顺序按下并逆序释放组合键（支持单键、快捷键及隐式修饰键符号）。"""
+    vks: list[int] = []
+    for k in keys:
+        if not k or not k.strip():
+            continue
+        vk, mods = resolve_vk_with_modifiers(k)
+        for m in mods:
+            if m not in vks:
+                vks.append(m)
+        vks.append(vk)
     if not vks:
         return
 
@@ -304,7 +444,7 @@ def send_hotkey(keys: list[str], failsafe: FailsafeMonitor | None = None) -> Non
             for vk in reversed(vks)
         ]
         _send_inputs(downs)
-        time.sleep(0.02)
+        time.sleep(0.005)
         _send_inputs(ups)
 
     if 0x1B in vks and failsafe is not None:
@@ -336,13 +476,13 @@ def send_unicode_text(text: str) -> None:
                 ),
             )
         )
-    # 分批注入避免长文本单次队列溢出
-    chunk = 64
+    # 增大单批 SendInput 大小减少内核切换与批间延迟
+    chunk = 256
     total = len(events)
     for offset in range(0, total, chunk):
         _send_inputs(events[offset : offset + chunk])
         if offset + chunk < total:
-            time.sleep(0.005)
+            time.sleep(0.002)
 
 
 def _open_clipboard_with_retry(retries: int = 5, delay_sec: float = 0.015) -> bool:
@@ -404,32 +544,48 @@ def _set_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
+_NON_TEXT_STANDARD_FORMATS: tuple[int, ...] = (2, 3, 8, 14, 15, 17)
+_NON_TEXT_REGISTERED_NAMES: tuple[str, ...] = ("HTML Format", "Rich Text Format", "PNG")
+
+
 def _clipboard_has_non_text_data() -> bool:
-    """检测剪贴板是否包含图片或文件等非纯文本格式，防止长文本粘贴覆盖用户数据。"""
+    """检测剪贴板是否包含任何非纯文本格式（图片/文件/HTML/RTF 等），即使同时存在纯文本也返回 True。"""
     user32 = ctypes.windll.user32
-    has_text = bool(user32.IsClipboardFormatAvailable(CF_UNICODETEXT))
-    # CF_BITMAP=2, CF_DIB=8, CF_HDROP=15
-    has_non_text = any(
-        bool(user32.IsClipboardFormatAvailable(fmt)) for fmt in (2, 8, 15)
-    )
-    return has_non_text and not has_text
+    for fmt in _NON_TEXT_STANDARD_FORMATS:
+        if bool(user32.IsClipboardFormatAvailable(fmt)):
+            return True
+    for name in _NON_TEXT_REGISTERED_NAMES:
+        try:
+            fmt_id = int(user32.RegisterClipboardFormatW(name))
+            if fmt_id and bool(user32.IsClipboardFormatAvailable(fmt_id)):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def paste_text_with_restore(text: str) -> bool:
-    """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、Ctrl+V 并恢复原剪贴板。"""
+    """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、Ctrl+V 并校验序列号后安全恢复原剪贴板。"""
+    user32 = ctypes.windll.user32
     with _CLIPBOARD_LOCK:
         backup = _get_clipboard_text()
         if not _set_clipboard_text(text):
             return False
+        seq_after_set = int(user32.GetClipboardSequenceNumber())
         try:
             release_all_inputs()
             time.sleep(0.015)
             send_hotkey(["ctrl", "v"])
-            time.sleep(0.09)
+            time.sleep(0.15)
             return True
         finally:
             if backup is not None:
-                _set_clipboard_text(backup)
+                try:
+                    seq_now = int(user32.GetClipboardSequenceNumber())
+                except Exception:
+                    seq_now = seq_after_set
+                if seq_now == seq_after_set:
+                    _set_clipboard_text(backup)
 
 
 def type_text(

@@ -39,6 +39,8 @@ $ItemsToCopy = @(
     "uv.lock",
     "README.md",
     "README_EN.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
     "LICENSE",
     "assets",
     "hooks",
@@ -60,12 +62,6 @@ foreach ($Item in $ItemsToCopy) {
 
 # 清理可能残留的缓存目录
 Get-ChildItem -Path $TargetDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-
-# 若 site-packages 中已安装 agyuse 包，直接同步最新源码以支持热更新
-$SitePkgAgyuse = Join-Path $TargetDir ".venv\Lib\site-packages\agyuse"
-if (Test-Path $SitePkgAgyuse) {
-    Copy-Item -Path (Join-Path $RepoRoot "src\agyuse\*") -Destination $SitePkgAgyuse -Recurse -Force
-}
 
 $VenvPython = Join-Path $TargetDir ".venv\Scripts\python.exe"
 if (-not $SkipSync) {

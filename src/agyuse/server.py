@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -20,31 +21,42 @@ from agyuse.config import (  # noqa: E402
     load_policy_config,
     save_policy_config,
 )
-from agyuse.dpi import list_monitors, rect_to_norm  # noqa: E402
+from agyuse.dpi import get_monitor_for_hwnd, list_monitors, rect_to_norm  # noqa: E402
 from agyuse.executor import ActionExecutor, ActionRequest  # noqa: E402
 from agyuse.failsafe import FailsafeMonitor  # noqa: E402
 from agyuse.input_win32 import release_all_inputs  # noqa: E402
 from agyuse.observer import ObservationStore, Observer  # noqa: E402
+from agyuse.overlay_hud import DesktopOverlayHUD  # noqa: E402
 from agyuse.policy import PolicyEngine, list_top_windows  # noqa: E402
+from agyuse.visual_indicator import AgentCursorOverlay, hide_agent_cursor  # noqa: E402
+
+
+ActionType = Literal[
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "move",
+    "drag",
+    "scroll",
+    "type",
+    "type_text_at",
+    "key",
+    "hotkey",
+    "wait",
+    "focus_window",
+    "long_press",
+    "long_press_at",
+    "swipe",
+    "go_back",
+    "go_forward",
+]
 
 
 class BatchStepModel(BaseModel):
     """computer_batch 单步动作参数模型。"""
 
-    action: Literal[
-        "click",
-        "double_click",
-        "right_click",
-        "middle_click",
-        "move",
-        "drag",
-        "scroll",
-        "type",
-        "key",
-        "hotkey",
-        "wait",
-        "focus_window",
-    ]
+    action: ActionType
     ref_id: str | None = None
     x: float | None = None
     y: float | None = None
@@ -60,13 +72,52 @@ class BatchStepModel(BaseModel):
     target_process: str | None = None
     target_title: str | None = None
     target_hwnd: int | None = None
+    clear_before_typing: bool = False
+    press_enter: bool = False
+    duration_ms: int | None = None
+    direction: Literal["up", "down", "left", "right"] | None = None
+    magnitude: int | None = None
 
 
-_failsafe = FailsafeMonitor(on_trip_release_inputs=release_all_inputs)
+_hud = DesktopOverlayHUD(idle_hide_sec=12.0)
+_cursor_overlay = AgentCursorOverlay()
+
+
+def _cleanup_overlays() -> None:
+    try:
+        _cursor_overlay.close()
+    except Exception:
+        pass
+    try:
+        _hud.close()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_overlays)
+
+
+def _on_failsafe_trip() -> None:
+    release_all_inputs()
+    _cursor_overlay.hide()
+    hide_agent_cursor()
+    _hud.hide()
+
+
+_failsafe = FailsafeMonitor(on_trip_release_inputs=_on_failsafe_trip)
 _store = ObservationStore(max_entries=20, default_ttl_sec=30.0)
 _policy = PolicyEngine()
-_observer = Observer(store=_store, failsafe=_failsafe)
-_executor = ActionExecutor(store=_store, observer=_observer, policy=_policy, failsafe=_failsafe)
+_observer = Observer(
+    store=_store, failsafe=_failsafe, hud=_hud, cursor_overlay=_cursor_overlay
+)
+_executor = ActionExecutor(
+    store=_store,
+    observer=_observer,
+    policy=_policy,
+    failsafe=_failsafe,
+    hud=_hud,
+    cursor_overlay=_cursor_overlay,
+)
 
 
 @asynccontextmanager
@@ -75,22 +126,24 @@ async def _lifespan(_server: MCPServer):
     try:
         yield
     finally:
+        hide_agent_cursor()
+        _cleanup_overlays()
         _failsafe.stop()
 
 
 mcp = MCPServer(
     name="agyuse_mcp",
-    instructions=(
-        "AGYUse Windows Computer Use MCP Server。"
-        "交互前先调用 computer_observe 获取 observation_id 与 UIA 树；"
-        "多步操作优先使用 computer_batch；遇到 UAC、锁屏或 Failsafe 立即停止交还用户。"
-    ),
+    instructions="AGYUse Windows MCP: 先 computer_observe(紧凑差分)，多步用 computer_batch；支持 hwnd:N/process:app 后台操控；遇 UAC/锁屏/Failsafe 立即停止。",
     lifespan=_lifespan,
 )
 
 
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def _format_result(payload: dict[str, Any], jpeg_bytes: bytes | None) -> Any:
-    text = json.dumps(payload, ensure_ascii=False)
+    text = _dumps(payload)
     if jpeg_bytes is not None:
         return [text, Image(data=jpeg_bytes, format="jpeg")]
     return text
@@ -101,12 +154,16 @@ def computer_observe(
     target: str = "screen",
     include_uia: bool = True,
     include_screenshot: bool = False,
-    auto_screenshot_on_sparse_uia: bool = True,
+    auto_screenshot_on_sparse_uia: bool = False,
     annotate_uia: bool = False,
-    max_uia_nodes: int = 120,
-    image_max_dim: int = 1280,
+    max_uia_nodes: int = 50,
+    image_max_dim: int = 960,
+    compact: bool = True,
+    crop_box: list[float] | None = None,
+    diff: bool = True,
 ) -> Any:
-    """观测桌面 UIA 控件树并按需内联回传压缩截图，同时签发 observation_id 感知租约。"""
+    """观测桌面/窗口（支持 hwnd:N/process:app、crop_box 局部原图与 diff 增量差分），返回紧凑 UIA 与 observation_id。"""
+    clamped_dim = max(240, min(1920, int(image_max_dim)))
     payload, jpeg_bytes = _observer.observe(
         target=target,
         include_uia=include_uia,
@@ -114,7 +171,10 @@ def computer_observe(
         auto_screenshot_on_sparse_uia=auto_screenshot_on_sparse_uia,
         annotate_uia=annotate_uia,
         max_uia_nodes=max_uia_nodes,
-        image_max_dim=image_max_dim,
+        image_max_dim=clamped_dim,
+        compact=compact,
+        crop_box=crop_box,
+        diff=diff,
     )
     return _format_result(payload, jpeg_bytes)
 
@@ -122,20 +182,7 @@ def computer_observe(
 @mcp.tool()
 def computer_act(
     observation_id: str,
-    action: Literal[
-        "click",
-        "double_click",
-        "right_click",
-        "middle_click",
-        "move",
-        "drag",
-        "scroll",
-        "type",
-        "key",
-        "hotkey",
-        "wait",
-        "focus_window",
-    ],
+    action: ActionType,
     ref_id: str | None = None,
     x: float | None = None,
     y: float | None = None,
@@ -151,11 +198,18 @@ def computer_act(
     target_process: str | None = None,
     target_title: str | None = None,
     target_hwnd: int | None = None,
+    clear_before_typing: bool = False,
+    press_enter: bool = False,
+    duration_ms: int | None = None,
+    direction: Literal["up", "down", "left", "right"] | None = None,
+    magnitude: int | None = None,
     allow_focus_change: bool = False,
     observe_after: bool = False,
     include_screenshot: bool = False,
+    background_mode: Literal["auto", "background", "foreground"] = "auto",
+    safety_acknowledgement: bool = False,
 ) -> Any:
-    """执行单步受控桌面交互（支持 ref_id 语义定位或 norm_1000 归一化坐标）。"""
+    """单步操作（原子输入、长按/滑屏/导航、后台无焦点及 safety_decision）。"""
     req = ActionRequest(
         action=action,
         ref_id=ref_id,
@@ -173,6 +227,11 @@ def computer_act(
         target_process=target_process,
         target_title=target_title,
         target_hwnd=target_hwnd,
+        clear_before_typing=clear_before_typing,
+        press_enter=press_enter,
+        duration_ms=duration_ms,
+        direction=direction,
+        magnitude=magnitude,
     )
     payload, jpeg_bytes = _executor.execute_action(
         observation_id=observation_id,
@@ -180,6 +239,8 @@ def computer_act(
         allow_focus_change=allow_focus_change,
         observe_after=observe_after,
         include_screenshot=include_screenshot,
+        background_mode=background_mode,
+        safety_acknowledgement=safety_acknowledgement,
     )
     return _format_result(payload, jpeg_bytes)
 
@@ -191,8 +252,10 @@ def computer_batch(
     allow_focus_change: bool = False,
     observe_after: bool = True,
     include_screenshot: bool = False,
+    background_mode: Literal["auto", "background", "foreground"] = "auto",
+    safety_acknowledgement: bool = False,
 ) -> Any:
-    """顺序执行最多 12 步动作并在结束后统一返回最新桌面观测（大幅降低往返延迟）。"""
+    """批执行 ≤12 步，返回精简回执与增量差分观测。"""
     reqs = [
         ActionRequest(
             action=s.action,
@@ -211,6 +274,11 @@ def computer_batch(
             target_process=s.target_process,
             target_title=s.target_title,
             target_hwnd=s.target_hwnd,
+            clear_before_typing=s.clear_before_typing,
+            press_enter=s.press_enter,
+            duration_ms=s.duration_ms,
+            direction=s.direction,
+            magnitude=s.magnitude,
         )
         for s in steps
     ]
@@ -220,6 +288,8 @@ def computer_batch(
         allow_focus_change=allow_focus_change,
         observe_after=observe_after,
         include_screenshot=include_screenshot,
+        background_mode=background_mode,
+        safety_acknowledgement=safety_acknowledgement,
     )
     return _format_result(payload, jpeg_bytes)
 
@@ -229,28 +299,24 @@ def computer_windows(
     include_minimized: bool = False,
     process_filter: str | None = None,
 ) -> str:
-    """纯只读枚举显示器物理参数（含 DPI 缩放比）与当前可见顶层窗口及策略分级。"""
+    """枚举显示器与可见顶层窗口。"""
     monitors = list_monitors()
-    primary_rect = monitors[0].physical_rect
-    for m in monitors:
-        if m.is_primary:
-            primary_rect = m.physical_rect
-            break
-
     windows = list_top_windows(include_minimized=include_minimized, process_filter=process_filter)
     win_list = []
     for w in windows:
         tier = _policy.classify_process(w.process, w.is_elevated)
-        bbox_norm = rect_to_norm(w.rect, primary_rect)
-        win_list.append(w.to_dict(policy_tier=tier, bbox_norm=bbox_norm))
+        mon = get_monitor_for_hwnd(w.hwnd, monitors)
+        bbox_norm = rect_to_norm(w.rect, mon.physical_rect)
+        entry = w.to_dict(policy_tier=tier, bbox_norm=bbox_norm)
+        entry["monitor_id"] = mon.id
+        win_list.append(entry)
 
-    return json.dumps(
+    return _dumps(
         {
             "monitors": [m.to_dict() for m in monitors],
             "windows": win_list,
             "failsafe": _failsafe.status(),
-        },
-        ensure_ascii=False,
+        }
     )
 
 
@@ -264,6 +330,9 @@ def computer_policy(
         "set_protect_host_app",
         "set_auto_approve_confirm_tier",
         "set_visual_indicator",
+        "set_ambient_hud",
+        "set_auto_focus_target",
+        "release_hud",
         "set_confirm_title_keywords",
         "set_failsafe_hotkey",
         "reset_failsafe",
@@ -275,11 +344,11 @@ def computer_policy(
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] | None = None,
     reason: str | None = None,
 ) -> str:
-    """查询或管理 AGYUse 安全护栏策略（白名单、宿主保护开关、确认层级与 Failsafe 解锁）。"""
+    """查询或管理策略（白名单/宿主保护/HUD/自动聚焦/Failsafe）。"""
     cfg = load_policy_config()
 
     if op == "get":
-        return json.dumps(
+        return _dumps(
             {
                 "ok": True,
                 "allowlist": cfg.allowlist,
@@ -291,66 +360,96 @@ def computer_policy(
                 "confirm_hotkeys": cfg.confirm_hotkeys,
                 "confirm_title_keywords": cfg.confirm_title_keywords,
                 "visual_indicator": cfg.visual_indicator,
+                "ambient_hud": cfg.ambient_hud,
+                "auto_focus_target": cfg.auto_focus_target,
                 "failsafe_hotkey": cfg.failsafe_hotkey,
                 "failsafe_corner": cfg.failsafe_corner,
                 "failsafe": _failsafe.status(),
                 "audit_log_path": str(get_audit_log_path()),
-            },
-            ensure_ascii=False,
+            }
         )
 
     if op == "allow_process":
-        if not process_name:
-            return json.dumps({"ok": False, "error": "缺少 process_name"}, ensure_ascii=False)
-        proc = process_name.strip().lower()
+        ok_proc, proc_or_err = _policy.validate_allow_process(process_name or "")
+        if not ok_proc:
+            return _dumps({"ok": False, "error": proc_or_err})
+        proc = proc_or_err
         if proc not in cfg.allowlist:
             cfg.allowlist.append(proc)
         if proc in cfg.confirm_required:
             cfg.confirm_required = [p for p in cfg.confirm_required if p != proc]
         save_policy_config(cfg)
     elif op == "remove_process":
-        if not process_name:
-            return json.dumps({"ok": False, "error": "缺少 process_name"}, ensure_ascii=False)
+        if not process_name or not process_name.strip():
+            return _dumps({"ok": False, "error": "缺少 process_name"})
         proc = process_name.strip().lower()
         cfg.allowlist = [p for p in cfg.allowlist if p != proc]
         save_policy_config(cfg)
     elif op == "set_confirm_mode":
         if confirm_mode not in ("balanced", "strict"):
-            return json.dumps({"ok": False, "error": "confirm_mode 必须为 balanced 或 strict"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "confirm_mode 必须为 balanced 或 strict"})
         cfg.confirm_mode = confirm_mode
         save_policy_config(cfg)
     elif op == "set_protect_host_app":
         if enabled is None:
-            return json.dumps({"ok": False, "error": "缺少 enabled 布尔值"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
         cfg.protect_host_app = bool(enabled)
         save_policy_config(cfg)
     elif op == "set_auto_approve_confirm_tier":
         if enabled is None:
-            return json.dumps({"ok": False, "error": "缺少 enabled 布尔值"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
         cfg.auto_approve_confirm_tier = bool(enabled)
         save_policy_config(cfg)
     elif op == "set_visual_indicator":
         if enabled is None:
-            return json.dumps({"ok": False, "error": "缺少 enabled 布尔值"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
         cfg.visual_indicator = bool(enabled)
         save_policy_config(cfg)
+        if not cfg.visual_indicator:
+            _cursor_overlay.hide()
+            hide_agent_cursor()
+    elif op == "set_ambient_hud":
+        if enabled is None:
+            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+        cfg.ambient_hud = bool(enabled)
+        save_policy_config(cfg)
+        if not cfg.ambient_hud:
+            _hud.hide()
+    elif op == "set_auto_focus_target":
+        if enabled is None:
+            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+        cfg.auto_focus_target = bool(enabled)
+        save_policy_config(cfg)
+    elif op == "release_hud":
+        _cursor_overlay.release()
+        hide_agent_cursor()
+        _hud.release()
+        _policy.write_audit_log("computer_policy", "release_hud", None, True, "policy", reason or "")
+        return _dumps(
+            {
+                "ok": True,
+                "op": "release_hud",
+                "hud_visible": _hud.is_visible(),
+                "cursor_visible": _cursor_overlay.is_visible(),
+            }
+        )
     elif op == "set_confirm_title_keywords":
         if keywords is None:
-            return json.dumps({"ok": False, "error": "缺少 keywords 列表"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "缺少 keywords 列表"})
         cfg.confirm_title_keywords = list(keywords)
         save_policy_config(cfg)
     elif op == "set_failsafe_hotkey":
         if failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
-            return json.dumps({"ok": False, "error": "failsafe_hotkey 无效"}, ensure_ascii=False)
+            return _dumps({"ok": False, "error": "failsafe_hotkey 无效"})
         cfg.failsafe_hotkey = failsafe_hotkey
         save_policy_config(cfg)
     elif op == "reset_failsafe":
         res = _failsafe.reset(reason or "manual reset via computer_policy")
         _policy.write_audit_log("computer_policy", "reset_failsafe", None, True, "policy", reason or "")
-        return json.dumps({"ok": True, **res, "failsafe": _failsafe.status()}, ensure_ascii=False)
+        return _dumps({"ok": True, **res, "failsafe": _failsafe.status()})
 
     _policy.write_audit_log("computer_policy", op, None, True, "policy", reason or (process_name or ""))
-    return json.dumps(
+    return _dumps(
         {
             "ok": True,
             "op": op,
@@ -358,11 +457,12 @@ def computer_policy(
             "protect_host_app": cfg.protect_host_app,
             "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
             "visual_indicator": cfg.visual_indicator,
+            "ambient_hud": cfg.ambient_hud,
+            "auto_focus_target": cfg.auto_focus_target,
             "confirm_title_keywords": cfg.confirm_title_keywords,
             "confirm_mode": cfg.confirm_mode,
             "failsafe_hotkey": cfg.failsafe_hotkey,
-        },
-        ensure_ascii=False,
+        }
     )
 
 

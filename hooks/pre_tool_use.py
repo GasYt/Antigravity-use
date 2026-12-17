@@ -158,6 +158,22 @@ def _extract_hotkeys(tool_name: str, args: dict) -> list[str]:
     return hotkeys
 
 
+def _targets_host_focus(tool_name: str, args: dict, host_procs: set[str]) -> bool:
+    if tool_name == "computer_act":
+        if str(args.get("action") or "").strip().lower() == "focus_window":
+            tproc = str(args.get("target_process") or "").strip().lower()
+            return bool(tproc and tproc in host_procs)
+    elif tool_name == "computer_batch":
+        steps = args.get("steps") or []
+        if isinstance(steps, list):
+            for s in steps:
+                if isinstance(s, dict) and str(s.get("action") or "").strip().lower() == "focus_window":
+                    tproc = str(s.get("target_process") or "").strip().lower()
+                    if tproc and tproc in host_procs:
+                        return True
+    return False
+
+
 def evaluate(
     payload: dict,
     fg_process: str | None = None,
@@ -173,7 +189,7 @@ def evaluate(
 
     if tool_name == "computer_policy":
         op = str(args.get("op") or "get").lower()
-        if op == "get":
+        if op in ("get", "release_hud"):
             return {"decision": "allow"}
         return {
             "decision": "force_ask",
@@ -215,11 +231,17 @@ def evaluate(
             "reason": f"当前前台窗口 {proc} 为系统安全边界（UAC/锁屏），禁止自动化操控。",
         }
 
+    bg_mode = str(args.get("background_mode") or "auto").strip().lower()
     if proc in host_procs and protect_host:
-        return {
-            "decision": "deny",
-            "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
-        }
+        if bg_mode in ("auto", "background") and not _targets_host_focus(tool_name, args, host_procs):
+            # 前台停留在宿主应用（如 Antigravity 聊天窗），但请求为后台/自动模式：
+            # 交由进程内 PolicyEngine 对实际绑定目标窗口执行宿主保护与白名单校验。
+            pass
+        else:
+            return {
+                "decision": "deny",
+                "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
+            }
 
     if confirm_hotkeys:
         for hk in _extract_hotkeys(tool_name, args):

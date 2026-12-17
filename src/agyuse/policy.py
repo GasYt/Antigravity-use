@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import re
+import threading
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,8 +31,136 @@ UOI_NAME = 2
 SW_RESTORE = 9
 
 _SENSITIVE_KEY_PATTERN = re.compile(
-    r"(password|passwd|secret|token|api[_-]?key|credential|authorization)", re.IGNORECASE
+    r"(password|passwd|pwd|secret|token|api[_-]?key|apikey|credential|authorization|bearer|"
+    r"otp|cvv|验证码|口令|密码|银行卡|sk-[a-z0-9]{16,}|ghp_[a-z0-9]{20,}|akia[0-9a-z]{16})",
+    re.IGNORECASE,
 )
+_NUMERIC_SECRET_PATTERN = re.compile(r"^\s*\d{6,19}\s*$")
+
+_AUDIT_LOG_LOCK = threading.Lock()
+_AUDIT_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+_HOTKEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "menu": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "lshift": "shift",
+    "rshift": "shift",
+    "lwin": "win",
+    "rwin": "win",
+    "meta": "win",
+    "super": "win",
+    "escape": "esc",
+    "return": "enter",
+    "delete": "del",
+}
+_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def _configure_win32_prototypes() -> None:
+    """配置本模块调用的 Win32 ctypes 原型，避免 64 位句柄截断。"""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        user32 = ctypes.windll.user32
+    except Exception:
+        return
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+    user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenInputDesktop.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.CloseDesktop.restype = wintypes.BOOL
+
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.WindowFromPoint.argtypes = [POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+
+_configure_win32_prototypes()
+
+
+def _normalize_hotkey(keys: list[str] | str) -> str:
+    """将组合键（列表或 + 分隔字符串）归一化为统一小写与确定顺序的签名。"""
+    if isinstance(keys, str):
+        raw_parts = [p.strip().lower() for p in keys.split("+") if p.strip()]
+    else:
+        raw_parts = [str(p).strip().lower() for p in keys if str(p).strip()]
+    if not raw_parts:
+        return ""
+    norm_parts = [_HOTKEY_ALIASES.get(p, p) for p in raw_parts]
+    seen: list[str] = []
+    for p in norm_parts:
+        if p not in seen:
+            seen.append(p)
+    seen.sort(key=lambda k: (0, _MODIFIER_ORDER[k]) if k in _MODIFIER_ORDER else (1, k))
+    return "+".join(seen)
 
 
 @dataclass(frozen=True)
@@ -205,8 +334,6 @@ def list_top_windows(
     flt = process_filter.strip().lower() if process_filter else None
     results: list[WindowInfo] = []
 
-    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
     def _cb(hwnd, _lp) -> bool:
         if not user32.IsWindowVisible(hwnd):
             return True
@@ -225,7 +352,7 @@ def list_top_windows(
         results.append(info)
         return True
 
-    cb = EnumProc(_cb)
+    cb = WNDENUMPROC(_cb)
     user32.EnumWindows(cb, 0)
     return results
 
@@ -241,10 +368,10 @@ def focus_window_by_hwnd(hwnd: int) -> bool:
 
 
 def redact_sensitive_text(text: str | None) -> str:
-    """对审计日志中的敏感字符串或超长文本进行脱敏。"""
+    """对审计日志中的敏感字符串、纯数字验证码/卡号或超长文本进行脱敏。"""
     if not text:
         return ""
-    if _SENSITIVE_KEY_PATTERN.search(text):
+    if _SENSITIVE_KEY_PATTERN.search(text) or _NUMERIC_SECRET_PATTERN.match(text):
         return "[REDACTED_SENSITIVE]"
     if len(text) > 48:
         return f"{text[:20]}...({len(text)} chars)"
@@ -279,6 +406,72 @@ class PolicyEngine:
         if proc in cfg.confirm_required:
             return "confirm_required"
         return "unlisted"
+
+    def matches_confirm_title(self, title: str) -> str | None:
+        """检查窗口标题是否命中敏感确认关键词（不区分大小写），命中返回关键词。"""
+        if not title:
+            return None
+        lower_title = title.lower()
+        for kw in self.config.confirm_title_keywords:
+            if kw and kw.lower() in lower_title:
+                return kw
+        return None
+
+    def matches_confirm_hotkey(self, keys: list[str] | str) -> str | None:
+        """检查组合键是否命中敏感确认热键列表（归一化键序与大小写），命中返回配置项。"""
+        target_sig = _normalize_hotkey(keys)
+        if not target_sig:
+            return None
+        for configured in self.config.confirm_hotkeys:
+            if _normalize_hotkey(configured) == target_sig:
+                return configured
+        return None
+
+    def validate_allow_process(self, process_name: str) -> tuple[bool, str]:
+        """校验 allow_process 目标进程名是否合法（拒绝空白、硬拦截进程与宿主进程）。"""
+        proc = (process_name or "").strip().lower()
+        if not proc:
+            return False, "process_name 不能为空白字符串。"
+        if proc in HARD_BLOCK_PROCESSES:
+            return False, f"进程 {proc} 属于系统安全硬边界（UAC/锁屏），禁止加入白名单。"
+        if proc in self.config.host_processes:
+            return False, f"进程 {proc} 属于受保护宿主进程，禁止直接加入白名单。"
+        return True, proc
+
+    def requires_confirmation(
+        self,
+        window: WindowInfo | None,
+        action_desc: str,
+        keys: list[str] | str | None = None,
+    ) -> tuple[bool, str]:
+        """判定已放行的写入动作是否需要用户显式确认（safety_acknowledgement）。"""
+        if window is not None:
+            kw = self.matches_confirm_title(window.title)
+            if kw is not None:
+                return (
+                    True,
+                    f"窗口标题命中敏感关键词 '{kw}'，执行 {action_desc} 前必须由用户确认并携带 safety_acknowledgement=true。",
+                )
+        if keys:
+            matched_hk = self.matches_confirm_hotkey(keys)
+            if matched_hk is not None:
+                return (
+                    True,
+                    f"快捷键命中受控热键 '{matched_hk}'，执行前必须由用户确认并携带 safety_acknowledgement=true。",
+                )
+
+        if window is None:
+            return False, ""
+
+        cfg = self.config
+        tier = self.classify_process(window.process, window.is_elevated)
+        if tier == "confirm_required" and not cfg.auto_approve_confirm_tier:
+            return (
+                True,
+                f"进程 {window.process} 属于 confirm_required 级别（{cfg.confirm_mode} 模式），"
+                "请由用户确认安全后携带 safety_acknowledgement=true 重试。",
+            )
+        return False, ""
 
     def check_write_permission(
         self,
@@ -333,6 +526,11 @@ class PolicyEngine:
                 f"进程 {window.process or '<unknown>'} 不在白名单中，默认拒绝执行 {action_desc}。"
                 "可通过 computer_policy(op='allow_process', process_name=...) 申请授权。",
             )
+
+        matched_kw = self.matches_confirm_title(window.title)
+        if matched_kw is not None:
+            return True, "confirm_required", f"confirm_title_keyword:{matched_kw}"
+
         return True, tier, "allowed"
 
     def write_audit_log(
@@ -344,7 +542,7 @@ class PolicyEngine:
         tier: str,
         detail: str = "",
     ) -> None:
-        """写入脱敏 JSONL 安全审计日志。"""
+        """线程安全地写入脱敏 JSONL 安全审计日志（超过 10MB 自动轮转至 audit.jsonl.1）。"""
         path = self._audit_path or get_audit_log_path()
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,7 +557,16 @@ class PolicyEngine:
                 "tier": tier,
                 "detail": redact_sensitive_text(detail),
             }
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            line = json.dumps(entry, ensure_ascii=False) + "\n"
+            with _AUDIT_LOG_LOCK:
+                if path.exists():
+                    try:
+                        if path.stat().st_size >= _AUDIT_LOG_MAX_BYTES:
+                            rotated = path.with_name(f"{path.name}.1")
+                            os.replace(path, rotated)
+                    except OSError:
+                        pass
+                with path.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
         except Exception:
             pass

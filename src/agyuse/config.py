@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -98,7 +100,11 @@ class PolicyConfig:
     confirm_title_keywords: list[str] = field(
         default_factory=lambda: list(DEFAULT_CONFIRM_TITLE_KEYWORDS)
     )
-    visual_indicator: bool = False
+    visual_indicator: bool = True
+    ambient_hud: bool = True
+    cursor_smooth_move: bool = True
+    cursor_idle_sec: float = 2.0
+    auto_focus_target: bool = True
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] = "esc"
     failsafe_corner: bool = True
 
@@ -117,11 +123,17 @@ class PolicyConfig:
             self.confirm_mode = "balanced"
         if self.failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
             self.failsafe_hotkey = "esc"
+        self.cursor_smooth_move = bool(self.cursor_smooth_move)
+        try:
+            self.cursor_idle_sec = max(0.2, min(60.0, float(self.cursor_idle_sec)))
+        except (TypeError, ValueError):
+            self.cursor_idle_sec = 2.0
         return self
 
 
+_POLICY_CACHE_TTL_SEC = 0.5
 _POLICY_CACHE_LOCK = threading.Lock()
-_POLICY_CACHE: dict[Path, tuple[tuple[bool, int, int], PolicyConfig]] = {}
+_POLICY_CACHE: dict[Path, tuple[float, tuple[bool, int, int], PolicyConfig]] = {}
 
 
 def clear_policy_cache() -> None:
@@ -135,8 +147,15 @@ def _clone_policy(cfg: PolicyConfig) -> PolicyConfig:
 
 
 def load_policy_config(path: Path | None = None) -> PolicyConfig:
-    """从磁盘加载策略配置（带 mtime_ns + size 缓存，避免高频磁盘 I/O）。"""
+    """从磁盘加载策略配置（带 0.5s TTL + mtime_ns/size 缓存，避免高频 stat/I/O）。"""
     target = (path or get_policy_path()).resolve()
+    now = time.monotonic()
+
+    with _POLICY_CACHE_LOCK:
+        cached = _POLICY_CACHE.get(target)
+        if cached is not None and (now - cached[0]) < _POLICY_CACHE_TTL_SEC:
+            return _clone_policy(cached[2])
+
     try:
         st = target.stat()
         sig = (True, int(st.st_mtime_ns), int(st.st_size))
@@ -147,8 +166,9 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
 
     with _POLICY_CACHE_LOCK:
         cached = _POLICY_CACHE.get(target)
-        if cached is not None and cached[0] == sig and sig[1] >= 0:
-            return _clone_policy(cached[1])
+        if cached is not None and cached[1] == sig and sig[1] >= 0:
+            _POLICY_CACHE[target] = (now, sig, cached[2])
+            return _clone_policy(cached[2])
 
     if not sig[0]:
         cfg = PolicyConfig().normalized()
@@ -169,7 +189,11 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
                     confirm_title_keywords=list(
                         raw.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
                     ),
-                    visual_indicator=bool(raw.get("visual_indicator", False)),
+                    visual_indicator=bool(raw.get("visual_indicator", True)),
+                    ambient_hud=bool(raw.get("ambient_hud", True)),
+                    cursor_smooth_move=bool(raw.get("cursor_smooth_move", True)),
+                    cursor_idle_sec=float(raw.get("cursor_idle_sec", 2.0)),
+                    auto_focus_target=bool(raw.get("auto_focus_target", True)),
                     failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
                     failsafe_corner=bool(raw.get("failsafe_corner", True)),
                 ).normalized()
@@ -178,23 +202,46 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
 
     if sig[1] >= 0:
         with _POLICY_CACHE_LOCK:
-            _POLICY_CACHE[target] = (sig, _clone_policy(cfg))
+            _POLICY_CACHE[target] = (now, sig, _clone_policy(cfg))
     return cfg
 
 
 def save_policy_config(cfg: PolicyConfig, path: Path | None = None) -> Path:
-    """将策略配置原子写入磁盘并同步刷新缓存。"""
+    """将策略配置通过唯一临时文件原子写入磁盘并立即失效/刷新缓存。"""
     target = (path or get_policy_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     cfg.normalized()
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(target)
+    payload = json.dumps(asdict(cfg), ensure_ascii=False, indent=2)
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f"{target.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CACHE.pop(target, None)
     try:
         st = target.stat()
         sig = (True, int(st.st_mtime_ns), int(st.st_size))
         with _POLICY_CACHE_LOCK:
-            _POLICY_CACHE[target] = (sig, _clone_policy(cfg))
+            _POLICY_CACHE[target] = (time.monotonic(), sig, _clone_policy(cfg))
     except OSError:
         clear_policy_cache()
     return target

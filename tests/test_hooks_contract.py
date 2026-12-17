@@ -108,6 +108,97 @@ def test_hook_decisions_contract(monkeypatch, tmp_path):
         fg_process="notepad.exe",
     )
     assert res_fs["decision"] == "deny"
+    (tmp_path / "failsafe.lock").unlink()
+    if (tmp_path / "policy.json").exists():
+        (tmp_path / "policy.json").unlink()
+
+    # computer_policy: get 与 release_hud 免确认放行，reset_failsafe 需 force_ask
+    assert mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "get"}}}
+    )["decision"] == "allow"
+    assert mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "release_hud"}}}
+    )["decision"] == "allow"
+    assert mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "reset_failsafe"}}}
+    )["decision"] == "force_ask"
+
+    # HARD_BLOCK_PROCESSES (consent.exe / logonui.exe) 始终硬拦截
+    for hard_proc in ("consent.exe", "logonui.exe"):
+        res_hb = mod.evaluate(
+            {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
+            fg_process=hard_proc,
+            fg_title="System Security",
+        )
+        assert res_hb["decision"] == "deny"
+
+    # 宿主进程 antigravity.exe：后台/自动模式豁免交由进程内 PolicyEngine，前台模式与 focus_window(宿主) 仍硬拦截
+    res_host_bg = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click", "background_mode": "auto"}}},
+        fg_process="antigravity.exe",
+        fg_title="Antigravity",
+    )
+    assert res_host_bg["decision"] == "allow"
+
+    res_host_fg = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click", "background_mode": "foreground"}}},
+        fg_process="antigravity.exe",
+        fg_title="Antigravity",
+    )
+    assert res_host_fg["decision"] == "deny"
+
+    res_host_focus = mod.evaluate(
+        {
+            "toolCall": {
+                "name": "mcp_agyuse_agyuse_mcp_computer_act",
+                "args": {"action": "focus_window", "target_process": "antigravity.exe"},
+            }
+        },
+        fg_process="antigravity.exe",
+        fg_title="Antigravity",
+    )
+    assert res_host_focus["decision"] == "deny"
+
+    # unlisted 进程触发 ask
+    res_unlisted = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
+        fg_process="unknown_tool.exe",
+        fg_title="Unknown",
+    )
+    assert res_unlisted["decision"] == "ask"
+
+    # confirm_hotkeys 在 computer_batch 中生效 + confirm_mode="strict" 拦截白名单
+    (tmp_path / "policy.json").write_text(
+        json.dumps({"confirm_hotkeys": ["ctrl+alt+del"], "confirm_mode": "balanced"}), encoding="utf-8"
+    )
+    res_batch_hk = mod.evaluate(
+        {
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "agyuse_mcp",
+                    "ToolName": "computer_batch",
+                    "Arguments": {
+                        "steps": [
+                            {"action": "click", "x": 500, "y": 500},
+                            {"action": "hotkey", "keys": ["Ctrl", "Alt", "Del"]},
+                        ]
+                    },
+                },
+            }
+        },
+        fg_process="notepad.exe",
+        fg_title="Note",
+    )
+    assert res_batch_hk["decision"] == "ask"
+
+    (tmp_path / "policy.json").write_text(json.dumps({"confirm_mode": "strict"}), encoding="utf-8")
+    res_strict = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
+        fg_process="notepad.exe",
+        fg_title="Note",
+    )
+    assert res_strict["decision"] == "ask"
 
 
 def test_hook_cli_latency_and_json_output(tmp_path):

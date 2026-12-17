@@ -20,6 +20,7 @@ def test_send_unicode_text_handles_chinese_and_emoji(monkeypatch):
 
 def test_type_text_auto_fallback_chain(monkeypatch):
     calls = []
+    monkeypatch.setattr(input_win32, "_clipboard_has_non_text_data", lambda: False)
     monkeypatch.setattr(input_win32, "try_uia_set_value", lambda *_a, **_k: calls.append("uia") or False)
     monkeypatch.setattr(input_win32, "send_unicode_text", lambda _t: calls.append("unicode"))
     monkeypatch.setattr(input_win32, "paste_text_with_restore", lambda _t: calls.append("paste") or True)
@@ -85,3 +86,50 @@ def test_long_text_skips_clipboard_when_non_text_present(monkeypatch):
     used = input_win32.type_text("A" * 400, method="auto")
     assert used == "unicode"
     assert calls == ["unicode"]
+
+
+def test_clipboard_has_non_text_data_detects_mixed_unicode_and_html_or_dib(monkeypatch):
+    from types import SimpleNamespace
+
+    # 同时含 CF_UNICODETEXT 与 HTML Format / CF_DIB 时必须返回 True（保护不覆盖）
+    html_fmt = 49300
+    fake_user32 = SimpleNamespace(
+        RegisterClipboardFormatW=lambda name: html_fmt if name == "HTML Format" else 0,
+        IsClipboardFormatAvailable=lambda fmt: 1 if fmt in (13, html_fmt) else 0,
+    )
+    monkeypatch.setattr(input_win32.ctypes.windll, "user32", fake_user32)
+    assert input_win32._clipboard_has_non_text_data() is True
+
+    fake_user32_dib = SimpleNamespace(
+        RegisterClipboardFormatW=lambda _name: 0,
+        IsClipboardFormatAvailable=lambda fmt: 1 if fmt in (13, 8) else 0,  # 8 = CF_DIB
+    )
+    monkeypatch.setattr(input_win32.ctypes.windll, "user32", fake_user32_dib)
+    assert input_win32._clipboard_has_non_text_data() is True
+
+
+def test_send_inputs_short_write_raises_runtime_error(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+
+    fake_user32 = SimpleNamespace(SendInput=lambda n, arr, sz: 0)
+    monkeypatch.setattr(input_win32.ctypes.windll, "user32", fake_user32)
+    ev = input_win32.INPUT()
+    ev.type = input_win32.INPUT_KEYBOARD
+    with pytest.raises(RuntimeError, match="SendInput"):
+        input_win32._send_inputs([ev])
+
+
+def test_resolve_vk_with_modifiers_extracts_shift_and_basic_keys(monkeypatch):
+    from types import SimpleNamespace
+
+    # 模拟 VkKeyScanW('!') 返回高字节 1 (Shift) + 低字节 0x31 ('1')
+    fake_user32 = SimpleNamespace(VkKeyScanW=lambda ch: (1 << 8) | 0x31 if ch == "!" else -1)
+    monkeypatch.setattr(input_win32.ctypes.windll, "user32", fake_user32)
+
+    vk, mods = input_win32.resolve_vk_with_modifiers("!")
+    assert vk == 0x31
+    assert 0x10 in mods  # VK_SHIFT
+
+    vk_enter, mods_enter = input_win32.resolve_vk_with_modifiers("enter")
+    assert vk_enter == 0x0D and mods_enter == []

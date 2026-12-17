@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import ctypes
+import os
+import queue
 import re
+import threading
 import time
 from collections import deque
+from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Any, Callable
 
 from agyuse.dpi import Rect, enable_dpi_awareness, rect_to_norm
 
@@ -32,8 +39,80 @@ INTERACTIVE_ROLES: frozenset[str] = frozenset(
     }
 )
 
-CONTAINER_ROLES: frozenset[str] = frozenset({"Pane", "Group", "Custom", "Window", "ScrollViewer"})
+CONTAINER_ROLES: frozenset[str] = frozenset(
+    {
+        "Pane",
+        "Group",
+        "Custom",
+        "Window",
+        "ScrollViewer",
+        "Table",
+        "DataGrid",
+        "List",
+        "Tree",
+        "ToolBar",
+        "StatusBar",
+        "MenuBar",
+        "Tab",
+        "Header",
+        "ScrollBar",
+        "TitleBar",
+    }
+)
+VALUE_ROLES: frozenset[str] = frozenset({"Edit", "Document", "ComboBox", "Spinner", "Slider"})
 PASSWORD_HINT_RE = re.compile(r"(password|passwd|密码|口令|secret|token)", re.IGNORECASE)
+GA_ROOT = 2
+
+try:
+    _user32 = ctypes.windll.user32
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
+except Exception:  # pragma: no cover
+    _user32 = None
+
+
+class _UiaStaWorker:
+    """专用单线程 STA Worker，复用 COM 初始化并配合 Future 实现强超时保护。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[
+            tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], concurrent.futures.Future]
+        ] = queue.Queue()
+        self._thread: threading.Thread | None = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._run, name="AGYUseUiaStaWorker", daemon=True)
+            self._thread = t
+            t.start()
+
+    def _run(self) -> None:
+        with auto.UIAutomationInitializerInThread():
+            while True:
+                fn, args, kwargs, fut = self._queue.get()
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        res = fn(*args, **kwargs)
+                    except Exception as exc:
+                        fut.set_exception(exc)
+                    else:
+                        fut.set_result(res)
+
+    def submit(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> concurrent.futures.Future:
+        self._ensure_started()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        self._queue.put((fn, args, kwargs, fut))
+        return fut
+
+
+_UIA_WORKER = _UiaStaWorker()
 
 
 @dataclass(frozen=True)
@@ -68,6 +147,31 @@ class UiaNode:
             "value": self.value,
         }
 
+    def to_compact_line(self) -> str:
+        """极简单行 DSL 表示，大幅压缩上下文 Token 占用。"""
+        cx = int(round(self.center[0]))
+        cy = int(round(self.center[1]))
+        parts = [self.ref_id, self.role]
+        if self.name:
+            clean_name = " ".join(self.name.split()).replace('"', "'")[:60]
+            parts.append(f'"{clean_name}"')
+        parts.append(f"[{cx},{cy}]")
+        if self.automation_id and self.automation_id != self.name:
+            clean_aid = " ".join(self.automation_id.split())[:32]
+            parts.append(f"id={clean_aid}")
+        if self.value:
+            clean_val = " ".join(self.value.split()).replace('"', "'")[:48]
+            parts.append(f'val="{clean_val}"')
+        if self.focused:
+            parts.append("#focused")
+        if not self.enabled:
+            parts.append("#disabled")
+        if self.readonly:
+            parts.append("#ro")
+        if self.is_password:
+            parts.append("#pwd")
+        return " ".join(parts)
+
 
 def _short_role(control_type_name: str) -> str:
     return control_type_name.removesuffix("Control") if control_type_name else "Unknown"
@@ -93,105 +197,17 @@ def _intersects(a: Rect, b: Rect) -> bool:
     return not (a.right <= b.left or a.left >= b.right or a.bottom <= b.top or a.top >= b.bottom)
 
 
-def capture_uia_tree(
-    target_hwnd: int | None,
-    target_rect: Rect,
-    max_nodes: int = 120,
-    max_depth: int = 10,
-    time_budget_sec: float = 2.0,
+def _finalize_raw_items(
+    raw_items: list[dict], max_nodes: int, truncated: bool
 ) -> tuple[list[UiaNode], bool]:
-    """采集并剪枝目标窗口/桌面的 UIA 树，返回 (节点列表, 是否被截断)。"""
-    enable_dpi_awareness()
-    raw_items: list[dict] = []
-    truncated = False
-    deadline = time.monotonic() + max(0.2, time_budget_sec)
-
-    with auto.UIAutomationInitializerInThread():
-        if target_hwnd:
-            root = auto.ControlFromHandle(target_hwnd)
-        else:
-            root = auto.GetRootControl()
-        if root is None:
-            return [], False
-
-        queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
-        visited = 0
-        hard_visit_limit = max(600, max_nodes * 8)
-
-        while queue:
-            if (
-                visited >= hard_visit_limit
-                or len(raw_items) >= max_nodes * 2
-                or time.monotonic() >= deadline
-            ):
-                truncated = True
-                break
-            ctrl, depth = queue.popleft()
-            visited += 1
-            try:
-                if bool(ctrl.IsOffscreen):
-                    continue
-                br = ctrl.BoundingRectangle
-                if br is None or br.width() <= 0 or br.height() <= 0:
-                    if depth < max_depth:
-                        for ch in ctrl.GetChildren():
-                            queue.append((ch, depth + 1))
-                    continue
-
-                phys = Rect(int(br.left), int(br.top), int(br.right), int(br.bottom))
-                if not _intersects(phys, target_rect):
-                    continue
-
-                role = _short_role(ctrl.ControlTypeName or "")
-                name = (ctrl.Name or "").strip()
-                aid = (ctrl.AutomationId or "").strip()
-                enabled = bool(ctrl.IsEnabled)
-                focused = bool(ctrl.HasKeyboardFocus)
-                is_pwd = bool(ctrl.IsPassword) or bool(
-                    PASSWORD_HINT_RE.search(name) or PASSWORD_HINT_RE.search(aid)
-                )
-
-                is_interactive = role in INTERACTIVE_ROLES
-                has_semantic = bool(name or aid or focused)
-
-                # 仅保留交互控件、带语义的非纯容器节点
-                if is_interactive or (role not in CONTAINER_ROLES and has_semantic):
-                    val, ro = _extract_value_and_readonly(ctrl, is_pwd)
-                    norm_box = rect_to_norm(phys, target_rect)
-                    cx = round((norm_box[0] + norm_box[2]) / 2.0, 1)
-                    cy = round((norm_box[1] + norm_box[3]) / 2.0, 1)
-                    priority = 0 if (is_interactive and enabled) else (1 if is_interactive else 2)
-                    raw_items.append(
-                        {
-                            "priority": priority,
-                            "role": role,
-                            "name": name[:100],
-                            "automation_id": aid[:64],
-                            "bbox": norm_box,
-                            "center": [cx, cy],
-                            "physical_rect": phys,
-                            "enabled": enabled,
-                            "focused": focused,
-                            "readonly": ro,
-                            "is_password": is_pwd,
-                            "value": val,
-                        }
-                    )
-
-                if depth < max_depth:
-                    for ch in ctrl.GetChildren():
-                        queue.append((ch, depth + 1))
-            except Exception:
-                continue
-
-    # 交互控件优先保留，超出 max_nodes 截断并标记
-    raw_items.sort(key=lambda item: item["priority"])
-    if len(raw_items) > max_nodes:
-        raw_items = raw_items[:max_nodes]
+    items = list(raw_items)
+    items.sort(key=lambda item: item["priority"])
+    if len(items) > max_nodes:
+        items = items[:max_nodes]
         truncated = True
 
     nodes: list[UiaNode] = []
-    for idx, item in enumerate(raw_items, start=1):
+    for idx, item in enumerate(items, start=1):
         nodes.append(
             UiaNode(
                 ref_id=f"e{idx}",
@@ -211,27 +227,214 @@ def capture_uia_tree(
     return nodes, truncated
 
 
+def _walk_uia_tree_in_sta(
+    target_hwnd: int | None,
+    target_rect: Rect,
+    max_nodes: int,
+    max_depth: int,
+    deadline: float,
+    cancel_event: threading.Event,
+    raw_items: list[dict],
+) -> bool:
+    truncated = False
+    if target_hwnd:
+        root = auto.ControlFromHandle(target_hwnd)
+    else:
+        root = auto.GetRootControl()
+    if root is None:
+        return False
+
+    queue_nodes: deque[tuple[auto.Control, int]] = deque([(root, 0)])
+    visited = 0
+    hard_visit_limit = max(600, max_nodes * 8)
+    self_pid = os.getpid()
+
+    while queue_nodes:
+        if (
+            cancel_event.is_set()
+            or visited >= hard_visit_limit
+            or len(raw_items) >= max_nodes * 2
+            or time.monotonic() >= deadline
+        ):
+            truncated = True
+            break
+        ctrl, depth = queue_nodes.popleft()
+        visited += 1
+        try:
+            if not target_hwnd and depth == 1:
+                if int(ctrl.ProcessId) == self_pid:
+                    continue
+            if bool(ctrl.IsOffscreen):
+                continue
+            br = ctrl.BoundingRectangle
+            if br is None or br.width() <= 0 or br.height() <= 0:
+                if depth < max_depth:
+                    for ch in ctrl.GetChildren():
+                        queue_nodes.append((ch, depth + 1))
+                continue
+
+            phys = Rect(int(br.left), int(br.top), int(br.right), int(br.bottom))
+            if not _intersects(phys, target_rect):
+                continue
+
+            role = _short_role(ctrl.ControlTypeName or "")
+            is_interactive = role in INTERACTIVE_ROLES
+
+            # 跨进程 COM 提前短路：纯容器跳过 Name/AutomationId/IsEnabled/ValuePattern 等高开销读取
+            if not is_interactive and role in CONTAINER_ROLES:
+                if depth < max_depth:
+                    for ch in ctrl.GetChildren():
+                        queue_nodes.append((ch, depth + 1))
+                continue
+
+            name = (ctrl.Name or "").strip()
+            aid = (ctrl.AutomationId or "").strip()
+            focused = bool(ctrl.HasKeyboardFocus)
+            has_semantic = bool(name or aid or focused)
+
+            # 仅保留交互控件或带语义的非容器节点
+            if is_interactive or has_semantic:
+                enabled = bool(ctrl.IsEnabled)
+                if role in VALUE_ROLES:
+                    is_pwd = bool(ctrl.IsPassword) or bool(
+                        PASSWORD_HINT_RE.search(name) or PASSWORD_HINT_RE.search(aid)
+                    )
+                    val, ro = _extract_value_and_readonly(ctrl, is_pwd)
+                else:
+                    is_pwd = False
+                    val, ro = "", False
+                norm_box = rect_to_norm(phys, target_rect)
+                cx = round((norm_box[0] + norm_box[2]) / 2.0, 1)
+                cy = round((norm_box[1] + norm_box[3]) / 2.0, 1)
+                priority = 0 if (is_interactive and enabled) else (1 if is_interactive else 2)
+                raw_items.append(
+                    {
+                        "priority": priority,
+                        "role": role,
+                        "name": name[:100],
+                        "automation_id": aid[:64],
+                        "bbox": norm_box,
+                        "center": [cx, cy],
+                        "physical_rect": phys,
+                        "enabled": enabled,
+                        "focused": focused,
+                        "readonly": ro,
+                        "is_password": is_pwd,
+                        "value": val,
+                    }
+                )
+
+            if depth < max_depth:
+                for ch in ctrl.GetChildren():
+                    queue_nodes.append((ch, depth + 1))
+        except Exception:
+            continue
+
+    return truncated
+
+
+def capture_uia_tree(
+    target_hwnd: int | None,
+    target_rect: Rect,
+    max_nodes: int = 50,
+    max_depth: int = 10,
+    time_budget_sec: float = 1.2,
+) -> tuple[list[UiaNode], bool]:
+    """采集并剪枝目标窗口/桌面的 UIA 树（专用 STA Worker + 强超时保护），返回 (节点列表, 是否被截断)。"""
+    enable_dpi_awareness()
+    budget = max(0.2, float(time_budget_sec))
+    deadline = time.monotonic() + budget
+    raw_items: list[dict] = []
+    cancel_event = threading.Event()
+
+    fut = _UIA_WORKER.submit(
+        _walk_uia_tree_in_sta,
+        target_hwnd,
+        target_rect,
+        max_nodes,
+        max_depth,
+        deadline,
+        cancel_event,
+        raw_items,
+    )
+    try:
+        truncated = bool(fut.result(timeout=budget + 0.15))
+    except concurrent.futures.TimeoutError:
+        cancel_event.set()
+        fut.cancel()
+        truncated = True
+    except Exception:
+        cancel_event.set()
+        truncated = False
+
+    return _finalize_raw_items(raw_items, max_nodes=max_nodes, truncated=truncated)
+
+
+def _control_belongs_to_hwnd(ctrl: Any, target_hwnd: int) -> bool:
+    """通过 GetAncestor(NativeWindowHandle, GA_ROOT) 校验 UIA 控件归属目标顶层窗口。"""
+    if target_hwnd <= 0:
+        return True
+    cur = ctrl
+    for _ in range(12):
+        if cur is None:
+            break
+        try:
+            hwnd = int(cur.NativeWindowHandle or 0)
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            if hwnd == target_hwnd:
+                return True
+            if _user32 is not None:
+                try:
+                    root = int(_user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+                    return root == target_hwnd
+                except Exception:
+                    return hwnd == target_hwnd
+            return hwnd == target_hwnd
+        try:
+            cur = cur.GetParentControl()
+        except Exception:
+            break
+    return False
+
+
+def _uia_set_value_in_sta(
+    target_hwnd: int,
+    ref_node: UiaNode,
+    text: str,
+) -> bool:
+    cx = (ref_node.physical_rect.left + ref_node.physical_rect.right) // 2
+    cy = (ref_node.physical_rect.top + ref_node.physical_rect.bottom) // 2
+    ctrl = auto.ControlFromPoint(cx, cy)
+    if ctrl is None:
+        return False
+    if target_hwnd > 0 and not _control_belongs_to_hwnd(ctrl, int(target_hwnd)):
+        return False
+    try:
+        if bool(ctrl.IsPassword):
+            return False
+    except Exception:
+        pass
+    vp = ctrl.GetValuePattern()
+    if vp is None or vp.IsReadOnly:
+        return False
+    vp.SetValue(text)
+    return (vp.Value or "") == text
+
+
 def try_uia_set_value(
     target_hwnd: int,
     ref_node: UiaNode | None,
     text: str,
 ) -> bool:
-    """尝试通过 UIA ValuePattern 直接设置文本（Tier 1 中文无损输入）。"""
+    """尝试通过 UIA ValuePattern 直接设置文本（校验 target_hwnd 归属与 IsPassword）。"""
     if ref_node is None or ref_node.is_password or ref_node.readonly:
         return False
     if ref_node.role not in {"Edit", "Document", "ComboBox"}:
         return False
     try:
-        with auto.UIAutomationInitializerInThread():
-            cx = (ref_node.physical_rect.left + ref_node.physical_rect.right) // 2
-            cy = (ref_node.physical_rect.top + ref_node.physical_rect.bottom) // 2
-            ctrl = auto.ControlFromPoint(cx, cy)
-            if ctrl is None:
-                return False
-            vp = ctrl.GetValuePattern()
-            if vp is None or vp.IsReadOnly:
-                return False
-            vp.SetValue(text)
-            return (vp.Value or "") == text
+        fut = _UIA_WORKER.submit(_uia_set_value_in_sta, int(target_hwnd or 0), ref_node, text)
+        return bool(fut.result(timeout=1.0))
     except Exception:
         return False

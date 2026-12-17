@@ -12,11 +12,17 @@ from pathlib import Path
 from typing import Callable
 
 from agyuse.config import get_failsafe_lock_path, load_policy_config
-from agyuse.dpi import get_cursor_pos, get_primary_monitor
+from agyuse.dpi import get_cursor_pos, get_virtual_screen_rect
 
 VK_ESCAPE = 0x1B
 VK_CONTROL = 0x11
 VK_MENU = 0x12
+
+try:
+    ctypes.windll.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
+except Exception:  # pragma: no cover
+    pass
 
 
 class FailsafeMonitor:
@@ -41,9 +47,9 @@ class FailsafeMonitor:
         self._self_escape_until: float = 0.0
         self._prev_hotkey_down: bool = False
         self._corner_armed: bool = False
-        # 缓存主屏物理矩形（每 5 秒刷新一次，避免 25ms 轮询频繁枚举显示器）
-        self._cached_primary_rect = None
-        self._primary_rect_expires_at: float = 0.0
+        # 缓存虚拟桌面物理矩形（每 5 秒刷新一次，避免 25ms 轮询频繁查询）
+        self._cached_virtual_rect = None
+        self._virtual_rect_expires_at: float = 0.0
 
         self._restore_from_disk()
 
@@ -57,10 +63,19 @@ class FailsafeMonitor:
                 self._trip_reason = "persisted failsafe lock"
             self._tripped.set()
 
+    @staticmethod
+    def _drain_escape_latch() -> None:
+        """读取一次 GetAsyncKeyState(VK_ESCAPE) 清零 0x0001 历史按下标志位。"""
+        try:
+            ctypes.windll.user32.GetAsyncKeyState(VK_ESCAPE)
+        except Exception:
+            pass
+
     def start(self) -> None:
         """启动后台哨兵线程（幂等）。"""
         if self._thread is not None and self._thread.is_alive():
             return
+        self._drain_escape_latch()
         self._stop_thread.clear()
         self._thread = threading.Thread(
             target=self._watch_loop, name="AGYUseFailsafeMonitor", daemon=True
@@ -83,6 +98,7 @@ class FailsafeMonitor:
         try:
             yield
         finally:
+            self._drain_escape_latch()
             with self._state_lock:
                 self._self_escape_until = max(
                     self._self_escape_until, time.monotonic() + (grace_ms / 1000.0)
@@ -92,27 +108,28 @@ class FailsafeMonitor:
         if mode == "none":
             return False
         user32 = ctypes.windll.user32
-        esc_down = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        esc_state = int(user32.GetAsyncKeyState(VK_ESCAPE))
+        esc_hit = bool(esc_state & 0x8001)
         if mode == "esc":
             with self._state_lock:
                 if time.monotonic() <= self._self_escape_until:
                     return False
-            return esc_down
+            return esc_hit
         if mode == "ctrl+alt+esc":
             ctrl_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
             alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-            return esc_down and ctrl_down and alt_down
+            return esc_hit and ctrl_down and alt_down
         return False
 
     def _is_in_corner(self) -> bool:
         now = time.monotonic()
-        if self._cached_primary_rect is None or now >= self._primary_rect_expires_at:
-            self._cached_primary_rect = get_primary_monitor().physical_rect
-            self._primary_rect_expires_at = now + 5.0
-        rect = self._cached_primary_rect
+        if self._cached_virtual_rect is None or now >= self._virtual_rect_expires_at:
+            self._cached_virtual_rect = get_virtual_screen_rect()
+            self._virtual_rect_expires_at = now + 5.0
+        rect = self._cached_virtual_rect
         x, y = get_cursor_pos()
         in_corner = (x <= rect.left + 4) and (y <= rect.top + 4)
-        # 仅当鼠标先离开过角落后再进入时触发，防止鼠标启动时恰好在左上角即锁死
+        # 仅当鼠标先离开过虚拟桌面最左上外角后再进入时触发，防止多屏跨主屏 (0,0) 误触或启动即锁死
         if not in_corner:
             self._corner_armed = True
             return False
