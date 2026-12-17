@@ -5,8 +5,8 @@
 ## 开发环境搭建
 
 ```powershell
-git clone https://github.com/GasYt/AGY-use.git
-cd AGY-use
+git clone https://github.com/GasYt/Antigravity-use.git
+cd Antigravity-use
 uv sync --python 3.12 --extra dev
 ```
 
