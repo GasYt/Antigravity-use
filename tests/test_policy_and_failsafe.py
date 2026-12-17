@@ -1,0 +1,76 @@
+"""安全策略分级、宿主保护开关、UAC 拦截与 Failsafe 急停闭环测试。"""
+
+from agyuse.config import PolicyConfig, save_policy_config
+from agyuse.dpi import Rect
+from agyuse.failsafe import FailsafeMonitor
+from agyuse.policy import PolicyEngine, WindowInfo
+
+
+def _win(process: str, elevated: bool = False) -> WindowInfo:
+    return WindowInfo(
+        hwnd=1001,
+        pid=999,
+        process=process,
+        title="Test Window",
+        rect=Rect(0, 0, 800, 600),
+        is_foreground=True,
+        is_minimized=False,
+        is_elevated=elevated,
+    )
+
+
+def test_policy_tiers_and_host_toggle(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "policy.json"
+    audit_path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
+
+    engine = PolicyEngine(config_path=cfg_path, audit_path=audit_path)
+
+    # 白名单允许
+    ok, tier, _ = engine.check_write_permission(_win("notepad.exe"), "click")
+    assert ok is True and tier == "allow"
+
+    # confirm_required 在进程内允许放行（由 PreToolUse 负责 ask）
+    ok, tier, _ = engine.check_write_permission(_win("pwsh.exe"), "type")
+    assert ok is True and tier == "confirm_required"
+
+    # UAC 硬拦截
+    ok, tier, _ = engine.check_write_permission(_win("consent.exe"), "click")
+    assert ok is False and tier == "hard_block"
+
+    # 宿主保护默认开启
+    ok, tier, _ = engine.check_write_permission(_win("Antigravity.exe"), "click")
+    assert ok is False and tier == "host_protected"
+
+    # 关闭宿主保护后允许进入 confirm_required
+    cfg = PolicyConfig(protect_host_app=False)
+    save_policy_config(cfg, path=cfg_path)
+    ok, tier, _ = engine.check_write_permission(_win("Antigravity.exe"), "click")
+    assert ok is True and tier == "confirm_required"
+
+    # 未列出进程默认拒绝
+    ok, tier, _ = engine.check_write_permission(_win("unknown_app.exe"), "click")
+    assert ok is False and tier == "unlisted"
+
+
+def test_failsafe_trip_and_reset(tmp_path):
+    released = {"count": 0}
+    lock_path = tmp_path / "failsafe.lock"
+    fs = FailsafeMonitor(
+        lock_path=lock_path,
+        on_trip_release_inputs=lambda: released.__setitem__("count", released["count"] + 1),
+    )
+    assert fs.is_tripped() is False
+
+    fs.trip("test physical esc")
+    assert fs.is_tripped() is True
+    assert lock_path.exists()
+    assert released["count"] == 1
+
+    # 模拟重启后从锁文件恢复锁定状态
+    fs2 = FailsafeMonitor(lock_path=lock_path)
+    assert fs2.is_tripped() is True
+
+    fs2.reset("user approved")
+    assert fs2.is_tripped() is False
+    assert not lock_path.exists()

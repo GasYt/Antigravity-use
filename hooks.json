@@ -1,0 +1,17 @@
+{
+  "agyuse-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^(mcp_.*agyuse.*|call_mcp_tool|mcp_tool)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hooks\\run_hook.cmd",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

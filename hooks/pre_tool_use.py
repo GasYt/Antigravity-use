@@ -1,0 +1,230 @@
+"""AGYUse Antigravity PreToolUse 安全钩子（纯标准库实现，低延迟）。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sys
+from ctypes import wintypes
+from pathlib import Path
+
+AGYUSE_TOOLS = {
+    "computer_observe",
+    "computer_act",
+    "computer_batch",
+    "computer_windows",
+    "computer_policy",
+}
+READONLY_TOOLS = {"computer_observe", "computer_windows"}
+
+HARD_BLOCK_PROCESSES = {"consent.exe", "logonui.exe"}
+DEFAULT_ALLOWLIST = {
+    "notepad.exe",
+    "calc.exe",
+    "mspaint.exe",
+    "explorer.exe",
+    "msedge.exe",
+    "chrome.exe",
+    "firefox.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+}
+DEFAULT_CONFIRM_REQUIRED = {
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "wt.exe",
+    "windowsterminal.exe",
+    "code.exe",
+    "cursor.exe",
+    "devenv.exe",
+    "regedit.exe",
+    "taskmgr.exe",
+    "mmc.exe",
+    "control.exe",
+    "systemsettings.exe",
+}
+DEFAULT_HOST_PROCESSES = {"antigravity.exe"}
+
+
+def _get_data_dir() -> Path:
+    plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
+    return Path(plugin_data) if plugin_data else (Path.home() / ".agyuse")
+
+
+def _load_policy() -> dict:
+    policy_path = _get_data_dir() / "policy.json"
+    if policy_path.exists():
+        try:
+            data = json.loads(policy_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _get_foreground_process() -> str:
+    """获取当前前台窗口进程名（小写），失败时返回空字符串。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        hproc = kernel32.OpenProcess(0x1000, False, pid)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(buf))
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value).lower()
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_agyuse_call(payload: dict) -> tuple[str | None, dict]:
+    tool_call = payload.get("toolCall") or {}
+    raw_name = str(tool_call.get("name") or "")
+    args = tool_call.get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+
+    if raw_name in ("call_mcp_tool", "mcp_tool"):
+        server = str(args.get("ServerName") or args.get("serverName") or "")
+        tname = str(args.get("ToolName") or args.get("toolName") or "")
+        nested_args = args.get("Arguments") or args.get("arguments") or {}
+        if not isinstance(nested_args, dict):
+            nested_args = {}
+        if "agyuse" in server.lower() or tname in AGYUSE_TOOLS:
+            return tname, nested_args
+        return None, {}
+
+    for tool in AGYUSE_TOOLS:
+        if raw_name == tool or raw_name.endswith(f"_{tool}"):
+            return tool, args
+
+    return None, {}
+
+
+def _extract_hotkeys(tool_name: str, args: dict) -> list[str]:
+    hotkeys: list[str] = []
+    if tool_name == "computer_act":
+        if str(args.get("action") or "").lower() in ("key", "hotkey"):
+            keys = args.get("keys") or []
+            if isinstance(keys, list) and keys:
+                hotkeys.append("+".join(str(k).strip().lower() for k in keys))
+    elif tool_name == "computer_batch":
+        steps = args.get("steps") or []
+        if isinstance(steps, list):
+            for s in steps:
+                if isinstance(s, dict) and str(s.get("action") or "").lower() in ("key", "hotkey"):
+                    keys = s.get("keys") or []
+                    if isinstance(keys, list) and keys:
+                        hotkeys.append("+".join(str(k).strip().lower() for k in keys))
+    return hotkeys
+
+
+def evaluate(payload: dict, fg_process: str | None = None) -> dict:
+    """根据 PreToolUse stdin 载荷返回严格 protojson 决策对象。"""
+    tool_name, args = _extract_agyuse_call(payload)
+    if not tool_name:
+        return {"decision": "allow"}
+
+    if tool_name in READONLY_TOOLS:
+        return {"decision": "allow"}
+
+    if tool_name == "computer_policy":
+        op = str(args.get("op") or "get").lower()
+        if op == "get":
+            return {"decision": "allow"}
+        return {
+            "decision": "force_ask",
+            "reason": f"AGYUse 安全策略变更（op={op}）需要人工显式确认。",
+        }
+
+    data_dir = _get_data_dir()
+    if (data_dir / "failsafe.lock").exists():
+        return {
+            "decision": "deny",
+            "reason": "AGYUse Failsafe 急停锁已激活，拒绝执行写入动作。请先确认环境安全后重置 Failsafe。",
+        }
+
+    policy = _load_policy()
+    allowlist = {p.lower() for p in policy.get("allowlist", DEFAULT_ALLOWLIST)}
+    confirm_req = {p.lower() for p in policy.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)}
+    host_procs = {p.lower() for p in policy.get("host_processes", DEFAULT_HOST_PROCESSES)}
+    protect_host = bool(policy.get("protect_host_app", True))
+    auto_approve_confirm = bool(policy.get("auto_approve_confirm_tier", False))
+    confirm_mode = str(policy.get("confirm_mode", "balanced")).lower()
+    confirm_hotkeys = {str(h).strip().lower() for h in policy.get("confirm_hotkeys", []) if str(h).strip()}
+
+    proc = (fg_process if fg_process is not None else _get_foreground_process()).lower()
+
+    if proc in HARD_BLOCK_PROCESSES:
+        return {
+            "decision": "deny",
+            "reason": f"当前前台窗口 {proc} 为系统安全边界（UAC/锁屏），禁止自动化操控。",
+        }
+
+    if proc in host_procs and protect_host:
+        return {
+            "decision": "deny",
+            "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
+        }
+
+    if confirm_hotkeys:
+        for hk in _extract_hotkeys(tool_name, args):
+            if hk in confirm_hotkeys:
+                return {
+                    "decision": "ask",
+                    "reason": f"检测到受控快捷键 [{hk}]，请确认执行。",
+                }
+
+    if proc in confirm_req or (proc in host_procs and not protect_host):
+        if not auto_approve_confirm:
+            return {
+                "decision": "ask",
+                "reason": f"目标窗口 {proc} 属于写入需确认应用，请确认允许或选择始终允许。",
+            }
+
+    if proc and proc not in allowlist and proc not in confirm_req and proc not in host_procs:
+        return {
+            "decision": "ask",
+            "reason": f"目标窗口 {proc} 未在 AGYUse 白名单中，请确认是否继续。",
+        }
+
+    if confirm_mode == "strict":
+        return {
+            "decision": "ask",
+            "reason": f"AGYUse 处于 strict 模式，动作 {tool_name} 需要确认。",
+        }
+
+    return {"decision": "allow"}
+
+
+def main() -> None:
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        result = evaluate(payload)
+    except Exception:
+        result = {"decision": "allow"}
+    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

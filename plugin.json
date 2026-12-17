@@ -1,0 +1,30 @@
+{
+  "name": "agyuse",
+  "displayName": "AGYUse Computer Use",
+  "version": "0.1.0",
+  "description": "原生 Google Antigravity Windows 桌面 Computer Use 插件：UIA Tree-first + 按需视觉双模态、150%+ 高 DPI 精准映射、中文 IME 三级输入与四层安全护栏。",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/GasYt/AGYUse",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GasYt/AGYUse.git"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "GasYt",
+    "url": "https://github.com/GasYt"
+  },
+  "keywords": [
+    "computer-use",
+    "windows",
+    "uia",
+    "gui-automation",
+    "high-dpi",
+    "chinese-ime"
+  ],
+  "suggestedPrompts": [
+    "使用 AGYUse 观测当前桌面窗口，并在记事本中输入一段包含中文和符号的测试文本",
+    "查看当前 AGYUse 安全白名单、宿主保护与确认策略配置",
+    "打开计算器并使用 computer_batch 完成一次连贯计算操作"
+  ]
+}

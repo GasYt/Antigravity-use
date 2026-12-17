@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "agyuse_mcp": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "--python",
+        "3.12",
+        "agyuse-mcp"
+      ],
+      "tools": {
+        "computer_observe": {
+          "eager": true
+        },
+        "computer_act": {
+          "eager": true
+        },
+        "computer_batch": {
+          "eager": true
+        },
+        "computer_windows": {
+          "eager": true
+        },
+        "computer_policy": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

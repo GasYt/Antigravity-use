@@ -1,0 +1,192 @@
+"""独立后台线程 Failsafe 急停哨兵：监听物理 Esc（或配置热键）与屏幕角落热区。"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+from agyuse.config import get_failsafe_lock_path, load_policy_config
+from agyuse.dpi import get_cursor_pos, get_primary_monitor
+
+VK_ESCAPE = 0x1B
+VK_CONTROL = 0x11
+VK_MENU = 0x12
+
+
+class FailsafeMonitor:
+    """独立守护线程急停监控器，防止 Agent 失控时无法中止。"""
+
+    def __init__(
+        self,
+        lock_path: Path | None = None,
+        on_trip_release_inputs: Callable[[], None] | None = None,
+        poll_interval_sec: float = 0.025,
+    ) -> None:
+        self._lock_path = lock_path or get_failsafe_lock_path()
+        self._on_trip = on_trip_release_inputs
+        self._poll_interval = poll_interval_sec
+        self._state_lock = threading.Lock()
+        self._tripped = threading.Event()
+        self._stop_thread = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._trip_reason: str = ""
+        self._trip_time: str = ""
+        # 避免 AGYUse 自身注入 VK_ESCAPE 时误触发 Failsafe
+        self._self_escape_until: float = 0.0
+        self._prev_hotkey_down: bool = False
+        self._corner_armed: bool = False
+
+        self._restore_from_disk()
+
+    def _restore_from_disk(self) -> None:
+        if self._lock_path.exists():
+            try:
+                data = json.loads(self._lock_path.read_text(encoding="utf-8"))
+                self._trip_reason = str(data.get("reason", "persisted failsafe lock"))
+                self._trip_time = str(data.get("tripped_at", ""))
+            except Exception:
+                self._trip_reason = "persisted failsafe lock"
+            self._tripped.set()
+
+    def start(self) -> None:
+        """启动后台哨兵线程（幂等）。"""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_thread.clear()
+        self._thread = threading.Thread(
+            target=self._watch_loop, name="AGYUseFailsafeMonitor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """停止后台哨兵线程。"""
+        self._stop_thread.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    @contextmanager
+    def suppress_self_escape(self, grace_ms: int = 150):
+        """在程序自身发送 Esc 按键期间暂时屏蔽 Esc 急停检测。"""
+        with self._state_lock:
+            self._self_escape_until = max(
+                self._self_escape_until, time.monotonic() + (grace_ms / 1000.0)
+            )
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._self_escape_until = max(
+                    self._self_escape_until, time.monotonic() + (grace_ms / 1000.0)
+                )
+
+    def _is_hotkey_pressed(self, mode: str) -> bool:
+        if mode == "none":
+            return False
+        user32 = ctypes.windll.user32
+        esc_down = bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+        if mode == "esc":
+            with self._state_lock:
+                if time.monotonic() <= self._self_escape_until:
+                    return False
+            return esc_down
+        if mode == "ctrl+alt+esc":
+            ctrl_down = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+            alt_down = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+            return esc_down and ctrl_down and alt_down
+        return False
+
+    def _is_in_corner(self) -> bool:
+        mon = get_primary_monitor()
+        rect = mon.physical_rect
+        x, y = get_cursor_pos()
+        in_corner = (x <= rect.left + 4) and (y <= rect.top + 4)
+        # 仅当鼠标先离开过角落后再进入时触发，防止鼠标启动时恰好在左上角即锁死
+        if not in_corner:
+            self._corner_armed = True
+            return False
+        return self._corner_armed
+
+    def _watch_loop(self) -> None:
+        while not self._stop_thread.is_set():
+            try:
+                if not self._tripped.is_set():
+                    cfg = load_policy_config()
+                    hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
+                    if hotkey_now and not self._prev_hotkey_down:
+                        self.trip(f"Failsafe hotkey triggered ({cfg.failsafe_hotkey})")
+                    self._prev_hotkey_down = hotkey_now
+
+                    if cfg.failsafe_corner and not self._tripped.is_set():
+                        if self._is_in_corner():
+                            self.trip("Failsafe top-left screen corner triggered")
+            except Exception:
+                pass
+            self._stop_thread.wait(self._poll_interval)
+
+    def trip(self, reason: str) -> None:
+        """触发急停，写入锁文件并释放潜在卡住的按键。"""
+        with self._state_lock:
+            if self._tripped.is_set():
+                return
+            self._trip_reason = reason
+            self._trip_time = datetime.now(timezone.utc).isoformat()
+            self._tripped.set()
+            try:
+                self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+                self._lock_path.write_text(
+                    json.dumps(
+                        {"tripped": True, "reason": reason, "tripped_at": self._trip_time},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+        if self._on_trip is not None:
+            try:
+                self._on_trip()
+            except Exception:
+                pass
+
+    def reset(self, reason: str = "manual reset") -> dict:
+        """人工确认后解除急停锁定。"""
+        with self._state_lock:
+            prev_reason = self._trip_reason
+            self._tripped.clear()
+            self._trip_reason = ""
+            self._trip_time = ""
+            self._prev_hotkey_down = False
+            self._corner_armed = False
+            if self._lock_path.exists():
+                try:
+                    self._lock_path.unlink()
+                except Exception:
+                    pass
+        return {"reset": True, "previous_reason": prev_reason, "reset_reason": reason}
+
+    def is_tripped(self) -> bool:
+        """检查是否处于急停锁定状态（含磁盘锁同步）。"""
+        if self._tripped.is_set():
+            return True
+        if self._lock_path.exists():
+            self._restore_from_disk()
+            return True
+        return False
+
+    def status(self) -> dict:
+        """返回当前 Failsafe 状态快照。"""
+        tripped = self.is_tripped()
+        return {
+            "tripped": tripped,
+            "reason": self._trip_reason if tripped else "",
+            "tripped_at": self._trip_time if tripped else "",
+            "lock_path": str(self._lock_path),
+        }
