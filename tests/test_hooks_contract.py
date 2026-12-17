@@ -47,8 +47,30 @@ def test_hook_decisions_contract(monkeypatch, tmp_path):
     res = mod.evaluate(
         {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
         fg_process="notepad.exe",
+        fg_title="无标题 - 记事本",
     )
     assert res["decision"] == "allow"
+
+    # 白名单浏览器打开敏感支付/Checkout 标题时触发 ask 确认
+    res_pay = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
+        fg_process="msedge.exe",
+        fg_title="Stripe Checkout - Payment",
+    )
+    assert res_pay["decision"] == "ask"
+    assert "checkout" in res_pay["reason"].lower()
+
+    # 清空 confirm_title_keywords 后放行
+    (tmp_path / "policy.json").write_text(
+        json.dumps({"confirm_title_keywords": []}), encoding="utf-8"
+    )
+    res_pay_off = mod.evaluate(
+        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_act", "args": {"action": "click"}}},
+        fg_process="msedge.exe",
+        fg_title="Stripe Checkout - Payment",
+    )
+    assert res_pay_off["decision"] == "allow"
+    (tmp_path / "policy.json").unlink()
 
     # Alt+F4 与 Shift+Delete 默认不再拦截
     res_altf4 = mod.evaluate(

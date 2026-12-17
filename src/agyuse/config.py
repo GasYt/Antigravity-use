@@ -44,6 +44,19 @@ DEFAULT_CONFIRM_REQUIRED: list[str] = [
 
 DEFAULT_HOST_PROCESSES: list[str] = ["antigravity.exe"]
 
+DEFAULT_CONFIRM_TITLE_KEYWORDS: list[str] = [
+    "支付",
+    "收银台",
+    "付款",
+    "checkout",
+    "payment",
+    "billing",
+    "2fa",
+    "两步验证",
+    "双因素",
+    "授权登录",
+]
+
 
 def get_data_dir() -> Path:
     """获取 AGYUse 持久化数据目录，优先使用插件环境变量 PLUGIN_DATA。"""
@@ -82,6 +95,10 @@ class PolicyConfig:
     auto_approve_confirm_tier: bool = False
     confirm_mode: Literal["balanced", "strict"] = "balanced"
     confirm_hotkeys: list[str] = field(default_factory=list)
+    confirm_title_keywords: list[str] = field(
+        default_factory=lambda: list(DEFAULT_CONFIRM_TITLE_KEYWORDS)
+    )
+    visual_indicator: bool = False
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] = "esc"
     failsafe_corner: bool = True
 
@@ -93,6 +110,9 @@ class PolicyConfig:
         )
         self.host_processes = sorted({p.strip().lower() for p in self.host_processes if p.strip()})
         self.confirm_hotkeys = [h.strip().lower() for h in self.confirm_hotkeys if h.strip()]
+        self.confirm_title_keywords = [
+            k.strip().lower() for k in self.confirm_title_keywords if k.strip()
+        ]
         if self.confirm_mode not in ("balanced", "strict"):
             self.confirm_mode = "balanced"
         if self.failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
@@ -146,6 +166,10 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
                     auto_approve_confirm_tier=bool(raw.get("auto_approve_confirm_tier", False)),
                     confirm_mode=raw.get("confirm_mode", "balanced"),
                     confirm_hotkeys=list(raw.get("confirm_hotkeys", [])),
+                    confirm_title_keywords=list(
+                        raw.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
+                    ),
+                    visual_indicator=bool(raw.get("visual_indicator", False)),
                     failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
                     failsafe_corner=bool(raw.get("failsafe_corner", True)),
                 ).normalized()

@@ -74,3 +74,14 @@ def test_open_clipboard_with_retry_recovers_after_transient_busy(monkeypatch):
     monkeypatch.setattr(input_win32.ctypes.windll, "user32", _FakeUser32())
     assert input_win32._open_clipboard_with_retry(retries=5, delay_sec=0.001) is True
     assert attempts["n"] == 3
+
+
+def test_long_text_skips_clipboard_when_non_text_present(monkeypatch):
+    calls = []
+    monkeypatch.setattr(input_win32, "_clipboard_has_non_text_data", lambda: True)
+    monkeypatch.setattr(input_win32, "send_unicode_text", lambda _t: calls.append("unicode"))
+    monkeypatch.setattr(input_win32, "paste_text_with_restore", lambda _t: calls.append("paste") or True)
+
+    used = input_win32.type_text("A" * 400, method="auto")
+    assert used == "unicode"
+    assert calls == ["unicode"]

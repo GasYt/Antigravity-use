@@ -25,6 +25,7 @@ from agyuse.policy import (
     list_top_windows,
 )
 from agyuse.uia import UiaNode
+from agyuse.visual_indicator import flash_click_indicator
 
 MAX_BATCH_STEPS = 12
 MAX_WAIT_MS = 10000
@@ -180,6 +181,15 @@ class ActionExecutor:
             )
             if not allowed:
                 raise PermissionError(reason)
+
+            if self._policy.config.visual_indicator and act in {
+                "click",
+                "double_click",
+                "right_click",
+                "middle_click",
+                "drag",
+            }:
+                flash_click_indicator(px, py)
 
             if act == "move":
                 move_physical(px, py)

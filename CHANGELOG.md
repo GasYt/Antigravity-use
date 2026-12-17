@@ -1,5 +1,12 @@
 # 更新日志 (Changelog)
 
+## [v0.2.0] - 2026-12-17
+
+### 新增与优化
+- **窗口标题级敏感页面门控**（`hooks/pre_tool_use.py`, `config.py`, `server.py`）：即使处于白名单应用（如浏览器），若前台窗口标题命中支付、收银台、2FA、授权登录等敏感关键词（可配置 `confirm_title_keywords`），自动触发 `ask` 弹窗确认。
+- **非文本剪贴板无损保护**（`input_win32.py`）：长文本自动输入前检测剪贴板是否含有图片（`CF_BITMAP`/`CF_DIB`）或文件（`CF_HDROP`），若有则跳过剪贴板粘贴改走 `KEYEVENTF_UNICODE`，绝不覆盖用户剪贴板内容。
+- **可选点击视觉指示环**（`visual_indicator.py`, `executor.py`, `server.py`）：新增 `visual_indicator` 开关（默认 `false`），开启后在点击/拖拽坐标处异步闪烁 180ms 无焦点半透明极光圆环。
+
 ## [v0.1.0] - 2026-12-17
 
 ### 新增特性

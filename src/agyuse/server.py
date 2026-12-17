@@ -263,12 +263,15 @@ def computer_policy(
         "set_confirm_mode",
         "set_protect_host_app",
         "set_auto_approve_confirm_tier",
+        "set_visual_indicator",
+        "set_confirm_title_keywords",
         "set_failsafe_hotkey",
         "reset_failsafe",
     ] = "get",
     process_name: str | None = None,
     confirm_mode: Literal["balanced", "strict"] | None = None,
     enabled: bool | None = None,
+    keywords: list[str] | None = None,
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] | None = None,
     reason: str | None = None,
 ) -> str:
@@ -286,6 +289,8 @@ def computer_policy(
                 "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
                 "confirm_mode": cfg.confirm_mode,
                 "confirm_hotkeys": cfg.confirm_hotkeys,
+                "confirm_title_keywords": cfg.confirm_title_keywords,
+                "visual_indicator": cfg.visual_indicator,
                 "failsafe_hotkey": cfg.failsafe_hotkey,
                 "failsafe_corner": cfg.failsafe_corner,
                 "failsafe": _failsafe.status(),
@@ -324,6 +329,16 @@ def computer_policy(
             return json.dumps({"ok": False, "error": "缺少 enabled 布尔值"}, ensure_ascii=False)
         cfg.auto_approve_confirm_tier = bool(enabled)
         save_policy_config(cfg)
+    elif op == "set_visual_indicator":
+        if enabled is None:
+            return json.dumps({"ok": False, "error": "缺少 enabled 布尔值"}, ensure_ascii=False)
+        cfg.visual_indicator = bool(enabled)
+        save_policy_config(cfg)
+    elif op == "set_confirm_title_keywords":
+        if keywords is None:
+            return json.dumps({"ok": False, "error": "缺少 keywords 列表"}, ensure_ascii=False)
+        cfg.confirm_title_keywords = list(keywords)
+        save_policy_config(cfg)
     elif op == "set_failsafe_hotkey":
         if failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
             return json.dumps({"ok": False, "error": "failsafe_hotkey 无效"}, ensure_ascii=False)
@@ -342,6 +357,8 @@ def computer_policy(
             "allowlist": cfg.allowlist,
             "protect_host_app": cfg.protect_host_app,
             "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
+            "visual_indicator": cfg.visual_indicator,
+            "confirm_title_keywords": cfg.confirm_title_keywords,
             "confirm_mode": cfg.confirm_mode,
             "failsafe_hotkey": cfg.failsafe_hotkey,
         },

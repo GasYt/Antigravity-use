@@ -96,3 +96,11 @@ def test_policy_config_cache_and_invalidation(tmp_path):
     c3 = load_policy_config(cfg_path)
     assert c3.protect_host_app is False
     assert c2.protect_host_app is True
+
+    save_policy_config(
+        PolicyConfig(visual_indicator=True, confirm_title_keywords=["Pay", "支付"]),
+        path=cfg_path,
+    )
+    c4 = load_policy_config(cfg_path)
+    assert c4.visual_indicator is True
+    assert c4.confirm_title_keywords == ["pay", "支付"]

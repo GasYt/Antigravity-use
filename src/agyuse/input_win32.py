@@ -154,6 +154,8 @@ def _configure_win32_prototypes() -> None:
     user32.CloseClipboard.restype = wintypes.BOOL
     user32.EmptyClipboard.argtypes = []
     user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
     user32.GetClipboardData.argtypes = [wintypes.UINT]
     user32.GetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
@@ -402,6 +404,17 @@ def _set_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
+def _clipboard_has_non_text_data() -> bool:
+    """检测剪贴板是否包含图片或文件等非纯文本格式，防止长文本粘贴覆盖用户数据。"""
+    user32 = ctypes.windll.user32
+    has_text = bool(user32.IsClipboardFormatAvailable(CF_UNICODETEXT))
+    # CF_BITMAP=2, CF_DIB=8, CF_HDROP=15
+    has_non_text = any(
+        bool(user32.IsClipboardFormatAvailable(fmt)) for fmt in (2, 8, 15)
+    )
+    return has_non_text and not has_text
+
+
 def paste_text_with_restore(text: str) -> bool:
     """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、Ctrl+V 并恢复原剪贴板。"""
     with _CLIPBOARD_LOCK:
@@ -446,7 +459,7 @@ def type_text(
         if try_uia_set_value(target_hwnd, ref_node, text):
             return "uia"
 
-    if len(text) <= 300:
+    if len(text) <= 300 or _clipboard_has_non_text_data():
         send_unicode_text(text)
         return "unicode"
 

@@ -106,6 +106,8 @@ cd AGY-use
   "auto_approve_confirm_tier": false,
   "confirm_mode": "balanced",
   "confirm_hotkeys": [],
+  "confirm_title_keywords": ["支付", "收银台", "付款", "checkout", "payment", "billing", "2fa", "两步验证", "双因素", "授权登录"],
+  "visual_indicator": false,
   "failsafe_hotkey": "esc",
   "failsafe_corner": true
 }

@@ -47,6 +47,18 @@ DEFAULT_CONFIRM_REQUIRED = {
     "systemsettings.exe",
 }
 DEFAULT_HOST_PROCESSES = {"antigravity.exe"}
+DEFAULT_CONFIRM_TITLE_KEYWORDS = [
+    "支付",
+    "收银台",
+    "付款",
+    "checkout",
+    "payment",
+    "billing",
+    "2fa",
+    "两步验证",
+    "双因素",
+    "授权登录",
+]
 
 
 def _get_data_dir() -> Path:
@@ -66,33 +78,42 @@ def _load_policy() -> dict:
     return {}
 
 
-def _get_foreground_process() -> str:
-    """获取当前前台窗口进程名（小写），失败时返回空字符串。"""
+def _get_foreground_window() -> tuple[str, str]:
+    """获取当前前台窗口 (进程名小写, 窗口标题)，失败时返回空字符串。"""
     if sys.platform != "win32":
-        return ""
+        return "", ""
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
-            return ""
+            return "", ""
+
+        title = ""
+        tlen = user32.GetWindowTextLengthW(hwnd)
+        if tlen > 0:
+            tbuf = ctypes.create_unicode_buffer(tlen + 1)
+            user32.GetWindowTextW(hwnd, tbuf, tlen + 1)
+            title = tbuf.value
+
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value:
-            return ""
+            return "", title
         hproc = kernel32.OpenProcess(0x1000, False, pid)
         if not hproc:
-            return ""
+            return "", title
         try:
             buf = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(len(buf))
             if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
-                return os.path.basename(buf.value).lower()
+                return os.path.basename(buf.value).lower(), title
         finally:
             kernel32.CloseHandle(hproc)
+        return "", title
     except Exception:
         pass
-    return ""
+    return "", ""
 
 
 def _extract_agyuse_call(payload: dict) -> tuple[str | None, dict]:
@@ -137,7 +158,11 @@ def _extract_hotkeys(tool_name: str, args: dict) -> list[str]:
     return hotkeys
 
 
-def evaluate(payload: dict, fg_process: str | None = None) -> dict:
+def evaluate(
+    payload: dict,
+    fg_process: str | None = None,
+    fg_title: str | None = None,
+) -> dict:
     """根据 PreToolUse stdin 载荷返回严格 protojson 决策对象。"""
     tool_name, args = _extract_agyuse_call(payload)
     if not tool_name:
@@ -170,8 +195,19 @@ def evaluate(payload: dict, fg_process: str | None = None) -> dict:
     auto_approve_confirm = bool(policy.get("auto_approve_confirm_tier", False))
     confirm_mode = str(policy.get("confirm_mode", "balanced")).lower()
     confirm_hotkeys = {str(h).strip().lower() for h in policy.get("confirm_hotkeys", []) if str(h).strip()}
+    title_keywords = [
+        str(k).strip().lower()
+        for k in policy.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
+        if str(k).strip()
+    ]
 
-    proc = (fg_process if fg_process is not None else _get_foreground_process()).lower()
+    if fg_process is None or fg_title is None:
+        live_proc, live_title = _get_foreground_window()
+        proc = (fg_process if fg_process is not None else live_proc).lower()
+        title = (fg_title if fg_title is not None else live_title).lower()
+    else:
+        proc = fg_process.lower()
+        title = fg_title.lower()
 
     if proc in HARD_BLOCK_PROCESSES:
         return {
@@ -191,6 +227,14 @@ def evaluate(payload: dict, fg_process: str | None = None) -> dict:
                 return {
                     "decision": "ask",
                     "reason": f"检测到受控快捷键 [{hk}]，请确认执行。",
+                }
+
+    if title and title_keywords:
+        for kw in title_keywords:
+            if kw in title:
+                return {
+                    "decision": "ask",
+                    "reason": f"当前窗口标题命中敏感关键词 [{kw}]，请人工确认操作。",
                 }
 
     if proc in confirm_req or (proc in host_procs and not protect_host):
