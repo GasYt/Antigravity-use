@@ -60,3 +60,17 @@ def test_paste_text_restores_clipboard(monkeypatch):
 
     assert input_win32.paste_text_with_restore("TEMP_INJECT") is True
     assert state["clip"] == "ORIGINAL_CLIPBOARD"
+
+
+def test_open_clipboard_with_retry_recovers_after_transient_busy(monkeypatch):
+    attempts = {"n": 0}
+
+    class _FakeUser32:
+        @staticmethod
+        def OpenClipboard(_hwnd):
+            attempts["n"] += 1
+            return 1 if attempts["n"] >= 3 else 0
+
+    monkeypatch.setattr(input_win32.ctypes.windll, "user32", _FakeUser32())
+    assert input_win32._open_clipboard_with_retry(retries=5, delay_sec=0.001) is True
+    assert attempts["n"] == 3

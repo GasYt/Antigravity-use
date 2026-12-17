@@ -1,6 +1,11 @@
 """安全策略分级、宿主保护开关、UAC 拦截与 Failsafe 急停闭环测试。"""
 
-from agyuse.config import PolicyConfig, save_policy_config
+from agyuse.config import (
+    PolicyConfig,
+    clear_policy_cache,
+    load_policy_config,
+    save_policy_config,
+)
 from agyuse.dpi import Rect
 from agyuse.failsafe import FailsafeMonitor
 from agyuse.policy import PolicyEngine, WindowInfo
@@ -74,3 +79,20 @@ def test_failsafe_trip_and_reset(tmp_path):
     fs2.reset("user approved")
     assert fs2.is_tripped() is False
     assert not lock_path.exists()
+
+
+def test_policy_config_cache_and_invalidation(tmp_path):
+    clear_policy_cache()
+    cfg_path = tmp_path / "policy.json"
+
+    c1 = load_policy_config(cfg_path)
+    c2 = load_policy_config(cfg_path)
+    assert c1.protect_host_app is True
+    # 返回副本，外部修改不污染缓存
+    c1.allowlist.append("mutated.exe")
+    assert "mutated.exe" not in load_policy_config(cfg_path).allowlist
+
+    save_policy_config(PolicyConfig(protect_host_app=False), path=cfg_path)
+    c3 = load_policy_config(cfg_path)
+    assert c3.protect_host_app is False
+    assert c2.protect_host_app is True

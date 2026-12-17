@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import time
+from collections import deque
 from dataclasses import dataclass
 
 from agyuse.dpi import Rect, enable_dpi_awareness, rect_to_norm
@@ -96,11 +98,13 @@ def capture_uia_tree(
     target_rect: Rect,
     max_nodes: int = 120,
     max_depth: int = 10,
+    time_budget_sec: float = 2.0,
 ) -> tuple[list[UiaNode], bool]:
     """采集并剪枝目标窗口/桌面的 UIA 树，返回 (节点列表, 是否被截断)。"""
     enable_dpi_awareness()
     raw_items: list[dict] = []
     truncated = False
+    deadline = time.monotonic() + max(0.2, time_budget_sec)
 
     with auto.UIAutomationInitializerInThread():
         if target_hwnd:
@@ -110,15 +114,19 @@ def capture_uia_tree(
         if root is None:
             return [], False
 
-        queue: list[tuple[auto.Control, int]] = [(root, 0)]
+        queue: deque[tuple[auto.Control, int]] = deque([(root, 0)])
         visited = 0
         hard_visit_limit = max(600, max_nodes * 8)
 
         while queue:
-            if visited >= hard_visit_limit or len(raw_items) >= max_nodes * 2:
+            if (
+                visited >= hard_visit_limit
+                or len(raw_items) >= max_nodes * 2
+                or time.monotonic() >= deadline
+            ):
                 truncated = True
                 break
-            ctrl, depth = queue.pop(0)
+            ctrl, depth = queue.popleft()
             visited += 1
             try:
                 if bool(ctrl.IsOffscreen):

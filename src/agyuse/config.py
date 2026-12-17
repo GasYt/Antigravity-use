@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -98,37 +100,77 @@ class PolicyConfig:
         return self
 
 
+_POLICY_CACHE_LOCK = threading.Lock()
+_POLICY_CACHE: dict[Path, tuple[tuple[bool, int, int], PolicyConfig]] = {}
+
+
+def clear_policy_cache() -> None:
+    """清空策略配置内存缓存（主要用于测试隔离）。"""
+    with _POLICY_CACHE_LOCK:
+        _POLICY_CACHE.clear()
+
+
+def _clone_policy(cfg: PolicyConfig) -> PolicyConfig:
+    return copy.deepcopy(cfg)
+
+
 def load_policy_config(path: Path | None = None) -> PolicyConfig:
-    """从磁盘加载策略配置；若文件不存在则返回默认配置。"""
-    target = path or get_policy_path()
-    if not target.exists():
-        return PolicyConfig().normalized()
+    """从磁盘加载策略配置（带 mtime_ns + size 缓存，避免高频磁盘 I/O）。"""
+    target = (path or get_policy_path()).resolve()
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return PolicyConfig().normalized()
-        cfg = PolicyConfig(
-            allowlist=list(raw.get("allowlist", DEFAULT_ALLOWLIST)),
-            confirm_required=list(raw.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)),
-            host_processes=list(raw.get("host_processes", DEFAULT_HOST_PROCESSES)),
-            protect_host_app=bool(raw.get("protect_host_app", True)),
-            auto_approve_confirm_tier=bool(raw.get("auto_approve_confirm_tier", False)),
-            confirm_mode=raw.get("confirm_mode", "balanced"),
-            confirm_hotkeys=list(raw.get("confirm_hotkeys", [])),
-            failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
-            failsafe_corner=bool(raw.get("failsafe_corner", True)),
-        )
-        return cfg.normalized()
-    except Exception:
-        return PolicyConfig().normalized()
+        st = target.stat()
+        sig = (True, int(st.st_mtime_ns), int(st.st_size))
+    except FileNotFoundError:
+        sig = (False, 0, 0)
+    except OSError:
+        sig = (False, -1, -1)
+
+    with _POLICY_CACHE_LOCK:
+        cached = _POLICY_CACHE.get(target)
+        if cached is not None and cached[0] == sig and sig[1] >= 0:
+            return _clone_policy(cached[1])
+
+    if not sig[0]:
+        cfg = PolicyConfig().normalized()
+    else:
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                cfg = PolicyConfig().normalized()
+            else:
+                cfg = PolicyConfig(
+                    allowlist=list(raw.get("allowlist", DEFAULT_ALLOWLIST)),
+                    confirm_required=list(raw.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)),
+                    host_processes=list(raw.get("host_processes", DEFAULT_HOST_PROCESSES)),
+                    protect_host_app=bool(raw.get("protect_host_app", True)),
+                    auto_approve_confirm_tier=bool(raw.get("auto_approve_confirm_tier", False)),
+                    confirm_mode=raw.get("confirm_mode", "balanced"),
+                    confirm_hotkeys=list(raw.get("confirm_hotkeys", [])),
+                    failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
+                    failsafe_corner=bool(raw.get("failsafe_corner", True)),
+                ).normalized()
+        except Exception:
+            cfg = PolicyConfig().normalized()
+
+    if sig[1] >= 0:
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE[target] = (sig, _clone_policy(cfg))
+    return cfg
 
 
 def save_policy_config(cfg: PolicyConfig, path: Path | None = None) -> Path:
-    """将策略配置原子写入磁盘。"""
-    target = path or get_policy_path()
+    """将策略配置原子写入磁盘并同步刷新缓存。"""
+    target = (path or get_policy_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     cfg.normalized()
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(asdict(cfg), ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(target)
+    try:
+        st = target.stat()
+        sig = (True, int(st.st_mtime_ns), int(st.st_size))
+        with _POLICY_CACHE_LOCK:
+            _POLICY_CACHE[target] = (sig, _clone_policy(cfg))
+    except OSError:
+        clear_policy_cache()
     return target

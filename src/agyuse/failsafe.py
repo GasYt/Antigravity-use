@@ -41,6 +41,9 @@ class FailsafeMonitor:
         self._self_escape_until: float = 0.0
         self._prev_hotkey_down: bool = False
         self._corner_armed: bool = False
+        # 缓存主屏物理矩形（每 5 秒刷新一次，避免 25ms 轮询频繁枚举显示器）
+        self._cached_primary_rect = None
+        self._primary_rect_expires_at: float = 0.0
 
         self._restore_from_disk()
 
@@ -102,8 +105,11 @@ class FailsafeMonitor:
         return False
 
     def _is_in_corner(self) -> bool:
-        mon = get_primary_monitor()
-        rect = mon.physical_rect
+        now = time.monotonic()
+        if self._cached_primary_rect is None or now >= self._primary_rect_expires_at:
+            self._cached_primary_rect = get_primary_monitor().physical_rect
+            self._primary_rect_expires_at = now + 5.0
+        rect = self._cached_primary_rect
         x, y = get_cursor_pos()
         in_corner = (x <= rect.left + 4) and (y <= rect.top + 4)
         # 仅当鼠标先离开过角落后再进入时触发，防止鼠标启动时恰好在左上角即锁死

@@ -336,15 +336,28 @@ def send_unicode_text(text: str) -> None:
         )
     # 分批注入避免长文本单次队列溢出
     chunk = 64
-    for offset in range(0, len(events), chunk):
+    total = len(events)
+    for offset in range(0, total, chunk):
         _send_inputs(events[offset : offset + chunk])
-        time.sleep(0.005)
+        if offset + chunk < total:
+            time.sleep(0.005)
+
+
+def _open_clipboard_with_retry(retries: int = 5, delay_sec: float = 0.015) -> bool:
+    """带重试的 OpenClipboard，避免其他进程短暂占用剪贴板导致失败。"""
+    user32 = ctypes.windll.user32
+    for attempt in range(max(1, retries)):
+        if user32.OpenClipboard(None):
+            return True
+        if attempt + 1 < retries:
+            time.sleep(delay_sec)
+    return False
 
 
 def _get_clipboard_text() -> str | None:
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
-    if not user32.OpenClipboard(None):
+    if not _open_clipboard_with_retry():
         return None
     try:
         handle = user32.GetClipboardData(CF_UNICODETEXT)
@@ -375,7 +388,7 @@ def _set_clipboard_text(text: str) -> bool:
     ctypes.memmove(ptr, data, len(data))
     kernel32.GlobalUnlock(hmem)
 
-    if not user32.OpenClipboard(None):
+    if not _open_clipboard_with_retry():
         kernel32.GlobalFree(hmem)
         return False
     try:

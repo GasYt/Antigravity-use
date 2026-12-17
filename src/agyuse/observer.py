@@ -84,8 +84,12 @@ class ObservationStore:
 
 def _resolve_target(target: str) -> tuple[Rect, int | None, MonitorInfo]:
     """解析观测目标（screen / active_window / monitor:N / hwnd:N）。"""
-    primary = get_primary_monitor()
     monitors = list_monitors()
+    if monitors:
+        primary = next((m for m in monitors if m.is_primary), monitors[0])
+    else:
+        vr = get_virtual_screen_rect()
+        primary = MonitorInfo(0, "PRIMARY", True, vr, vr, 96, 96)
     t = (target or "screen").strip().lower()
 
     if t == "active_window":

@@ -5,7 +5,7 @@
   <p>UIA Tree-first + On-Demand Vision · High-DPI <code>norm_1000</code> Mapping · 3-Tier Chinese IME Input · 4-Layer Safety Guardrails</p>
 
   <p>
-    <a href="https://github.com/GasYt/AGYUse/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/AGYUse/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
+    <a href="https://github.com/GasYt/AGY-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/AGY-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -46,8 +46,8 @@
 ### Install
 
 ```powershell
-git clone https://github.com/GasYt/AGYUse.git
-cd AGYUse
+git clone https://github.com/GasYt/AGY-use.git
+cd AGY-use
 .\install.ps1
 ```
 

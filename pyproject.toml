@@ -25,9 +25,9 @@ dev = [
 agyuse-mcp = "agyuse.server:main"
 
 [project.urls]
-Homepage = "https://github.com/GasYt/AGYUse"
-Repository = "https://github.com/GasYt/AGYUse"
-Issues = "https://github.com/GasYt/AGYUse/issues"
+Homepage = "https://github.com/GasYt/AGY-use"
+Repository = "https://github.com/GasYt/AGY-use"
+Issues = "https://github.com/GasYt/AGY-use/issues"
 
 [build-system]
 requires = ["hatchling"]

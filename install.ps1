@@ -7,6 +7,7 @@
 #>
 param(
     [string]$TargetDir = "$env:USERPROFILE\.gemini\config\plugins\agyuse",
+    [switch]$SkipSync,
     [switch]$Uninstall
 )
 
@@ -37,6 +38,7 @@ $ItemsToCopy = @(
     "pyproject.toml",
     "uv.lock",
     "README.md",
+    "README_EN.md",
     "LICENSE",
     "assets",
     "hooks",
@@ -59,10 +61,23 @@ foreach ($Item in $ItemsToCopy) {
 # 清理可能残留的缓存目录
 Get-ChildItem -Path $TargetDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
-Write-Host "[AGYUse] 正在使用 uv 同步 Python 3.12 依赖..." -ForegroundColor Cyan
-& uv --directory $TargetDir sync --python 3.12 --no-dev
-if ($LASTEXITCODE -ne 0) {
-    throw "uv sync 失败 (退出码: $LASTEXITCODE)"
+# 若 site-packages 中已安装 agyuse 包，直接同步最新源码以支持热更新
+$SitePkgAgyuse = Join-Path $TargetDir ".venv\Lib\site-packages\agyuse"
+if (Test-Path $SitePkgAgyuse) {
+    Copy-Item -Path (Join-Path $RepoRoot "src\agyuse\*") -Destination $SitePkgAgyuse -Recurse -Force
+}
+
+$VenvPython = Join-Path $TargetDir ".venv\Scripts\python.exe"
+if (-not $SkipSync) {
+    Write-Host "[AGYUse] 正在使用 uv 同步 Python 3.12 依赖..." -ForegroundColor Cyan
+    & uv --directory $TargetDir sync --python 3.12 --no-dev
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path $VenvPython) {
+            Write-Warning "[AGYUse] uv sync 返回退出码 $LASTEXITCODE（通常因为 Antigravity 正在运行并占用 agyuse-mcp.exe）。静态资源、清单与源码已同步，重启 Antigravity 后即生效。"
+        } else {
+            throw "uv sync 失败 (退出码: $LASTEXITCODE)"
+        }
+    }
 }
 
 # 生成锁定安装目录的 mcp_config.json，确保 Antigravity 从任意工作目录启动都能正确找到环境
