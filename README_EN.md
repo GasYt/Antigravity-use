@@ -28,7 +28,7 @@
   </p>
 
   <p>
-    <img src="assets/hud-preview.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="440" />
+    <img src="assets/hud-preview-en.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="440" />
     <br />
     <sub>Antigravity 4-color aurora vignette + obsidian glass HUD with native-refresh-rate virtual cursor &amp; <code>Esc</code> failsafe</sub>
   </p>
