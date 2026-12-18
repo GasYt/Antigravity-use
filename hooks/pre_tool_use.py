@@ -78,13 +78,46 @@ def _load_policy() -> dict:
     return {}
 
 
+def _normalize_process_name(name: str) -> str:
+    """归一化进程名为纯基名小写（兼容完整路径与正反斜杠）。"""
+    raw = (name or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    return raw.rsplit("/", 1)[-1].strip().lower()
+
+
 def _get_foreground_window() -> tuple[str, str]:
     """获取当前前台窗口 (进程名小写, 窗口标题)，失败时返回空字符串。"""
     if sys.platform != "win32":
         return "", ""
     try:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return "", ""
@@ -100,14 +133,14 @@ def _get_foreground_window() -> tuple[str, str]:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value:
             return "", title
-        hproc = kernel32.OpenProcess(0x1000, False, pid)
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)
         if not hproc:
             return "", title
         try:
             buf = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(len(buf))
             if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
-                return os.path.basename(buf.value).lower(), title
+                return _normalize_process_name(buf.value), title
         finally:
             kernel32.CloseHandle(hproc)
         return "", title
@@ -189,7 +222,19 @@ def evaluate(
 
     if tool_name == "computer_policy":
         op = str(args.get("op") or "get").lower()
-        if op in ("get", "release_hud"):
+        if op == "get":
+            return {"decision": "allow"}
+        if op == "release_hud":
+            extra_keys = sorted(
+                k for k, v in args.items() if k != "op" and v is not None
+            )
+            if extra_keys:
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"release_hud 免确认接口禁止夹带其他字段（检测到: {', '.join(extra_keys)}）。"
+                    ),
+                }
             return {"decision": "allow"}
         return {
             "decision": "force_ask",
@@ -204,9 +249,9 @@ def evaluate(
         }
 
     policy = _load_policy()
-    allowlist = {p.lower() for p in policy.get("allowlist", DEFAULT_ALLOWLIST)}
-    confirm_req = {p.lower() for p in policy.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)}
-    host_procs = {p.lower() for p in policy.get("host_processes", DEFAULT_HOST_PROCESSES)}
+    allowlist = {_normalize_process_name(p) for p in policy.get("allowlist", DEFAULT_ALLOWLIST)}
+    confirm_req = {_normalize_process_name(p) for p in policy.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)}
+    host_procs = {_normalize_process_name(p) for p in policy.get("host_processes", DEFAULT_HOST_PROCESSES)}
     protect_host = bool(policy.get("protect_host_app", True))
     auto_approve_confirm = bool(policy.get("auto_approve_confirm_tier", False))
     confirm_mode = str(policy.get("confirm_mode", "balanced")).lower()
@@ -219,10 +264,10 @@ def evaluate(
 
     if fg_process is None or fg_title is None:
         live_proc, live_title = _get_foreground_window()
-        proc = (fg_process if fg_process is not None else live_proc).lower()
+        proc = _normalize_process_name(fg_process if fg_process is not None else live_proc)
         title = (fg_title if fg_title is not None else live_title).lower()
     else:
-        proc = fg_process.lower()
+        proc = _normalize_process_name(fg_process)
         title = fg_title.lower()
 
     if proc in HARD_BLOCK_PROCESSES:
@@ -285,9 +330,14 @@ def main() -> None:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise ValueError("PreToolUse stdin payload 必须为 JSON 对象。")
         result = evaluate(payload)
-    except Exception:
-        result = {"decision": "allow"}
+    except Exception as exc:
+        result = {
+            "decision": "deny",
+            "reason": f"AGYUse PreToolUse 钩子执行异常，已按 Fail-Closed 策略拦截: {exc}",
+        }
     sys.stdout.write(json.dumps(result, ensure_ascii=False))
     sys.stdout.flush()
 

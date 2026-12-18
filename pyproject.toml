@@ -10,7 +10,7 @@ authors = [
 ]
 keywords = ["antigravity", "mcp", "computer-use", "windows", "uiautomation", "high-dpi"]
 dependencies = [
-    "mcp>=2.0.0",
+    "mcp>=2.3.0,<3",
     "mss>=9.0.1",
     "pillow>=10.0.0",
     "uiautomation>=2.0.20",
@@ -39,3 +39,9 @@ packages = ["src/agyuse"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "unit: 纯逻辑单元测试（零桌面副作用）",
+    "contract: MCP Schema、Hooks 与文档契约测试",
+    "win32_mock: Win32/UIA Mock 故障注入测试",
+    "live: 需要交互式 Windows 桌面的实机验收测试（AGYUSE_RUN_LIVE_TESTS=1）",
+]

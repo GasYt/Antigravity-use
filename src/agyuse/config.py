@@ -60,6 +60,14 @@ DEFAULT_CONFIRM_TITLE_KEYWORDS: list[str] = [
 ]
 
 
+def normalize_process_name(name: str) -> str:
+    """将进程名或完整可执行文件路径归一化为纯基名小写。"""
+    raw = (name or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    return raw.rsplit("/", 1)[-1].strip().lower()
+
+
 def get_data_dir() -> Path:
     """获取 AGYUse 持久化数据目录，优先使用插件环境变量 PLUGIN_DATA。"""
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
@@ -109,12 +117,16 @@ class PolicyConfig:
     failsafe_corner: bool = True
 
     def normalized(self) -> PolicyConfig:
-        """统一小写规范化进程名列表与热键名称。"""
-        self.allowlist = sorted({p.strip().lower() for p in self.allowlist if p.strip()})
-        self.confirm_required = sorted(
-            {p.strip().lower() for p in self.confirm_required if p.strip()}
+        """统一小写基名规范化进程名列表与热键名称。"""
+        self.allowlist = sorted(
+            {normalize_process_name(p) for p in self.allowlist if normalize_process_name(p)}
         )
-        self.host_processes = sorted({p.strip().lower() for p in self.host_processes if p.strip()})
+        self.confirm_required = sorted(
+            {normalize_process_name(p) for p in self.confirm_required if normalize_process_name(p)}
+        )
+        self.host_processes = sorted(
+            {normalize_process_name(p) for p in self.host_processes if normalize_process_name(p)}
+        )
         self.confirm_hotkeys = [h.strip().lower() for h in self.confirm_hotkeys if h.strip()]
         self.confirm_title_keywords = [
             k.strip().lower() for k in self.confirm_title_keywords if k.strip()
@@ -133,6 +145,7 @@ class PolicyConfig:
 
 _POLICY_CACHE_TTL_SEC = 0.5
 _POLICY_CACHE_LOCK = threading.Lock()
+_POLICY_WRITE_LOCK = threading.Lock()
 _POLICY_CACHE: dict[Path, tuple[float, tuple[bool, int, int], PolicyConfig]] = {}
 
 
@@ -174,7 +187,8 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
         cfg = PolicyConfig().normalized()
     else:
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
+            with _POLICY_WRITE_LOCK:
+                raw = json.loads(target.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 cfg = PolicyConfig().normalized()
             else:
@@ -206,42 +220,56 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
     return cfg
 
 
+def _atomic_replace_with_retry(src: str, dst: Path, retries: int = 6) -> None:
+    """Windows 下 os.replace 遇跨进程/杀软短暂占用时退避重试。"""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
 def save_policy_config(cfg: PolicyConfig, path: Path | None = None) -> Path:
-    """将策略配置通过唯一临时文件原子写入磁盘并立即失效/刷新缓存。"""
+    """将策略配置加锁并通过同目录临时文件 + fsync + os.replace 原子写入磁盘并刷新缓存。"""
     target = (path or get_policy_path()).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     cfg.normalized()
     payload = json.dumps(asdict(cfg), ensure_ascii=False, indent=2)
 
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(target.parent),
-            prefix=f"{target.stem}_",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(payload)
-            fh.flush()
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    with _POLICY_WRITE_LOCK:
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target.parent),
+                prefix=f"{target.stem}_",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _atomic_replace_with_retry(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
-    with _POLICY_CACHE_LOCK:
-        _POLICY_CACHE.pop(target, None)
-    try:
-        st = target.stat()
-        sig = (True, int(st.st_mtime_ns), int(st.st_size))
         with _POLICY_CACHE_LOCK:
-            _POLICY_CACHE[target] = (time.monotonic(), sig, _clone_policy(cfg))
-    except OSError:
-        clear_policy_cache()
+            _POLICY_CACHE.pop(target, None)
+        try:
+            st = target.stat()
+            sig = (True, int(st.st_mtime_ns), int(st.st_size))
+            with _POLICY_CACHE_LOCK:
+                _POLICY_CACHE[target] = (time.monotonic(), sig, _clone_policy(cfg))
+        except OSError:
+            clear_policy_cache()
     return target

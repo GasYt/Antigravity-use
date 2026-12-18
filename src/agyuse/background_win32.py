@@ -22,6 +22,24 @@ PW_DEFAULT = 0
 PW_CLIENTONLY = 1
 PW_RENDERFULLCONTENT = 2
 
+# Extended window style
+GWL_EXSTYLE = -20
+WS_EX_LAYOUTRTL = 0x00400000
+
+
+def is_rtl_window(hwnd: int) -> bool:
+    """检测窗口是否启用 WS_EX_LAYOUTRTL（PrintWindow 在 RTL 窗口下可能产生水平镜像）。"""
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = wintypes.LONG
+        ex_style = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+        return bool(ex_style & WS_EX_LAYOUTRTL)
+    except Exception:
+        return False
+
 # GDI DIB constants
 BI_RGB = 0
 DIB_RGB_COLORS = 0

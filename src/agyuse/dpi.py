@@ -17,6 +17,7 @@ MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 CCHDEVICENAME = 32
 CCHFORMNAME = 32
 ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
@@ -497,3 +498,40 @@ def physical_to_sendinput_abs(px: int, py: int, virtual: Rect) -> tuple[int, int
     abs_x = round(((cpx - virtual.left) / vw) * 65535.0)
     abs_y = round(((cpy - virtual.top) / vh) * 65535.0)
     return max(0, min(65535, int(abs_x))), max(0, min(65535, int(abs_y)))
+
+
+def get_extended_frame_bounds(hwnd: int) -> Rect | None:
+    """优先使用 DWMWA_EXTENDED_FRAME_BOUNDS 获取可见窗口边框（消除 7-8px 隐形阴影偏移），失败回退 GetWindowRect。"""
+    if not hwnd:
+        return None
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        rect = RECT()
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            ctypes.byref(rect),
+            ctypes.sizeof(rect),
+        )
+        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+            return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        rect = RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None

@@ -10,8 +10,10 @@ description: >-
 
 ## 核心工作流
 
+> **适用边界**：本技能仅用于本地 Windows 桌面应用（Win32/WPF/Electron 客户端等）。网页浏览与 Web 应用操作请优先使用内置 `/browser`，命令行/文件操作请优先使用 Shell/文件工具。
+
 1. **增量差分紧凑观测（UIA Tree-first，默认极简模式）**
-   - 调用 `computer_observe(target="hwnd:N" / "process:notepad.exe" / "active_window" / "screen")`。
+   - 可先调用 `computer_windows` 枚举显示器与可见顶层窗口（含 `hwnd`、`process` 与策略分级），再调用 `computer_observe(target="hwnd:N" / "process:notepad.exe" / "active_window" / "screen")`。
    - 默认 `compact=true` 与 `diff=true`：首次返回单行紧凑 UIA DSL（如 `e1 Button "保存" [420,880] #focused`），连续同窗观测无变化仅返回 `unchanged (N nodes)`，有变化仅输出 `+新增 / ~变更 / -移除` 差分行（多轮累计省 94%+ 上下文）。
    - 默认不附带截图（仅 `include_screenshot=true` 或节点数为 0 时附带 960px 压缩图）；密集小控件可传 `crop_box=[x1, y1, x2, y2]`（`norm_1000`）获取局部原图高清裁剪。
    - 指定 `hwnd:N` 或 `process:xxx` 时优先通过 Win32 `PrintWindow` 抓屏，即使窗口被遮挡也能观测。

@@ -984,6 +984,23 @@ class ActionExecutor:
 
         for idx, step in enumerate(steps):
             try:
+                # 每步执行前强制复检 Failsafe 状态与前台系统安全边界
+                if self._failsafe.is_tripped():
+                    raise SafetyDecisionError(
+                        f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                        safety_decision="blocked",
+                        tier="failsafe",
+                    )
+                fg_check = get_foreground_window_info()
+                if fg_check is not None:
+                    fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
+                    if fg_tier == "hard_block":
+                        raise SafetyDecisionError(
+                            f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                            safety_decision="blocked",
+                            tier="hard_block",
+                        )
+
                 step_res = self._execute_single_step(
                     step,
                     snap,
@@ -1041,6 +1058,7 @@ class ActionExecutor:
         }
         if failed_step is not None:
             out["failed_step"] = failed_step
+            out["halted_at_index"] = failed_step["i"]
         if safety_decision is not None:
             out["safety_decision"] = safety_decision
 

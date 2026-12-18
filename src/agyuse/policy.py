@@ -17,6 +17,7 @@ from agyuse.config import (
     PolicyConfig,
     get_audit_log_path,
     load_policy_config,
+    normalize_process_name,
 )
 from agyuse.dpi import POINT, RECT, Rect, enable_dpi_awareness
 
@@ -392,7 +393,7 @@ class PolicyEngine:
 
     def classify_process(self, process_name: str, is_elevated: bool = False) -> str:
         """将进程归类为 hard_block / host_protected / allow / confirm_required / unlisted。"""
-        proc = (process_name or "").strip().lower()
+        proc = normalize_process_name(process_name)
         if proc in HARD_BLOCK_PROCESSES:
             return "hard_block"
         if is_elevated and not self._self_elevated:
@@ -429,7 +430,7 @@ class PolicyEngine:
 
     def validate_allow_process(self, process_name: str) -> tuple[bool, str]:
         """校验 allow_process 目标进程名是否合法（拒绝空白、硬拦截进程与宿主进程）。"""
-        proc = (process_name or "").strip().lower()
+        proc = normalize_process_name(process_name)
         if not proc:
             return False, "process_name 不能为空白字符串。"
         if proc in HARD_BLOCK_PROCESSES:

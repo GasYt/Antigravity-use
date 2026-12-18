@@ -63,6 +63,61 @@ VALUE_ROLES: frozenset[str] = frozenset({"Edit", "Document", "ComboBox", "Spinne
 PASSWORD_HINT_RE = re.compile(r"(password|passwd|密码|口令|secret|token)", re.IGNORECASE)
 GA_ROOT = 2
 
+# 6 类常见 UIA COM HRESULT 错误码归一化映射（含无符号 32 位表示）
+UIA_ERROR_CODES: dict[int, str] = {
+    0x80040201: "UIA_E_ELEMENTNOTAVAILABLE",
+    0x80040200: "UIA_E_ELEMENTNOTENABLED",
+    0x80040202: "UIA_E_NOCLICKABLEPOINT",
+    0x80040204: "UIA_E_PROXYASSEMBLYNOTLOADED",
+    0x80131509: "UIA_E_INVALIDOPERATION",
+    0x80131505: "UIA_E_TIMEOUT",
+}
+
+
+def normalize_hresult(code: int) -> int:
+    """将有符号或无符号 HRESULT 统一归一化为 32 位无符号整数。"""
+    return int(code) & 0xFFFFFFFF
+
+
+def classify_uia_hresult(exc_or_code: BaseException | int | None) -> str | None:
+    """识别并归一化 6 类 UIA_E_* 错误码，未命中则返回 None。"""
+    if exc_or_code is None:
+        return None
+    if isinstance(exc_or_code, int):
+        return UIA_ERROR_CODES.get(normalize_hresult(exc_or_code))
+    hresult = getattr(exc_or_code, "hresult", None)
+    if isinstance(hresult, int):
+        hit = UIA_ERROR_CODES.get(normalize_hresult(hresult))
+        if hit:
+            return hit
+    args = getattr(exc_or_code, "args", ())
+    if args and isinstance(args[0], int):
+        hit = UIA_ERROR_CODES.get(normalize_hresult(args[0]))
+        if hit:
+            return hit
+    text = str(exc_or_code).lower()
+    for code, name in UIA_ERROR_CODES.items():
+        if f"0x{code:08x}" in text or name.lower() in text:
+            return name
+    return None
+
+
+def _configure_uia2_timeouts(connection_ms: int = 1500, transaction_ms: int = 4000) -> bool:
+    """尝试通过 IUIAutomation2 收紧连接/事务超时（默认系统值高达 2s / 20s）。"""
+    try:
+        client = getattr(getattr(auto, "_AutomationClient", None), "instance", None)
+        inst = client() if callable(client) else None
+        uia = getattr(inst, "IUIAutomation", None)
+        if uia is None:
+            return False
+        if hasattr(uia, "ConnectionTimeout"):
+            uia.ConnectionTimeout = int(connection_ms)
+        if hasattr(uia, "TransactionTimeout"):
+            uia.TransactionTimeout = int(transaction_ms)
+        return True
+    except Exception:
+        return False
+
 try:
     _user32 = ctypes.windll.user32
     _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
@@ -93,6 +148,7 @@ class _UiaStaWorker:
 
     def _run(self) -> None:
         with auto.UIAutomationInitializerInThread():
+            _configure_uia2_timeouts()
             while True:
                 fn, args, kwargs, fut = self._queue.get()
                 if fut.set_running_or_notify_cancel():

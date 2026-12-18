@@ -5,7 +5,7 @@ from __future__ import annotations
 import atexit
 import json
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,7 @@ from agyuse.dpi import enable_dpi_awareness
 enable_dpi_awareness()
 
 from mcp.server.mcpserver import Image, MCPServer  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
 
 from agyuse.config import (  # noqa: E402
     get_audit_log_path,
@@ -149,7 +150,15 @@ def _format_result(payload: dict[str, Any], jpeg_bytes: bytes | None) -> Any:
     return text
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="观测桌面与窗口",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+)
 def computer_observe(
     target: str = "screen",
     include_uia: bool = True,
@@ -159,7 +168,13 @@ def computer_observe(
     max_uia_nodes: int = 50,
     image_max_dim: int = 960,
     compact: bool = True,
-    crop_box: list[float] | None = None,
+    crop_box: Annotated[
+        list[float] | None,
+        Field(
+            default=None,
+            description="局部原图裁剪框 [x1, y1, x2, y2]，单位为 norm_1000 (0..1000)。",
+        ),
+    ] = None,
     diff: bool = True,
 ) -> Any:
     """观测桌面/窗口（支持 hwnd:N/process:app、crop_box 局部原图与 diff 增量差分），返回紧凑 UIA 与 observation_id。"""
@@ -179,7 +194,15 @@ def computer_observe(
     return _format_result(payload, jpeg_bytes)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="单步桌面操作",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+)
 def computer_act(
     observation_id: str,
     action: ActionType,
@@ -245,10 +268,21 @@ def computer_act(
     return _format_result(payload, jpeg_bytes)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="批量执行桌面操作",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+)
 def computer_batch(
     observation_id: str,
-    steps: list[BatchStepModel],
+    steps: Annotated[
+        list[BatchStepModel],
+        Field(min_length=1, max_length=12, description="顺序执行的动作列表（1–12 步）。"),
+    ],
     allow_focus_change: bool = False,
     observe_after: bool = True,
     include_screenshot: bool = False,
@@ -294,7 +328,15 @@ def computer_batch(
     return _format_result(payload, jpeg_bytes)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="枚举显示器与窗口",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+)
 def computer_windows(
     include_minimized: bool = False,
     process_filter: str | None = None,
@@ -320,7 +362,15 @@ def computer_windows(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        title="管理安全策略与 HUD",
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
+    )
+)
 def computer_policy(
     op: Literal[
         "get",

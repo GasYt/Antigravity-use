@@ -564,12 +564,26 @@ def _clipboard_has_non_text_data() -> bool:
     return False
 
 
+def _clear_clipboard() -> bool:
+    """安全清空剪贴板，用于原剪贴板为空且序列号未变化时的还原。"""
+    user32 = ctypes.windll.user32
+    if not _open_clipboard_with_retry():
+        return False
+    try:
+        return bool(user32.EmptyClipboard())
+    finally:
+        user32.CloseClipboard()
+
+
 def paste_text_with_restore(text: str) -> bool:
-    """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、Ctrl+V 并校验序列号后安全恢复原剪贴板。"""
+    """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、回读核验、Ctrl+V 并校验序列号后安全恢复。"""
     user32 = ctypes.windll.user32
     with _CLIPBOARD_LOCK:
         backup = _get_clipboard_text()
         if not _set_clipboard_text(text):
+            return False
+        readback = _get_clipboard_text()
+        if readback is not None and readback != text:
             return False
         seq_after_set = int(user32.GetClipboardSequenceNumber())
         try:
@@ -579,13 +593,15 @@ def paste_text_with_restore(text: str) -> bool:
             time.sleep(0.15)
             return True
         finally:
-            if backup is not None:
-                try:
-                    seq_now = int(user32.GetClipboardSequenceNumber())
-                except Exception:
-                    seq_now = seq_after_set
-                if seq_now == seq_after_set:
+            try:
+                seq_now = int(user32.GetClipboardSequenceNumber())
+            except Exception:
+                seq_now = seq_after_set
+            if seq_now == seq_after_set:
+                if backup is not None:
                     _set_clipboard_text(backup)
+                elif not _clipboard_has_non_text_data():
+                    _clear_clipboard()
 
 
 def type_text(
