@@ -54,6 +54,17 @@ def test_malformed_json_fails_closed_with_exit_0(tmp_path: Path) -> None:
 
 
 @pytest.mark.contract
+def test_hook_handles_cp1252_console_encoding(tmp_path: Path) -> None:
+    rc, data = _run_hook(
+        "{invalid-json",
+        {"PLUGIN_DATA": str(tmp_path), "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+    )
+    assert rc == 0
+    assert data["decision"] == "deny"
+    assert "Fail-Closed" in data["reason"]
+
+
+@pytest.mark.contract
 def test_non_object_json_fails_closed_with_exit_0(tmp_path: Path) -> None:
     rc, data = _run_hook("[1, 2, 3]", {"PLUGIN_DATA": str(tmp_path)})
     assert rc == 0

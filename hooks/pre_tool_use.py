@@ -328,6 +328,8 @@ def evaluate(
 
 def main() -> None:
     try:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
@@ -338,8 +340,14 @@ def main() -> None:
             "decision": "deny",
             "reason": f"AGYUse PreToolUse 钩子执行异常，已按 Fail-Closed 策略拦截: {exc}",
         }
-    sys.stdout.write(json.dumps(result, ensure_ascii=False))
-    sys.stdout.flush()
+    out_text = json.dumps(result, ensure_ascii=False)
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(out_text.encode("utf-8"))
+        buf.flush()
+    else:
+        sys.stdout.write(json.dumps(result, ensure_ascii=True))
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
