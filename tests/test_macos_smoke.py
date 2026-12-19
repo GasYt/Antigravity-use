@@ -184,10 +184,6 @@ def test_real_monitors_and_virtual_screen():
             assert isinstance(desc, Mapping), (
                 f"NSScreen.deviceDescription() 非 Mapping: {type(desc)!r}"
             )
-            assert isinstance(desc, dict), (
-                f"NSScreen.deviceDescription() 类型为 {type(desc)!r}，非 dict 子类，"
-                "macos_quartz.py 中的 isinstance(desc, dict) 会导致 work_area 匹配失效！"
-            )
     else:
         assert monitors == []
         assert vrect == Rect(0, 0, 0, 0)
@@ -208,17 +204,9 @@ def test_real_window_enumeration_and_nsdictionary_contract():
     visible_layer0_count = 0
     for entry in raw_windows:
         assert isinstance(entry, Mapping), f"窗口条目非 Mapping: {type(entry)!r}"
-        assert isinstance(entry, dict), (
-            f"CGWindowListCopyWindowInfo 返回条目类型为 {type(entry)!r}，非 dict 子类，"
-            "macos_quartz.py 中的 isinstance(entry, dict) 会过滤掉全部窗口！"
-        )
         bounds = entry.get(Quartz.kCGWindowBounds)
         if bounds is not None:
             assert isinstance(bounds, Mapping), f"kCGWindowBounds 非 Mapping: {type(bounds)!r}"
-            assert isinstance(bounds, dict), (
-                f"kCGWindowBounds 类型为 {type(bounds)!r}，非 dict 子类，"
-                "_extract_rect_coords 中的 isinstance(rect_obj, dict) 会失效！"
-            )
             layer = int(entry.get(Quartz.kCGWindowLayer, 0) or 0)
             w = float(bounds.get("Width", 0) or 0)
             h = float(bounds.get("Height", 0) or 0)
@@ -442,7 +430,7 @@ def test_real_install_sh_with_system_bash(tmp_path: Path):
         assert server_cfg["tools"][tool_name] == {"eager": True}
 
     hooks_cfg = json.loads((target_dir / "hooks.json").read_text(encoding="utf-8"))
-    hook_cmd = hooks_cfg["hooks"]["agyuse-safety-guard"]["PreToolUse"][0]["command"]
+    hook_cmd = hooks_cfg["agyuse-safety-guard"]["PreToolUse"][0]["hooks"][0]["command"]
     assert ".venv/bin/python" in hook_cmd
     assert "python3" in hook_cmd
     assert str(target_dir / "hooks" / "pre_tool_use.py") in hook_cmd

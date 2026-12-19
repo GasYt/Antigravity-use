@@ -10,6 +10,7 @@ import logging
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from PIL import Image
@@ -244,7 +245,7 @@ def _extract_rect_coords(rect_obj: Any) -> tuple[int, int, int, int]:
     """从 CGRect（对象或 dict）提取 (left, top, width, height)。"""
     if rect_obj is None:
         return 0, 0, 0, 0
-    if isinstance(rect_obj, dict):
+    if isinstance(rect_obj, Mapping):
         x = int(round(float(rect_obj.get("X", rect_obj.get("x", 0)) or 0)))
         y = int(round(float(rect_obj.get("Y", rect_obj.get("y", 0)) or 0)))
         w = int(round(float(rect_obj.get("Width", rect_obj.get("width", 0)) or 0)))
@@ -443,7 +444,7 @@ def list_monitors_macos() -> list[MonitorInfo]:
     for scr in ns_screens:
         try:
             desc = scr.deviceDescription() if callable(getattr(scr, "deviceDescription", None)) else {}
-            scr_num = int(desc.get("NSScreenNumber", 0) or 0) if isinstance(desc, dict) else 0
+            scr_num = int(desc.get("NSScreenNumber", 0) or 0) if isinstance(desc, Mapping) else 0
             vf = scr.visibleFrame() if callable(getattr(scr, "visibleFrame", None)) else None
             if scr_num and vf is not None:
                 vx, vy, vw, vh = _extract_rect_coords(vf)
@@ -589,7 +590,7 @@ def list_top_windows_macos(include_minimized: bool = False) -> list[WindowInfo]:
     results: list[WindowInfo] = []
 
     for entry in raw_list:
-        if not isinstance(entry, dict):
+        if not isinstance(entry, Mapping):
             continue
         hwnd = int(entry.get(k_num, 0) or 0)
         pid = int(entry.get(k_pid, 0) or 0)

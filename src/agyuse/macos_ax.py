@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from typing import Any
 
 from agyuse.dpi import Rect, rect_to_norm
@@ -146,7 +147,7 @@ def _extract_ax_point(aps: Any, val: Any) -> tuple[int, int] | None:
         return int(round(float(val.x))), int(round(float(val.y)))
     if isinstance(val, (tuple, list)) and len(val) == 2:
         return int(round(float(val[0]))), int(round(float(val[1])))
-    if isinstance(val, dict):
+    if isinstance(val, Mapping):
         return int(round(float(val.get("x", 0)))), int(round(float(val.get("y", 0))))
     get_val = getattr(aps, "AXValueGetValue", None)
     cg_point_type = getattr(aps, "kAXValueCGPointType", 1)
@@ -168,7 +169,7 @@ def _extract_ax_size(aps: Any, val: Any) -> tuple[int, int] | None:
         return int(round(float(val.width))), int(round(float(val.height)))
     if isinstance(val, (tuple, list)) and len(val) == 2:
         return int(round(float(val[0]))), int(round(float(val[1])))
-    if isinstance(val, dict):
+    if isinstance(val, Mapping):
         return int(round(float(val.get("width", 0)))), int(round(float(val.get("height", 0))))
     get_val = getattr(aps, "AXValueGetValue", None)
     cg_size_type = getattr(aps, "kAXValueCGSizeType", 2)
