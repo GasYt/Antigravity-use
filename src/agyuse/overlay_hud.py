@@ -116,7 +116,8 @@ _CLASS_BORDER = "AGYUseAmbientGlowWindow"
 _CLASS_PILL = "AGYUseStatusCapsuleWindow"
 
 LRESULT = ctypes.c_ssize_t
-WNDPROC = ctypes.WINFUNCTYPE(
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+WNDPROC = _WINFUNCTYPE(
     LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
 
