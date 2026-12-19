@@ -394,6 +394,22 @@ def _resolve_crop_rect(target_rect: Rect, crop_box: list[float] | None) -> Rect 
     return Rect(px1, py1, px2, py2)
 
 
+def _crop_pil_image_norm(img: Image.Image, norm_crop: list[float]) -> Image.Image:
+    """按归一化坐标 [x1, y1, x2, y2] 裁剪 PIL 图像，并确保原图及时关闭无句柄泄漏。"""
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return img
+    cx1 = max(0, min(w - 1, int(round((norm_crop[0] / 1000.0) * w))))
+    cy1 = max(0, min(h - 1, int(round((norm_crop[1] / 1000.0) * h))))
+    cx2 = max(cx1 + 1, min(w, int(round((norm_crop[2] / 1000.0) * w))))
+    cy2 = max(cy1 + 1, min(h, int(round((norm_crop[3] / 1000.0) * h))))
+    try:
+        cropped = img.crop((cx1, cy1, cx2, cy2))
+    finally:
+        img.close()
+    return cropped
+
+
 def _finalize_jpeg_image(
     img: Image.Image,
     *,
@@ -459,17 +475,12 @@ def _capture_jpeg(
                     pw_bytes, pw_size = pw_res
                     if norm_crop is not None or has_pwd_nodes or (annotate_uia and nodes):
                         raw_img = Image.open(io.BytesIO(pw_bytes))
-                        img = raw_img.convert("RGB")
-                        raw_img.close()
+                        try:
+                            img = raw_img.convert("RGB")
+                        finally:
+                            raw_img.close()
                         if norm_crop is not None:
-                            w, h = img.size
-                            cx1 = max(0, min(w - 1, int(round((norm_crop[0] / 1000.0) * w))))
-                            cy1 = max(0, min(h - 1, int(round((norm_crop[1] / 1000.0) * h))))
-                            cx2 = max(cx1 + 1, min(w, int(round((norm_crop[2] / 1000.0) * w))))
-                            cy2 = max(cy1 + 1, min(h, int(round((norm_crop[3] / 1000.0) * h))))
-                            cropped = img.crop((cx1, cy1, cx2, cy2))
-                            img.close()
-                            img = cropped
+                            img = _crop_pil_image_norm(img, norm_crop)
                         return _finalize_jpeg_image(
                             img,
                             max_dim=max_dim,
@@ -488,14 +499,7 @@ def _capture_jpeg(
                 img = capture_window_image(int(target_hwnd))
                 if img is not None:
                     if norm_crop is not None:
-                        w, h = img.size
-                        cx1 = max(0, min(w - 1, int(round((norm_crop[0] / 1000.0) * w))))
-                        cy1 = max(0, min(h - 1, int(round((norm_crop[1] / 1000.0) * h))))
-                        cx2 = max(cx1 + 1, min(w, int(round((norm_crop[2] / 1000.0) * w))))
-                        cy2 = max(cy1 + 1, min(h, int(round((norm_crop[3] / 1000.0) * h))))
-                        cropped = img.crop((cx1, cy1, cx2, cy2))
-                        img.close()
-                        img = cropped
+                        img = _crop_pil_image_norm(img, norm_crop)
                     return _finalize_jpeg_image(
                         img,
                         max_dim=max_dim,

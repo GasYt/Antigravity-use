@@ -315,6 +315,7 @@ def test_v04_atomic_type_mobile_gestures_and_safety_decision(monkeypatch, tmp_pa
     r_type, _ = executor.execute_action(
         snap_note.observation_id,
         ActionRequest(action="type_text_at", x=500, y=500, text="hello", clear_before_typing=True, press_enter=True),
+        safety_acknowledgement=True,
     )
     assert r_type["ok"] is True
     assert ("hotkey", ["ctrl", "a"]) in events
@@ -325,6 +326,7 @@ def test_v04_atomic_type_mobile_gestures_and_safety_decision(monkeypatch, tmp_pa
     r_lp, _ = executor.execute_action(
         snap_note.observation_id,
         ActionRequest(action="long_press_at", x=200, y=300, duration_ms=800),
+        safety_acknowledgement=True,
     )
     assert r_lp["ok"] is True
     assert ("long_press", 200, 240, 800) in events
@@ -332,6 +334,7 @@ def test_v04_atomic_type_mobile_gestures_and_safety_decision(monkeypatch, tmp_pa
     r_sw, _ = executor.execute_action(
         snap_note.observation_id,
         ActionRequest(action="swipe", x=500, y=700, direction="up", magnitude=400, duration_ms=300),
+        safety_acknowledgement=True,
     )
     assert r_sw["ok"] is True
     assert any(e[0] == "swipe" and e[4] < e[2] and e[5] == 300 for e in events)
@@ -339,6 +342,7 @@ def test_v04_atomic_type_mobile_gestures_and_safety_decision(monkeypatch, tmp_pa
     r_sc, _ = executor.execute_action(
         snap_note.observation_id,
         ActionRequest(action="scroll", x=500, y=500, direction="left", magnitude=400),
+        safety_acknowledgement=True,
     )
     assert r_sc["ok"] is True
     assert any(e[0] == "scroll" and e[3] == 0 and e[4] == -4 for e in events)
@@ -346,6 +350,7 @@ def test_v04_atomic_type_mobile_gestures_and_safety_decision(monkeypatch, tmp_pa
     r_bk, _ = executor.execute_action(
         snap_note.observation_id,
         ActionRequest(action="go_back"),
+        safety_acknowledgement=True,
     )
     assert r_bk["ok"] is True
     assert ("hotkey", ["alt", "left"]) in events

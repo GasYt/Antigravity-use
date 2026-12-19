@@ -8,3 +8,7 @@ build/
 *.jsonl
 failsafe.lock
 .DS_Store
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/

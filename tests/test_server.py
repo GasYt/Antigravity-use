@@ -121,13 +121,19 @@ def test_computer_policy_all_ops_and_validation(monkeypatch, tmp_path):
     assert ok_allow["ok"] is True
     assert "wechat.exe" in ok_allow["allowlist"]
 
-    # 3. remove_process
+    # 3. remove_process（支持完整路径归一化移除）
     assert json.loads(server.computer_policy(op="remove_process", process_name="  "))["ok"] is False
     ok_rm = json.loads(server.computer_policy(op="remove_process", process_name="wechat.exe"))
     assert ok_rm["ok"] is True and "wechat.exe" not in ok_rm["allowlist"]
 
+    ok_allow_path = json.loads(server.computer_policy(op="allow_process", process_name=r"C:\Apps\WeChat\WeChat.exe"))
+    assert ok_allow_path["ok"] is True and "wechat.exe" in ok_allow_path["allowlist"]
+    ok_rm_path = json.loads(server.computer_policy(op="remove_process", process_name=r"C:\Apps\WeChat\WeChat.exe"))
+    assert ok_rm_path["ok"] is True and "wechat.exe" not in ok_rm_path["allowlist"]
+
     # 4. 各类开关与缺参错误路径
     assert json.loads(server.computer_policy(op="set_confirm_mode", confirm_mode="strict"))["confirm_mode"] == "strict"
+    assert json.loads(server.computer_policy(op="set_confirm_mode", confirm_mode="invalid"))["ok"] is False
     assert json.loads(server.computer_policy(op="set_protect_host_app", enabled=False))["protect_host_app"] is False
     assert json.loads(server.computer_policy(op="set_auto_approve_confirm_tier", enabled=True))["auto_approve_confirm_tier"] is True
     assert json.loads(server.computer_policy(op="set_visual_indicator", enabled=False))["visual_indicator"] is False
@@ -136,8 +142,29 @@ def test_computer_policy_all_ops_and_validation(monkeypatch, tmp_path):
     assert dummy_hud.hidden >= 1
     assert json.loads(server.computer_policy(op="set_auto_focus_target", enabled=False))["auto_focus_target"] is False
     assert json.loads(server.computer_policy(op="set_confirm_title_keywords", keywords=["支付", "OTP"]))["confirm_title_keywords"] == ["支付", "otp"]
+    assert json.loads(server.computer_policy(op="set_confirm_title_keywords", keywords=None))["ok"] is False
     assert json.loads(server.computer_policy(op="set_failsafe_hotkey", failsafe_hotkey="ctrl+alt+esc"))["failsafe_hotkey"] == "ctrl+alt+esc"
+    assert json.loads(server.computer_policy(op="set_failsafe_hotkey", failsafe_hotkey="bad"))["ok"] is False
     assert json.loads(server.computer_policy(op="set_visual_indicator", enabled=None))["ok"] is False
+
+    # 校验所有失败分支均记录了 tier=policy_invalid_arg 审计日志
+    audit_entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    invalid_entries = [e for e in audit_entries if e["tier"] == "policy_invalid_arg"]
+    invalid_ops = {e["action"] for e in invalid_entries}
+    assert all(e["tool"] == "computer_policy" and e["allowed"] is False for e in invalid_entries)
+    assert {
+        "allow_process",
+        "remove_process",
+        "set_confirm_mode",
+        "set_confirm_title_keywords",
+        "set_failsafe_hotkey",
+        "set_visual_indicator",
+    }.issubset(invalid_ops)
+    assert len(invalid_entries) == 9
 
     # 5. release_hud 返回 cursor_visible
     rel = json.loads(server.computer_policy(op="release_hud"))

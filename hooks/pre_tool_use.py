@@ -60,6 +60,30 @@ DEFAULT_CONFIRM_TITLE_KEYWORDS = [
     "授权登录",
 ]
 
+# release_hud 免确认接口允许携带的元信息字段及最大字符长度
+_RELEASE_HUD_ALLOWED_KEYS = frozenset({"op", "toolSummary", "reason"})
+_RELEASE_HUD_META_MAX_LEN = 500
+
+# 与 src/agyuse/policy.py 保持一致的热键别名表与修饰键固定顺序
+_HOTKEY_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "menu": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "lshift": "shift",
+    "rshift": "shift",
+    "lwin": "win",
+    "rwin": "win",
+    "meta": "win",
+    "super": "win",
+    "escape": "esc",
+    "return": "enter",
+    "delete": "del",
+}
+_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+
 
 def _get_data_dir() -> Path:
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
@@ -84,6 +108,25 @@ def _normalize_process_name(name: str) -> str:
     if not raw:
         return ""
     return raw.rsplit("/", 1)[-1].strip().lower()
+
+
+def _normalize_hotkey(keys: list[str] | str) -> str:
+    """将组合键（列表或 + 分隔字符串）归一化为统一小写与确定顺序的签名。"""
+    if isinstance(keys, str):
+        raw_parts = [p.strip().lower() for p in keys.split("+") if p.strip()]
+    elif isinstance(keys, list):
+        raw_parts = [str(p).strip().lower() for p in keys if str(p).strip()]
+    else:
+        return ""
+    if not raw_parts:
+        return ""
+    norm_parts = [_HOTKEY_ALIASES.get(p, p) for p in raw_parts]
+    seen: list[str] = []
+    for p in norm_parts:
+        if p not in seen:
+            seen.append(p)
+    seen.sort(key=lambda k: (0, _MODIFIER_ORDER[k]) if k in _MODIFIER_ORDER else (1, k))
+    return "+".join(seen)
 
 
 def _get_foreground_window() -> tuple[str, str]:
@@ -173,36 +216,62 @@ def _extract_agyuse_call(payload: dict) -> tuple[str | None, dict]:
     return None, {}
 
 
+def _extract_step_hotkey(step: dict) -> str:
+    """从单步动作字典提取并归一化隐式或显式热键签名。"""
+    act = str(step.get("action") or "").strip().lower()
+    if act == "go_back":
+        return _normalize_hotkey(["alt", "left"])
+    if act == "go_forward":
+        return _normalize_hotkey(["alt", "right"])
+    if act in ("key", "hotkey"):
+        keys = step.get("keys")
+        if isinstance(keys, list) and keys:
+            return _normalize_hotkey(keys)
+        if isinstance(keys, str) and keys.strip():
+            return _normalize_hotkey(keys)
+        text = step.get("text")
+        if isinstance(text, str) and text.strip():
+            return _normalize_hotkey(text)
+    return ""
+
+
 def _extract_hotkeys(tool_name: str, args: dict) -> list[str]:
     hotkeys: list[str] = []
     if tool_name == "computer_act":
-        if str(args.get("action") or "").lower() in ("key", "hotkey"):
-            keys = args.get("keys") or []
-            if isinstance(keys, list) and keys:
-                hotkeys.append("+".join(str(k).strip().lower() for k in keys))
+        hk = _extract_step_hotkey(args)
+        if hk:
+            hotkeys.append(hk)
     elif tool_name == "computer_batch":
         steps = args.get("steps") or []
         if isinstance(steps, list):
             for s in steps:
-                if isinstance(s, dict) and str(s.get("action") or "").lower() in ("key", "hotkey"):
-                    keys = s.get("keys") or []
-                    if isinstance(keys, list) and keys:
-                        hotkeys.append("+".join(str(k).strip().lower() for k in keys))
+                if isinstance(s, dict):
+                    hk = _extract_step_hotkey(s)
+                    if hk:
+                        hotkeys.append(hk)
     return hotkeys
+
+
+def _matches_host_process(target_process: object, host_procs: set[str]) -> bool:
+    """归一化并按子串匹配目标进程是否命中宿主进程集合（对齐 executor.py focus_window）。"""
+    if not isinstance(target_process, str):
+        return False
+    tproc = _normalize_process_name(target_process)
+    if not tproc:
+        return False
+    return any(tproc in hp for hp in host_procs if hp)
 
 
 def _targets_host_focus(tool_name: str, args: dict, host_procs: set[str]) -> bool:
     if tool_name == "computer_act":
         if str(args.get("action") or "").strip().lower() == "focus_window":
-            tproc = str(args.get("target_process") or "").strip().lower()
-            return bool(tproc and tproc in host_procs)
+            return _matches_host_process(args.get("target_process"), host_procs)
     elif tool_name == "computer_batch":
         steps = args.get("steps") or []
         if isinstance(steps, list):
             for s in steps:
                 if isinstance(s, dict) and str(s.get("action") or "").strip().lower() == "focus_window":
-                    tproc = str(s.get("target_process") or "").strip().lower()
-                    if tproc and tproc in host_procs:
+                    if _matches_host_process(s.get("target_process"), host_procs):
                         return True
     return False
 
@@ -226,7 +295,7 @@ def evaluate(
             return {"decision": "allow"}
         if op == "release_hud":
             extra_keys = sorted(
-                k for k, v in args.items() if k != "op" and v is not None
+                k for k, v in args.items() if k not in _RELEASE_HUD_ALLOWED_KEYS and v is not None
             )
             if extra_keys:
                 return {
@@ -235,6 +304,21 @@ def evaluate(
                         f"release_hud 免确认接口禁止夹带其他字段（检测到: {', '.join(extra_keys)}）。"
                     ),
                 }
+            for meta_key in ("toolSummary", "reason"):
+                val = args.get(meta_key)
+                if val is not None:
+                    if not isinstance(val, str):
+                        return {
+                            "decision": "deny",
+                            "reason": f"release_hud 字段 {meta_key} 类型非法（必须为字符串）。",
+                        }
+                    if len(val) > _RELEASE_HUD_META_MAX_LEN:
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"release_hud 字段 {meta_key} 长度超出限制（最大 {_RELEASE_HUD_META_MAX_LEN} 字符）。"
+                            ),
+                        }
             return {"decision": "allow"}
         return {
             "decision": "force_ask",
@@ -255,7 +339,11 @@ def evaluate(
     protect_host = bool(policy.get("protect_host_app", True))
     auto_approve_confirm = bool(policy.get("auto_approve_confirm_tier", False))
     confirm_mode = str(policy.get("confirm_mode", "balanced")).lower()
-    confirm_hotkeys = {str(h).strip().lower() for h in policy.get("confirm_hotkeys", []) if str(h).strip()}
+    confirm_hotkeys = {
+        norm
+        for h in policy.get("confirm_hotkeys", [])
+        if (norm := _normalize_hotkey(h if isinstance(h, (str, list)) else str(h)))
+    }
     title_keywords = [
         str(k).strip().lower()
         for k in policy.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)

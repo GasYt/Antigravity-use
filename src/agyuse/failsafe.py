@@ -204,6 +204,24 @@ class FailsafeMonitor:
             return True
         return False
 
+    def sleep_unless_tripped(self, duration_sec: float, slice_sec: float = 0.025) -> bool:
+        """按小时间片结合 _tripped 事件休眠；若期间或此前触发急停则立即返回 False。"""
+        if self.is_tripped():
+            return False
+        remaining = max(0.0, float(duration_sec))
+        if remaining <= 0.0:
+            return True
+        step = max(0.005, float(slice_sec))
+        deadline = time.monotonic() + remaining
+        while True:
+            if self.is_tripped():
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return True
+            if self._tripped.wait(timeout=min(step, left)):
+                return False
+
     def status(self) -> dict:
         """返回当前 Failsafe 状态快照。"""
         tripped = self.is_tripped()

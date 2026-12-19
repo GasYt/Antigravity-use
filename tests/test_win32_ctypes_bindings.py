@@ -8,12 +8,17 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from agyuse import win32_ctypes
 from agyuse.win32_ctypes import (
     HANDLE_SIZE_BYTES,
     POINTER_SIZE_BYTES,
+    WINFUNCTYPE,
     gdi_compatible_dc,
     gdi_selected_bitmap,
+    get_last_error,
+    is_windows,
     load_windll,
+    try_load_windll,
 )
 
 
@@ -49,3 +54,20 @@ def test_gdi_context_managers_release_on_exception() -> None:
     gdi32.DeleteObject.assert_called_once_with(404)
     gdi32.DeleteDC.assert_called_once_with(202)
     user32.ReleaseDC.assert_called_once_with(0, 101)
+
+
+@pytest.mark.unit
+def test_load_windll_validation_and_non_windows_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="不能为空"):
+        load_windll("")
+    with pytest.raises(ValueError, match="不能为空"):
+        load_windll("   ")
+
+    monkeypatch.setattr(win32_ctypes.sys, "platform", "linux")
+    monkeypatch.delattr(ctypes, "WinDLL", raising=False)
+    assert is_windows() is False
+    assert get_last_error() == 0
+    assert try_load_windll("user32") is None
+    with pytest.raises(OSError, match="不支持加载 Win32 DLL"):
+        load_windll("user32")
+    assert callable(WINFUNCTYPE)

@@ -485,3 +485,60 @@ def test_compute_badge_quadrant_and_long_label_truncation():
     img_short, _ = build_agent_cursor_image("点击", scale=1.0, pulse=False, quadrant="br")
     assert img_long.width <= 260
     assert img_long.width >= img_short.width
+
+
+def test_hud_font_lru_cache_hits_without_repeated_disk_probe(monkeypatch: pytest.MonkeyPatch):
+    overlay_hud._load_ui_font.cache_clear()
+    info0 = overlay_hud._load_ui_font.cache_info()
+    assert info0.maxsize == 32
+    assert info0.currsize == 0
+
+    f1 = overlay_hud._load_ui_font(22)
+    info1 = overlay_hud._load_ui_font.cache_info()
+    assert info1.misses == 1
+    assert info1.hits == 0
+
+    # 命中缓存时不再触发 os.path.exists 磁盘探测
+    monkeypatch.setattr(
+        overlay_hud.os.path,
+        "exists",
+        lambda _p: (_ for _ in ()).throw(AssertionError("缓存命中不应重复探测字体磁盘路径")),
+    )
+    f2 = overlay_hud._load_ui_font(22)
+    assert f2 is f1
+    info2 = overlay_hud._load_ui_font.cache_info()
+    assert info2.hits == 1
+    assert info2.misses == 1
+
+
+def test_agent_cursor_texture_cache_bounds_and_reuse():
+    rgba_cache = visual_indicator._build_agent_cursor_cached
+    bgra_cache = visual_indicator._build_agent_cursor_bgra_cached
+
+    assert rgba_cache.cache_info().maxsize == 32
+    assert bgra_cache.cache_info().maxsize == 48
+
+    rgba_cache.cache_clear()
+    bgra_cache.cache_clear()
+
+    # 模拟 60 条不同动态输入预览文案，验证峰值缓存条目严格受限于 32 / 48
+    for i in range(60):
+        bgra_cache(f'输入 "preview-{i}"', 100, False, "br")
+
+    assert rgba_cache.cache_info().currsize == 32
+    assert bgra_cache.cache_info().currsize == 48
+
+    # 验证静态移动与波纹帧依然零重复渲染（命中缓存）
+    bgra_cache("点击", 100, True, "br")
+    hits_before = bgra_cache.cache_info().hits
+    misses_before = bgra_cache.cache_info().misses
+    bgra_cache("点击", 100, True, "br")
+    assert bgra_cache.cache_info().hits == hits_before + 1
+    assert bgra_cache.cache_info().misses == misses_before
+
+    rgba_hits_before = rgba_cache.cache_info().hits
+    rgba_misses_before = rgba_cache.cache_info().misses
+    for _ in range(5):
+        rgba_cache("点击", 100, True, "br")
+    assert rgba_cache.cache_info().hits == rgba_hits_before + 5
+    assert rgba_cache.cache_info().misses == rgba_misses_before

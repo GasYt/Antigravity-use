@@ -1,11 +1,14 @@
 """DPI 感知、150% 缩放、多屏负坐标与 SendInput 0..65535 映射精度测试。"""
 
 import ctypes
+import sys
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from agyuse import dpi
+import pytest
+
+from agyuse import dpi, win32_ctypes
 from agyuse.dpi import (
     DEVMODEW,
     MonitorInfo,
@@ -131,3 +134,43 @@ def test_get_monitor_for_hwnd_window_rect_and_invalid_fallback():
         assert get_monitor_for_hwnd(12345, monitors=mons) == left_mon
         # 无效句柄回退主屏
         assert get_monitor_for_hwnd(0, monitors=mons) == primary_mon
+
+
+def test_non_windows_platform_guards_and_pure_geometry(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(dpi.sys, "platform", "linux")
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+    monkeypatch.delattr(ctypes, "WinDLL", raising=False)
+
+    assert enable_dpi_awareness() == "unsupported_platform"
+    assert dpi.get_virtual_screen_rect() == Rect(0, 0, 0, 0)
+    assert dpi.list_monitors() == []
+    assert dpi.get_cursor_pos() == (0, 0)
+    assert dpi._query_refresh_hz("\\\\.\\DISPLAY1") == 60
+    assert dpi.get_extended_frame_bounds(12345) is None
+
+    # 纯几何坐标计算在非 Windows 环境下保持精确无副作用
+    target = Rect(-1920, 0, 0, 1080)
+    px, py = norm_to_physical(500.0, 500.0, target)
+    assert (-961 <= px <= -960) and (539 <= py <= 540)
+    nx, ny = physical_to_norm(px, py, target)
+    assert abs(nx - 500.0) <= 0.6 and abs(ny - 500.0) <= 0.6
+    exact_target = Rect(-2001, 0, 0, 1001)
+    assert rect_to_norm(Rect(-1801, 100, -1000, 501), exact_target) == [100.0, 100.0, 500.0, 500.0]
+    assert physical_to_sendinput_abs(-1920, 0, Rect(-1920, 0, 2560, 1600)) == (0, 0)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="仅 Windows 存在原生 Win32 DLL")
+def test_dpi_caches_module_windll_with_use_last_error():
+    u1 = dpi._get_dll("user32")
+    u2 = dpi._get_dll("user32")
+    assert u1 is not None
+    assert u1 is u2
+    assert isinstance(u1, ctypes.WinDLL)
+    # _FUNCFLAG_USE_LASTERROR == 0x10
+    assert bool(u1.GetSystemMetrics._flags_ & 0x10) is True
+
+    # 验证通过 win32_ctypes.load_windll 替换时仍可绕过缓存兼容测试替身
+    fake_user32 = MagicMock()
+    with patch.object(win32_ctypes, "load_windll", return_value=fake_user32) as mock_loader:
+        assert dpi._get_dll("user32") is fake_user32
+        mock_loader.assert_called_once_with("user32")

@@ -410,6 +410,104 @@ def test_capture_window_image_split_returns_pil_image():
     assert img.size == (1200, 600)
 
 
+def test_capture_window_image_returns_none_for_rtl_window():
+    user32, gdi32, _ = _make_fake_user32_and_gdi32()
+    with (
+        patch("ctypes.windll", SimpleNamespace(user32=user32, gdi32=gdi32)),
+        patch.object(bg, "is_rtl_window", return_value=True),
+    ):
+        assert bg.capture_window_image(1234) is None
+    user32.PrintWindow.assert_not_called()
+
+
+def test_background_type_does_not_overwrite_non_empty_value_without_clear():
+    user32, _, _ = _make_fake_user32_and_gdi32()
+    user32.PostMessageW.return_value = 1
+    user32.GetClassNameW.return_value = 0
+    user32.EnumChildWindows.return_value = 1
+
+    set_calls: list[str] = []
+    vp = SimpleNamespace(IsReadOnly=False, Value="实时旧内容")
+
+    def _set_val(v: str):
+        set_calls.append(v)
+        vp.Value = v
+
+    vp.SetValue = _set_val
+    edit_ctrl = _FakeUiaControl(
+        "EditControl",
+        name="编辑器",
+        automation_id="edit_main",
+        rect=_FakeRect(10, 10, 300, 200),
+        value_pattern=vp,
+    )
+    root = _FakeUiaControl("WindowControl", name="Main", children=[edit_ctrl])
+
+    node_with_value = UiaNode(
+        ref_id="e1",
+        role="Edit",
+        name="编辑器",
+        automation_id="edit_main",
+        bbox=[10.0, 10.0, 300.0, 200.0],
+        center=[155.0, 105.0],
+        physical_rect=Rect(10, 10, 300, 200),
+        enabled=True,
+        focused=False,
+        readonly=False,
+        is_password=False,
+        value="观测旧内容",
+    )
+    node_empty_cached = _make_node(
+        role="Edit", name="编辑器", automation_id="edit_main", rect=Rect(10, 10, 300, 200)
+    )
+
+    with (
+        patch("ctypes.windll", SimpleNamespace(user32=user32)),
+        patch.object(bg.auto, "UIAutomationInitializerInThread", _DummyInitCtx),
+        patch.object(bg.auto, "ControlFromHandle", return_value=root),
+    ):
+        # 1. ref_node.value 非空且 clear_before_typing=False -> 跳过 SetValue，降级 WM_CHAR
+        ok1, method1 = bg.background_type(1000, "追加1", ref_node=node_with_value, clear_before_typing=False)
+        assert ok1 is True and method1 == "postmessage_char"
+        assert set_calls == []
+        assert vp.Value == "实时旧内容"
+
+        # 2. ref_node.value 为空但实时 vp.Value 非空且 clear_before_typing=False -> 同样禁止覆盖
+        ok2, method2 = bg.background_type(1000, "追加2", ref_node=node_empty_cached, clear_before_typing=False)
+        assert ok2 is True and method2 == "postmessage_char"
+        assert set_calls == []
+        assert vp.Value == "实时旧内容"
+
+        # 3. clear_before_typing=True -> 允许 UIA SetValue 全量替换
+        ok3, method3 = bg.background_type(1000, "新内容", ref_node=node_with_value, clear_before_typing=True)
+        assert ok3 is True and method3 == "uia_value"
+        assert set_calls == ["新内容"]
+        assert vp.Value == "新内容"
+
+
+def test_background_click_uia_and_set_value_use_sta_worker_with_timeout():
+    import concurrent.futures
+
+    user32, _, _ = _make_fake_user32_and_gdi32()
+    edit_node = _make_node(role="Edit", name="编辑器", automation_id="edit_main")
+    btn_node = _make_node(role="Button", name="确定", automation_id="btn_ok")
+
+    seen_timeouts: list[float] = []
+
+    def _timeout_submit(_fn, *_a, timeout=1.5, **_kw):
+        seen_timeouts.append(timeout)
+        raise concurrent.futures.TimeoutError()
+
+    with (
+        patch("ctypes.windll", SimpleNamespace(user32=user32)),
+        patch.object(bg, "submit_uia_sta", side_effect=_timeout_submit),
+    ):
+        assert bg.background_click_uia(1234, btn_node) is False
+        assert bg._try_background_uia_set_value(1234, edit_node, "hi", clear_before_typing=True) is False
+
+    assert seen_timeouts == [1.5, 1.5]
+
+
 @pytest.mark.skipif(
     os.environ.get("AGYUSE_RUN_LIVE_TESTS") != "1",
     reason="默认跳过实机测试；设置 AGYUSE_RUN_LIVE_TESTS=1 后运行。",

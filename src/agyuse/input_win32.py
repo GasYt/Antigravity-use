@@ -293,6 +293,38 @@ def click_physical(px: int, py: int, button: str = "left", clicks: int = 1) -> N
         )
 
 
+def _check_failsafe(failsafe: FailsafeMonitor | None, action_name: str) -> None:
+    """检查 Failsafe 急停状态；一旦触发则抛出 RuntimeError 以便及时中止并释放按键。"""
+    if failsafe is not None and failsafe.is_tripped():
+        raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
+
+
+def _sleep_with_failsafe(
+    duration_sec: float,
+    failsafe: FailsafeMonitor | None,
+    action_name: str,
+) -> None:
+    """支持急停即时打断的休眠，优先调用 FailsafeMonitor.sleep_unless_tripped。"""
+    if duration_sec <= 0.0:
+        _check_failsafe(failsafe, action_name)
+        return
+    if failsafe is None:
+        time.sleep(duration_sec)
+        return
+    sleep_fn = getattr(failsafe, "sleep_unless_tripped", None)
+    if callable(sleep_fn):
+        if not sleep_fn(duration_sec):
+            raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
+        return
+    deadline = time.monotonic() + duration_sec
+    while True:
+        _check_failsafe(failsafe, action_name)
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            return
+        time.sleep(min(0.025, left))
+
+
 def drag_physical(
     sx: int,
     sy: int,
@@ -300,14 +332,18 @@ def drag_physical(
     ey: int,
     steps: int = 10,
     on_step: Callable[[int, int], None] | None = None,
+    failsafe: FailsafeMonitor | None = None,
 ) -> None:
-    """从物理起点平滑拖拽到物理终点。"""
+    """从物理起点平滑拖拽到物理终点（支持 Failsafe 急停提前中止并释放鼠标）。"""
     n_steps = max(2, int(steps))
+    _check_failsafe(failsafe, "drag")
     move_physical(sx, sy)
-    time.sleep(0.005)
+    _sleep_with_failsafe(0.005, failsafe, "drag")
+    _check_failsafe(failsafe, "drag")
     _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))])
     try:
         for i in range(1, n_steps + 1):
+            _check_failsafe(failsafe, "drag")
             ix = round(sx + (ex - sx) * (i / n_steps))
             iy = round(sy + (ey - sy) * (i / n_steps))
             move_physical(ix, iy)
@@ -316,7 +352,7 @@ def drag_physical(
                     on_step(ix, iy)
                 except Exception:
                     pass
-            time.sleep(0.004)
+            _sleep_with_failsafe(0.004, failsafe, "drag")
     finally:
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
 
@@ -326,20 +362,23 @@ def long_press_physical(
     py: int,
     duration_ms: int = 650,
     button: str = "left",
+    failsafe: FailsafeMonitor | None = None,
 ) -> None:
-    """在指定物理坐标执行长按（适配移动端投屏/触控菜单与长按拖拽）。"""
+    """在指定物理坐标执行长按（适配移动端投屏/触控菜单与长按拖拽，支持 Failsafe 急停中止）。"""
     ms = max(150, min(5000, int(duration_ms)))
+    _check_failsafe(failsafe, "long_press")
     move_physical(px, py)
-    time.sleep(0.015)
+    _sleep_with_failsafe(0.015, failsafe, "long_press")
     if button == "right":
         down, up = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
     elif button == "middle":
         down, up = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
     else:
         down, up = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+    _check_failsafe(failsafe, "long_press")
     _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down))])
     try:
-        time.sleep(ms / 1000.0)
+        _sleep_with_failsafe(ms / 1000.0, failsafe, "long_press")
     finally:
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up))])
 
@@ -352,16 +391,20 @@ def swipe_physical(
     duration_ms: int = 280,
     steps: int = 16,
     on_step: Callable[[int, int], None] | None = None,
+    failsafe: FailsafeMonitor | None = None,
 ) -> None:
-    """平滑缓动滑屏手势（适配 scrcpy/Android 模拟器与触控列表滚动）。"""
+    """平滑缓动滑屏手势（适配 scrcpy/Android 模拟器与触控列表滚动，支持 Failsafe 急停中止）。"""
     ms = max(80, min(3000, int(duration_ms)))
     n_steps = max(6, min(40, int(steps)))
     step_delay = (ms / 1000.0) / n_steps
+    _check_failsafe(failsafe, "swipe")
     move_physical(sx, sy)
-    time.sleep(0.015)
+    _sleep_with_failsafe(0.015, failsafe, "swipe")
+    _check_failsafe(failsafe, "swipe")
     _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))])
     try:
         for i in range(1, n_steps + 1):
+            _check_failsafe(failsafe, "swipe")
             t = i / n_steps
             ease = 3.0 * t * t - 2.0 * t * t * t
             ix = round(sx + (ex - sx) * ease)
@@ -372,7 +415,7 @@ def swipe_physical(
                     on_step(ix, iy)
                 except Exception:
                     pass
-            time.sleep(step_delay)
+            _sleep_with_failsafe(step_delay, failsafe, "swipe")
     finally:
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
 
@@ -609,11 +652,17 @@ def type_text(
     method: str = "auto",
     target_hwnd: int = 0,
     ref_node: UiaNode | None = None,
+    clear_before_typing: bool = False,
 ) -> str:
     """中文 IME 三级降级输入：UIA ValuePattern -> KEYEVENTF_UNICODE -> Clipboard Paste。"""
     m = (method or "auto").strip().lower()
     if m == "uia":
-        if try_uia_set_value(target_hwnd, ref_node, text):
+        if try_uia_set_value(
+            target_hwnd,
+            ref_node,
+            text,
+            clear_before_typing=clear_before_typing,
+        ):
             return "uia"
         raise RuntimeError("UIA ValuePattern 输入不可用或校验未通过。")
 
@@ -626,10 +675,16 @@ def type_text(
         send_unicode_text(text)
         return "unicode"
 
-    # auto 三级降级：优先 UIA（若明确命中可写标准控件且文本无换行），其次 KEYEVENTF_UNICODE，超长文本走剪贴板
+    # auto 三级降级：仅在允许清空或控件当前为空时尝试 UIA SetValue，防止误覆盖已有内容
     if ref_node is not None and "\n" not in text and len(text) <= 200:
-        if try_uia_set_value(target_hwnd, ref_node, text):
-            return "uia"
+        if clear_before_typing or not ref_node.value:
+            if try_uia_set_value(
+                target_hwnd,
+                ref_node,
+                text,
+                clear_before_typing=clear_before_typing,
+            ):
+                return "uia"
 
     if len(text) <= 300 or _clipboard_has_non_text_data():
         send_unicode_text(text)

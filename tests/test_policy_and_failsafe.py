@@ -195,3 +195,56 @@ def test_failsafe_edge_detection_0x8001_and_virtual_screen_corner(monkeypatch, t
     assert fs._is_in_corner() is False  # 主屏左上角不是虚拟桌面外角，绝不误触
     pos["xy"] = (-1918, 2)
     assert fs._is_in_corner() is True
+
+
+def test_requires_confirmation_enforces_strict_mode_on_allowlist(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "policy.json"
+    audit_path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
+    engine = PolicyEngine(config_path=cfg_path, audit_path=audit_path)
+    note_win = _win("notepad.exe")
+
+    # balanced 模式下白名单静默放行
+    save_policy_config(PolicyConfig(confirm_mode="balanced"), path=cfg_path)
+    assert engine.requires_confirmation(note_win, "click")[0] is False
+
+    # strict 模式下即便窗口在 allowlist 中也必须要求 safety_acknowledgement=true
+    save_policy_config(PolicyConfig(confirm_mode="strict"), path=cfg_path)
+    need_confirm, reason = engine.requires_confirmation(note_win, "click")
+    assert need_confirm is True
+    assert "strict" in reason.lower()
+    assert "safety_acknowledgement=true" in reason
+
+    # 即便 auto_approve_confirm_tier=True，strict 模式下仍要求确认（与 PreToolUse 对齐）
+    save_policy_config(
+        PolicyConfig(confirm_mode="strict", auto_approve_confirm_tier=True), path=cfg_path
+    )
+    assert engine.requires_confirmation(note_win, "click")[0] is True
+    assert engine.requires_confirmation(_win("pwsh.exe"), "type")[0] is True
+
+
+def test_config_data_dir_lazy_creation(monkeypatch, tmp_path):
+    from agyuse import config as cfg_mod
+
+    clear_policy_cache()
+    missing_dir = tmp_path / "not_created_yet" / "agyuse_data"
+    monkeypatch.setenv("PLUGIN_DATA", str(missing_dir))
+
+    # 只读路径解析与加载默认配置不应创建空目录
+    assert cfg_mod.get_data_dir() == missing_dir
+    assert cfg_mod.get_policy_path() == missing_dir / "policy.json"
+    assert cfg_mod.get_failsafe_lock_path() == missing_dir / "failsafe.lock"
+    assert cfg_mod.get_audit_log_path() == missing_dir / "audit.jsonl"
+    loaded = load_policy_config()
+    assert loaded.confirm_mode == "balanced"
+    assert not missing_dir.exists()
+
+    # 显式 ensure_exists=True 或实际保存配置时才创建目录
+    created = cfg_mod.get_data_dir(ensure_exists=True)
+    assert created == missing_dir and missing_dir.exists()
+
+    another_dir = tmp_path / "created_on_save"
+    monkeypatch.setenv("PLUGIN_DATA", str(another_dir))
+    assert not another_dir.exists()
+    save_policy_config(PolicyConfig(confirm_mode="strict"))
+    assert (another_dir / "policy.json").exists()

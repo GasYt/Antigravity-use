@@ -208,7 +208,8 @@ def _truncate_badge_text(
     return cand, probe.textbbox((0, 0), cand, font=font)
 
 
-@functools.lru_cache(maxsize=128)
+# 收敛 RGBA 底图缓存上限至 32，避免动态输入预览文案累积大量双份大内存纹理（波纹帧仍可零重复渲染）
+@functools.lru_cache(maxsize=32)
 def _build_agent_cursor_cached(
     action_label: str,
     scale_key: int,
@@ -382,7 +383,8 @@ def _build_agent_cursor_cached(
     return out, (tip_x, tip_y)
 
 
-@functools.lru_cache(maxsize=128)
+# 收敛预乘 BGRA 字节流缓存上限至 48，保障常见状态零重复预乘的同时大幅压低峰值纹理内存占用
+@functools.lru_cache(maxsize=48)
 def _build_agent_cursor_bgra_cached(
     action_label: str,
     scale_key: int,

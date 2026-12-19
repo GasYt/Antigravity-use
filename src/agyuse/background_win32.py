@@ -12,6 +12,7 @@ from typing import Any
 from PIL import Image
 
 from agyuse.dpi import POINT, RECT, Rect, enable_dpi_awareness
+from agyuse.uia import submit_uia_sta
 
 # 必须先锁定 DPI 感知，再导入 uiautomation
 enable_dpi_awareness()
@@ -78,7 +79,6 @@ SWP_NOMOVE = 0x0002
 SWP_SHOWWINDOW = 0x0040
 
 # Window style constants
-GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
 
 # MapVirtualKey mode
@@ -287,6 +287,9 @@ def capture_window_image(hwnd: int) -> Image.Image | None:
         return None
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         return None
+    # RTL 布局窗口下 PrintWindow 可能产生水平镜像，返回 None 降级为屏幕截图
+    if is_rtl_window(hwnd):
+        return None
 
     rect = RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -461,33 +464,36 @@ def _find_uia_control_for_node(
     return best_ctrl if best_score >= 50 else None
 
 
-def background_click_uia(hwnd: int, ref_node: Any) -> bool:
+def _background_click_uia_in_sta(hwnd: int, ref_node: Any) -> bool:
+    ctrl = _find_uia_control_for_node(hwnd, ref_node)
+    if ctrl is None:
+        return False
+
+    for getter, action in (
+        ("GetInvokePattern", "Invoke"),
+        ("GetTogglePattern", "Toggle"),
+        ("GetSelectionItemPattern", "Select"),
+    ):
+        try:
+            pattern = getattr(ctrl, getter)()
+            if pattern is not None:
+                getattr(pattern, action)()
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def background_click_uia(hwnd: int, ref_node: Any, timeout: float = 1.5) -> bool:
     """优先通过 UIA Pattern（Invoke / Toggle / SelectionItem）在后台完成无焦点点击。"""
     enable_dpi_awareness()
     if not _is_valid_window(hwnd) or ref_node is None:
         return False
 
     try:
-        with auto.UIAutomationInitializerInThread():
-            ctrl = _find_uia_control_for_node(hwnd, ref_node)
-            if ctrl is None:
-                return False
-
-            for getter, action in (
-                ("GetInvokePattern", "Invoke"),
-                ("GetTogglePattern", "Toggle"),
-                ("GetSelectionItemPattern", "Select"),
-            ):
-                try:
-                    pattern = getattr(ctrl, getter)()
-                    if pattern is not None:
-                        getattr(pattern, action)()
-                        return True
-                except Exception:
-                    continue
+        return bool(submit_uia_sta(_background_click_uia_in_sta, hwnd, ref_node, timeout=timeout))
     except Exception:
         return False
-    return False
 
 
 def _resolve_child_window_at_screen_point(
@@ -596,7 +602,34 @@ def _find_edit_child_hwnd(hwnd: int) -> int:
     return found[0] if found else hwnd
 
 
-def _try_background_uia_set_value(hwnd: int, ref_node: Any, text: str) -> bool:
+def _background_uia_set_value_in_sta(
+    hwnd: int,
+    ref_node: Any,
+    text: str,
+    clear_before_typing: bool = False,
+) -> bool:
+    ctrl = _find_uia_control_for_node(hwnd, ref_node)
+    if ctrl is None:
+        return False
+    vp = ctrl.GetValuePattern()
+    if vp is None or vp.IsReadOnly:
+        return False
+    # ValuePattern.SetValue 为全量替换；未要求清空且控件当前非空时禁止覆盖原内容
+    if not clear_before_typing and (vp.Value or ""):
+        return False
+    vp.SetValue(text)
+    actual = (vp.Value or "").replace("\r\n", "\n")
+    expected = text.replace("\r\n", "\n")
+    return actual == expected
+
+
+def _try_background_uia_set_value(
+    hwnd: int,
+    ref_node: Any,
+    text: str,
+    clear_before_typing: bool = False,
+    timeout: float = 1.5,
+) -> bool:
     """在不依赖前台遮挡状态下，尝试通过 UIA ValuePattern.SetValue 直接写入文本。"""
     if ref_node is None:
         return False
@@ -605,19 +638,20 @@ def _try_background_uia_set_value(hwnd: int, ref_node: Any, text: str) -> bool:
     role = str(_node_attr(ref_node, "role", "") or "")
     if role and role not in {"Edit", "Document", "ComboBox"}:
         return False
+    if not clear_before_typing and bool(_node_attr(ref_node, "value", "")):
+        return False
 
     try:
-        with auto.UIAutomationInitializerInThread():
-            ctrl = _find_uia_control_for_node(hwnd, ref_node)
-            if ctrl is None:
-                return False
-            vp = ctrl.GetValuePattern()
-            if vp is None or vp.IsReadOnly:
-                return False
-            vp.SetValue(text)
-            actual = (vp.Value or "").replace("\r\n", "\n")
-            expected = text.replace("\r\n", "\n")
-            return actual == expected
+        return bool(
+            submit_uia_sta(
+                _background_uia_set_value_in_sta,
+                hwnd,
+                ref_node,
+                text,
+                clear_before_typing,
+                timeout=timeout,
+            )
+        )
     except Exception:
         return False
 
@@ -643,7 +677,12 @@ def background_type(
     else:
         target_hwnd = _find_edit_child_hwnd(hwnd)
 
-    if ref_node is not None and _try_background_uia_set_value(hwnd, ref_node, text):
+    if ref_node is not None and _try_background_uia_set_value(
+        hwnd,
+        ref_node,
+        text,
+        clear_before_typing=clear_before_typing,
+    ):
         if press_enter:
             background_key(target_hwnd, 0x0D)
         return True, "uia_value"

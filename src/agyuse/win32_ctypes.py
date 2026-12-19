@@ -8,17 +8,42 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from typing import Any, Iterator
 
+IS_WINDOWS: bool = sys.platform == "win32"
 POINTER_SIZE_BYTES = ctypes.sizeof(ctypes.c_void_p)
 HANDLE_SIZE_BYTES = ctypes.sizeof(wintypes.HANDLE)
+
+# 跨平台回调工厂别名：非 Windows 环境无 ctypes.WINFUNCTYPE，安全回退为 CFUNCTYPE
+WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
 
 # 常用 Win32 错误与 HRESULT
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_HANDLE = 6
 
 
+def is_windows() -> bool:
+    """判断当前运行平台是否为 Windows。"""
+    return sys.platform == "win32"
+
+
 def load_windll(name: str) -> ctypes.WinDLL:
     """使用 use_last_error=True 加载 Win32 DLL，避免裸 ctypes.windll 的线程错误码污染。"""
-    return ctypes.WinDLL(name, use_last_error=True)
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("DLL 名称不能为空")
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise OSError(f"当前平台 ({sys.platform}) 不支持加载 Win32 DLL: {name}")
+    return windll_cls(name, use_last_error=True)
+
+
+def try_load_windll(name: str) -> ctypes.WinDLL | None:
+    """安全加载 Win32 DLL（use_last_error=True），非 Windows 或加载失败时返回 None。"""
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if sys.platform != "win32" and windll_cls is None:
+        return None
+    try:
+        return load_windll(name)
+    except Exception:
+        return None
 
 
 def get_last_error() -> int:

@@ -472,6 +472,12 @@ class PolicyEngine:
                 f"进程 {window.process} 属于 confirm_required 级别（{cfg.confirm_mode} 模式），"
                 "请由用户确认安全后携带 safety_acknowledgement=true 重试。",
             )
+        if cfg.confirm_mode == "strict":
+            return (
+                True,
+                f"AGYUse 处于 strict 模式，向进程 {window.process} 执行 {action_desc} 前"
+                "必须由用户确认安全并携带 safety_acknowledgement=true 重试。",
+            )
         return False, ""
 
     def check_write_permission(

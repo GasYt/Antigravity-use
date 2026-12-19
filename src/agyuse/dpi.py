@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import sys
+import threading
 from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Any
+
+from . import win32_ctypes
 
 # Win32 GetSystemMetrics 虚拟桌面常量
 SM_XVIRTUALSCREEN = 76
@@ -117,7 +122,7 @@ class DEVMODEW(ctypes.Structure):
     ]
 
 
-MONITORENUMPROC = ctypes.WINFUNCTYPE(
+MONITORENUMPROC = win32_ctypes.WINFUNCTYPE(
     wintypes.BOOL,
     wintypes.HMONITOR,
     wintypes.HDC,
@@ -125,14 +130,16 @@ MONITORENUMPROC = ctypes.WINFUNCTYPE(
     wintypes.LPARAM,
 )
 
+# 记录模块导入时的原生 ctypes 对象，用于在缓存本模块 DLL 的同时兼容测试 monkeypatch
+_ORIG_WINDLL = getattr(ctypes, "windll", None)
+_ORIG_WINDLL_CLS = getattr(ctypes, "WinDLL", None)
+_ORIG_LOAD_WINDLL = win32_ctypes.load_windll
+_DLL_LOCK = threading.Lock()
+_DLL_CACHE: dict[str, Any] = {}
 
-def _configure_win32_prototypes() -> None:
-    """配置本模块调用的 Win32 ctypes 原型，避免 64 位句柄截断。"""
-    try:
-        user32 = ctypes.windll.user32
-    except Exception:
-        return
 
+def _bind_user32_prototypes(user32: Any) -> None:
+    """绑定 user32 64 位安全原型，避免句柄与指针截断。"""
     try:
         user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
@@ -172,19 +179,95 @@ def _configure_win32_prototypes() -> None:
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
 
+
+def _bind_shcore_prototypes(shcore: Any) -> None:
+    """绑定 shcore DPI 查询与设置函数原型。"""
+    shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+    shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+    shcore.GetDpiForMonitor.argtypes = [
+        wintypes.HMONITOR,
+        ctypes.c_int,
+        ctypes.POINTER(wintypes.UINT),
+        ctypes.POINTER(wintypes.UINT),
+    ]
+    shcore.GetDpiForMonitor.restype = ctypes.c_long
+
+
+def _bind_dwmapi_prototypes(dwmapi: Any) -> None:
+    """绑定 dwmapi 扩展边框查询函数原型。"""
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+def _bind_dll_prototypes(name: str, dll: Any) -> None:
+    """按 DLL 名称安全绑定对应的 Win32 ctypes 原型。"""
     try:
-        shcore = ctypes.windll.shcore
-        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
-        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
-        shcore.GetDpiForMonitor.argtypes = [
-            wintypes.HMONITOR,
-            ctypes.c_int,
-            ctypes.POINTER(wintypes.UINT),
-            ctypes.POINTER(wintypes.UINT),
-        ]
-        shcore.GetDpiForMonitor.restype = ctypes.c_long
+        if name == "user32":
+            _bind_user32_prototypes(dll)
+        elif name == "shcore":
+            _bind_shcore_prototypes(dll)
+        elif name == "dwmapi":
+            _bind_dwmapi_prototypes(dll)
     except Exception:
         pass
+
+
+def _get_dll(name: str) -> Any | None:
+    """获取本模块缓存的 Win32 DLL（优先 use_last_error=True），并完整兼容测试 monkeypatch。"""
+    # 1. 若测试替身直接 patch 了 ctypes.WinDLL 或 win32_ctypes.load_windll，则直通调用避免命中旧缓存
+    windll_cls_patched = getattr(ctypes, "WinDLL", None) is not _ORIG_WINDLL_CLS
+    loader_patched = win32_ctypes.load_windll is not _ORIG_LOAD_WINDLL
+    if windll_cls_patched or loader_patched:
+        try:
+            dll = win32_ctypes.load_windll(name)
+        except Exception:
+            return None
+        _bind_dll_prototypes(name, dll)
+        return dll
+
+    # 2. 兼容现有测试对 ctypes.windll 或 ctypes.windll.<name> 的 monkeypatch
+    cur_windll = getattr(ctypes, "windll", None)
+    if cur_windll is not _ORIG_WINDLL:
+        return getattr(cur_windll, name, None) if cur_windll is not None else None
+    if cur_windll is not None:
+        windll_dict = getattr(cur_windll, "__dict__", None)
+        if isinstance(windll_dict, dict) and name in windll_dict:
+            candidate = windll_dict[name]
+            if _ORIG_WINDLL_CLS is None or not isinstance(candidate, _ORIG_WINDLL_CLS):
+                return candidate
+
+    # 3. 非 Windows 环境安全早退，避免访问不存在的 Win32 DLL
+    if sys.platform != "win32":
+        return None
+
+    # 4. 正常 Windows 环境：使用 win32_ctypes.load_windll(use_last_error=True) 加载并缓存本模块实例
+    cached = _DLL_CACHE.get(name)
+    if cached is not None:
+        return cached
+    with _DLL_LOCK:
+        cached = _DLL_CACHE.get(name)
+        if cached is not None:
+            return cached
+        try:
+            dll = win32_ctypes.load_windll(name)
+        except Exception:
+            return None
+        _bind_dll_prototypes(name, dll)
+        _DLL_CACHE[name] = dll
+        return dll
+
+
+def _configure_win32_prototypes() -> None:
+    """配置本模块调用的 Win32 ctypes 原型，避免 64 位句柄截断；非 Windows 下安全跳过。"""
+    if sys.platform != "win32":
+        return
+    _get_dll("user32")
+    _get_dll("shcore")
 
 
 _configure_win32_prototypes()
@@ -244,12 +327,17 @@ class MonitorInfo:
 
 
 def enable_dpi_awareness() -> str:
-    """在进程最早期启用 Per-Monitor V2 DPI 感知（幂等）。"""
+    """在进程最早期启用 Per-Monitor V2 DPI 感知（幂等；非 Windows 环境安全早退）。"""
     global _DPI_INITIALIZED
+    if sys.platform != "win32":
+        return "unsupported_platform"
     if _DPI_INITIALIZED:
         return "already_initialized"
 
-    user32 = ctypes.windll.user32
+    user32 = _get_dll("user32")
+    if user32 is None:
+        return "unsupported_platform"
+
     try:
         if user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
             _DPI_INITIALIZED = True
@@ -258,8 +346,8 @@ def enable_dpi_awareness() -> str:
         pass
 
     try:
-        shcore = ctypes.windll.shcore
-        if shcore.SetProcessDpiAwareness(2) == 0:
+        shcore = _get_dll("shcore")
+        if shcore is not None and shcore.SetProcessDpiAwareness(2) == 0:
             _DPI_INITIALIZED = True
             return "per_monitor"
     except Exception:
@@ -276,7 +364,9 @@ def enable_dpi_awareness() -> str:
 def get_virtual_screen_rect() -> Rect:
     """获取跨所有显示器的虚拟桌面物理像素矩形。"""
     enable_dpi_awareness()
-    user32 = ctypes.windll.user32
+    user32 = _get_dll("user32")
+    if user32 is None:
+        return Rect(0, 0, 0, 0)
     vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
     vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
     vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
@@ -288,10 +378,13 @@ def _query_refresh_hz(device_name: str) -> int:
     """读取指定显示器当前刷新率（Hz），异常或 <=1 时回退 60。"""
     if not device_name:
         return 60
+    user32 = _get_dll("user32")
+    if user32 is None:
+        return 60
     try:
         devmode = DEVMODEW()
         devmode.dmSize = ctypes.sizeof(DEVMODEW)
-        if ctypes.windll.user32.EnumDisplaySettingsW(
+        if user32.EnumDisplaySettingsW(
             device_name, ENUM_CURRENT_SETTINGS, ctypes.byref(devmode)
         ):
             hz = int(devmode.dmDisplayFrequency)
@@ -305,11 +398,10 @@ def _query_refresh_hz(device_name: str) -> int:
 def list_monitors() -> list[MonitorInfo]:
     """枚举当前系统所有显示器及其物理分辨率、刷新率与有效 DPI。"""
     enable_dpi_awareness()
-    user32 = ctypes.windll.user32
-    try:
-        shcore = ctypes.windll.shcore
-    except Exception:
-        shcore = None
+    user32 = _get_dll("user32")
+    if user32 is None:
+        return []
+    shcore = _get_dll("shcore")
 
     monitors: list[MonitorInfo] = []
 
@@ -415,32 +507,33 @@ def get_monitor_for_hwnd(
         return get_primary_monitor()
 
     if isinstance(hwnd, int) and hwnd > 0:
-        user32 = ctypes.windll.user32
-        try:
-            if user32.IsWindow(hwnd):
-                rc = RECT()
-                if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
-                    w = int(rc.right - rc.left)
-                    h = int(rc.bottom - rc.top)
-                    if w > 0 and h > 0 and rc.left > -30000 and rc.top > -30000:
-                        cx = (int(rc.left) + int(rc.right)) // 2
-                        cy = (int(rc.top) + int(rc.bottom)) // 2
-                        return get_monitor_for_point(cx, cy, mons)
+        user32 = _get_dll("user32")
+        if user32 is not None:
+            try:
+                if user32.IsWindow(hwnd):
+                    rc = RECT()
+                    if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                        w = int(rc.right - rc.left)
+                        h = int(rc.bottom - rc.top)
+                        if w > 0 and h > 0 and rc.left > -30000 and rc.top > -30000:
+                            cx = (int(rc.left) + int(rc.right)) // 2
+                            cy = (int(rc.top) + int(rc.bottom)) // 2
+                            return get_monitor_for_point(cx, cy, mons)
 
-                hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-                if hmon:
-                    minfo = MONITORINFOEXW()
-                    minfo.cbSize = ctypes.sizeof(MONITORINFOEXW)
-                    if user32.GetMonitorInfoW(hmon, ctypes.byref(minfo)):
-                        dev_name = str(minfo.szDevice or "")
-                        for m in mons:
-                            if dev_name and (m.device_name == dev_name or m.device == dev_name):
-                                return m
-                        cx = (int(minfo.rcMonitor.left) + int(minfo.rcMonitor.right)) // 2
-                        cy = (int(minfo.rcMonitor.top) + int(minfo.rcMonitor.bottom)) // 2
-                        return get_monitor_for_point(cx, cy, mons)
-        except Exception:
-            pass
+                    hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                    if hmon:
+                        minfo = MONITORINFOEXW()
+                        minfo.cbSize = ctypes.sizeof(MONITORINFOEXW)
+                        if user32.GetMonitorInfoW(hmon, ctypes.byref(minfo)):
+                            dev_name = str(minfo.szDevice or "")
+                            for m in mons:
+                                if dev_name and (m.device_name == dev_name or m.device == dev_name):
+                                    return m
+                            cx = (int(minfo.rcMonitor.left) + int(minfo.rcMonitor.right)) // 2
+                            cy = (int(minfo.rcMonitor.top) + int(minfo.rcMonitor.bottom)) // 2
+                            return get_monitor_for_point(cx, cy, mons)
+            except Exception:
+                pass
 
     for m in mons:
         if m.is_primary:
@@ -451,8 +544,11 @@ def get_monitor_for_hwnd(
 def get_cursor_pos() -> tuple[int, int]:
     """获取当前物理像素鼠标坐标。"""
     enable_dpi_awareness()
+    user32 = _get_dll("user32")
+    if user32 is None:
+        return 0, 0
     pt = POINT()
-    ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+    user32.GetCursorPos(ctypes.byref(pt))
     return int(pt.x), int(pt.y)
 
 
@@ -504,34 +600,27 @@ def get_extended_frame_bounds(hwnd: int) -> Rect | None:
     """优先使用 DWMWA_EXTENDED_FRAME_BOUNDS 获取可见窗口边框（消除 7-8px 隐形阴影偏移），失败回退 GetWindowRect。"""
     if not hwnd:
         return None
-    try:
-        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
-        dwmapi.DwmGetWindowAttribute.argtypes = [
-            wintypes.HWND,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-        ]
-        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
-        rect = RECT()
-        hr = dwmapi.DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            ctypes.byref(rect),
-            ctypes.sizeof(rect),
-        )
-        if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
-            return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-    except Exception:
-        pass
+    dwmapi = _get_dll("dwmapi")
+    if dwmapi is not None:
+        try:
+            rect = RECT()
+            hr = dwmapi.DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                ctypes.byref(rect),
+                ctypes.sizeof(rect),
+            )
+            if hr == 0 and rect.right > rect.left and rect.bottom > rect.top:
+                return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
 
-    try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
-        user32.GetWindowRect.restype = wintypes.BOOL
-        rect = RECT()
-        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
-    except Exception:
-        pass
+    user32 = _get_dll("user32")
+    if user32 is not None:
+        try:
+            rect = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return Rect(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
     return None

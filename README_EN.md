@@ -6,10 +6,12 @@
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
     <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
+    <a href="https://github.com/GasYt/Antigravity-use/stargazers"><img src="https://img.shields.io/github/stars/GasYt/Antigravity-use?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
   </p>
 
@@ -20,18 +22,29 @@
   <p>
     <a href="#why-agyuse">Why AGYUse</a> ·
     <a href="#incremental-uia-diff">Context Savings</a> ·
+    <a href="#end-to-end-workflow--technical-deep-dive">Architecture</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#usage-examples">Examples</a> ·
     <a href="#core-mcp-tools">MCP Tools</a> ·
     <a href="#4-layer-security-architecture">Security</a> ·
-    <a href="#development--testing">Development</a>
+    <a href="#faq">FAQ</a>
   </p>
 
   <p>
-    <img src="assets/hud-preview-en.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="440" />
+    <img src="assets/hud-preview-en.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="480" />
     <br />
-    <sub>Antigravity 4-color aurora vignette + obsidian glass HUD with native-refresh-rate virtual cursor &amp; <code>Esc</code> failsafe</sub>
+    <sub>Antigravity 4-color aurora vignette + obsidian glass HUD with native-refresh-rate virtual cursor &amp; millisecond <code>Esc</code> failsafe</sub>
   </p>
+
+  <table>
+    <tr>
+      <td align="center"><strong>94%+</strong><br /><sub>Multi-Turn Context Savings</sub></td>
+      <td align="center"><strong>12 steps/call</strong><br /><sub>Millisecond Batching</sub></td>
+      <td align="center"><strong>1.5s Timeout</strong><br /><sub>Resident UIA STA Pool</sub></td>
+      <td align="center"><strong>4 Guardrails</strong><br /><sub>Hook + Policy + Failsafe</sub></td>
+      <td align="center"><strong>0 Build Deps</strong><br /><sub>Pure Python + Win32</sub></td>
+    </tr>
+  </table>
 </div>
 
 > [!NOTE]
@@ -59,19 +72,57 @@
 Instead of sending full-resolution screenshots or hundreds of JSON lines on every turn, **AGYUse** enables `compact=true` and `diff=true` by default—emitting a concise single-line DSL on the first capture, minimal deltas on subsequent turns, and automatic password redaction (`[REDACTED_PASSWORD]`):
 
 ```text
-# Turn 1 (Initial compact UIA DSL)
-hwnd:132450 "Notepad" [0,0,1000,1000]
-e1 Edit "Text Editor" [12,84,988,960] #focused
-e2 MenuItem "File(F)" [14,32,58,56]
-...
+# Turn 1 (Initial capture: window title is in top-level "window"; "uia" emits 2-tuple [cx,cy] center DSL)
+{
+  "observation_id": "obs_0001_a1b2",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) Untitled - Notepad",
+  "uia": "e1 Edit \"Text Editor\" [500,522] #focused\ne2 MenuItem \"File(F)\" [36,44]"
+}
 
 # Turn 2 (Same window, no structural changes)
-unchanged (42 nodes)
+{
+  "observation_id": "obs_0002_c3d4",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) Untitled - Notepad",
+  "uia_diff": "unchanged (42 nodes)"
+}
 
-# Turn 3 (Partial UI update emits diff only)
-~ e1 Edit "Text Editor" [12,84,988,960] val="Hello, AGYUse!" #focused
-+ e9 Button "Save(S)" [420,580,500,620]
+# Turn 3 (Partial UI update emits incremental diff only)
+{
+  "observation_id": "obs_0003_e5f6",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) Untitled - Notepad",
+  "uia_diff": "~ e1 Edit \"Text Editor\" [500,522] val=\"Hello, AGYUse!\" #focused\n+ e9 Button \"Save(S)\" [460,600]"
+}
 ```
+
+---
+
+## End-to-End Workflow & Technical Deep-Dive
+
+```mermaid
+flowchart LR
+    Obs["1. Observe<br/>Compact UIA DSL + Diff<br/>On-demand PrintWindow / crop_box"] --> Lease["2. Lease Issue<br/>Bind observation_id<br/>Window state & element coords"]
+    Lease --> Guard["3. Dual Guardrails<br/>PreToolUse Hook + Failsafe<br/>PolicyEngine & Title Keywords"]
+    Guard --> Exec["4. Hybrid Execution<br/>SendInput + Virtual Cursor<br/>Background UIA STA / PostMessageW"]
+    Exec --> Diff["5. Delta Receipt & Audit<br/>Auto uia_diff return<br/>JSONL audit trail"]
+```
+
+<details>
+<summary>Click to expand engine internals (3-tier CJK/Unicode input, STA timeout isolation, High-DPI mapping)</summary>
+
+1. **3-Tier Lossless CJK / Unicode Input Pipeline**:
+   - **Tier 1 (UIA `ValuePattern`)**: Only writes directly when `clear_before_typing=True` or the target control is currently empty, preventing accidental text overwrite;
+   - **Tier 2 (`KEYEVENTF_UNICODE`)**: Dispatches hardware-level Unicode scan codes per character, bypassing IME candidate composition drops;
+   - **Tier 3 (Clipboard Safe Fallback)**: Restores the user's original clipboard payload (including non-text formats) after multi-line or fallback paste.
+2. **Background Control & RTL Anti-Mirror Guard**:
+   - `background_click_uia` and background text assignment run on a resident single-thread **UIA STA Worker** with a strict `1.5s` timeout circuit breaker so hung apps never stall the MCP server;
+   - `PrintWindow` capture automatically detects `WS_EX_LAYOUTRTL` windows and falls back to screen capture to prevent mirrored coordinate offsets.
+3. **High-DPI `norm_1000` Coordinate System**:
+   - Process-wide `PER_MONITOR_AWARE_V2` normalizes any single or mixed-DPI multi-monitor setup (`100%`, `150%`, `200%`) into `[0..1000]` coordinates, paired with `crop_box` for crisp local HD inspection.
+
+</details>
 
 ---
 
@@ -127,6 +178,22 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 | **`computer_batch`** | Execute up to 12 steps atomically, aborting immediately on safety blocks and returning a unified compact incremental-diff post-batch observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | Read-only enumeration of monitors (resolution, DPI scale, refresh rate) and visible top-level windows | `include_minimized`, `process_filter` |
 | **`computer_policy`** | Manage 13 policy & overlay ops: allowlist (`allow_process`/`remove_process`), host protection, confirm mode/title keywords, virtual cursor & Aurora HUD (`release_hud`), auto-focus, and Failsafe hotkey/reset | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+
+<details>
+<summary>Click to expand all 19 <code>computer_act</code> actions &amp; 13 <code>computer_policy</code> operations</summary>
+
+- **`computer_act` Actions (`action`)**:
+  - **Mouse**: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`
+  - **Text & Keyboard**: `type`, `type_text_at` (atomic `clear_before_typing` & `press_enter`), `key`, `hotkey`
+  - **Mobile / Touch Semantics**: `long_press`, `long_press_at`, `swipe`, `go_back`, `go_forward`
+  - **Window & Flow**: `focus_window`, `wait` (interruptible in milliseconds via physical `Esc`)
+- **`computer_policy` Operations (`op`)**:
+  - **Query & Allowlist**: `get`, `allow_process`, `remove_process`
+  - **Safety Gating**: `set_confirm_mode` (`balanced` / `strict`), `set_protect_host_app`, `set_auto_approve_confirm_tier`, `set_confirm_title_keywords`
+  - **HUD & UX**: `set_visual_indicator`, `set_ambient_hud`, `set_auto_focus_target`, `release_hud`
+  - **Failsafe**: `set_failsafe_hotkey`, `reset_failsafe`
+
+</details>
 
 ---
 
@@ -208,8 +275,11 @@ Antigravity-use/
 ## Development & Testing
 
 ```powershell
-# Install dev dependencies (including pytest)
+# Install dev dependencies (including pytest, ruff, pytest-cov)
 uv sync --python 3.12 --extra dev
+
+# Run static lint check
+uv run --no-sync --python 3.12 ruff check hooks tests
 
 # Run all unit and contract tests
 uv run --no-sync --python 3.12 pytest -v
@@ -220,6 +290,31 @@ uv run --no-sync --python 3.12 pytest -v
 ```
 
 See [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
+
+---
+
+## FAQ
+
+<details>
+<summary>1. How do I recover after triggering the Failsafe lock with Esc?</summary>
+
+Pressing physical `Esc` or moving the cursor into the top-left 4px corner immediately halts all write actions and writes a lock file. Ask the agent to invoke (or approve) `computer_policy(op="reset_failsafe")` to unlock.
+
+</details>
+
+<details>
+<summary>2. Why are Task Manager, Registry Editor, or elevated admin windows blocked?</summary>
+
+Due to Windows **UIPI (User Interface Privilege Isolation)** and AGYUse guardrails, standard-privilege processes cannot inject input into `consent.exe` (UAC) or elevated windows. AGYUse returns `safety_decision: "blocked"` upfront so the agent does not get stuck retrying.
+
+</details>
+
+<details>
+<summary>3. How do I dismiss the Aurora HUD border after a task finishes?</summary>
+
+The agent automatically calls the confirmation-free `computer_policy(op="release_hud")` at the end of a desktop workflow to fade out the HUD and virtual cursor. You can also toggle `set_ambient_hud` or `set_visual_indicator` permanently.
+
+</details>
 
 ## License
 

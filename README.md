@@ -6,10 +6,12 @@
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
     <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
+    <a href="https://github.com/GasYt/Antigravity-use/stargazers"><img src="https://img.shields.io/github/stars/GasYt/Antigravity-use?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
   </p>
 
@@ -20,18 +22,29 @@
   <p>
     <a href="#为什么选择-agyuse">核心优势</a> ·
     <a href="#增量-uia-差分效果">上下文瘦身</a> ·
+    <a href="#端到端工作流与技术深潜">架构与技术</a> ·
     <a href="#快速安装">快速安装</a> ·
     <a href="#使用示例">使用示例</a> ·
     <a href="#核心-mcp-工具">MCP 工具</a> ·
     <a href="#四层安全架构">安全架构</a> ·
-    <a href="#本地开发与测试">本地开发</a>
+    <a href="#常见问题-faq">FAQ</a>
   </p>
 
   <p>
-    <img src="assets/hud-preview.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="440" />
+    <img src="assets/hud-preview.png" alt="AGYUse Antigravity Obsidian Glass HUD Preview" width="480" />
     <br />
-    <sub>Antigravity 四色极光柔雾 + 深空黑曜石毛玻璃 HUD（支持原生刷新率虚拟小鼠标与 <code>Esc</code> 急停）</sub>
+    <sub>Antigravity 四色极光柔雾 + 深空黑曜石毛玻璃 HUD（支持原生刷新率虚拟小鼠标与物理 <code>Esc</code> 毫秒级急停）</sub>
   </p>
+
+  <table>
+    <tr>
+      <td align="center"><strong>94%+</strong><br /><sub>多轮上下文压缩</sub></td>
+      <td align="center"><strong>12 步/次</strong><br /><sub>毫秒级批量编排</sub></td>
+      <td align="center"><strong>1.5s 熔断</strong><br /><sub>常驻 STA 防卡死</sub></td>
+      <td align="center"><strong>4 层防线</strong><br /><sub>Hook + 策略 + 急停</sub></td>
+      <td align="center"><strong>0 编译依赖</strong><br /><sub>纯 Python + Win32</sub></td>
+    </tr>
+  </table>
 </div>
 
 > [!NOTE]
@@ -59,19 +72,57 @@
 传统 GUI Agent 每轮交互都附带全屏高分辨率截图或数百行完整控件树；**AGYUse** 默认开启 `compact=true` 与 `diff=true`，首轮输出极简单行 DSL，后续轮次仅返回增量变更或极短状态行，并自动对密码框脱敏（`[REDACTED_PASSWORD]`）：
 
 ```text
-# 第 1 轮（完整紧凑 UIA DSL）
-hwnd:132450 "记事本" [0,0,1000,1000]
-e1 Edit "文本编辑器" [12,84,988,960] #focused
-e2 MenuItem "文件(F)" [14,32,58,56]
-...
+# 第 1 轮（首次观测：窗口标题位于外层 JSON 的 "window" 字段，uia 为 2 元中心点 [cx,cy] 单行 DSL）
+{
+  "observation_id": "obs_0001_a1b2",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) 无标题 - 记事本",
+  "uia": "e1 Edit \"文本编辑器\" [500,522] #focused\ne2 MenuItem \"文件(F)\" [36,44]"
+}
 
 # 第 2 轮（同窗口无结构变化）
-unchanged (42 nodes)
+{
+  "observation_id": "obs_0002_c3d4",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) 无标题 - 记事本",
+  "uia_diff": "unchanged (42 nodes)"
+}
 
 # 第 3 轮（窗口局部更新时仅输出差分）
-~ e1 Edit "文本编辑器" [12,84,988,960] val="你好，AGYUse！" #focused
-+ e9 Button "保存(S)" [420,580,500,620]
+{
+  "observation_id": "obs_0003_e5f6",
+  "target": "hwnd:132450",
+  "window": "notepad.exe (hwnd:132450) 无标题 - 记事本",
+  "uia_diff": "~ e1 Edit \"文本编辑器\" [500,522] val=\"你好，AGYUse！\" #focused\n+ e9 Button \"保存(S)\" [460,600]"
+}
 ```
+
+---
+
+## 端到端工作流与技术深潜
+
+```mermaid
+flowchart LR
+    Obs["1. 观测感知<br/>UIA 紧凑树 + 增量 Diff<br/>按需 PrintWindow / crop_box"] --> Lease["2. 租约签发<br/>生成 observation_id<br/>绑定窗口状态与元素坐标"]
+    Lease --> Guard["3. 双重门禁校验<br/>PreToolUse Hook + Failsafe<br/>PolicyEngine 白名单与敏感词"]
+    Guard --> Exec["4. 混合执行引擎<br/>前台 SendInput + 虚拟小鼠标<br/>后台 UIA STA / PostMessageW"]
+    Exec --> Diff["5. 增量回执与审计<br/>自动返回 uia_diff<br/>写入 JSONL 审计日志"]
+```
+
+<details>
+<summary>点击展开核心引擎技术细节（三段式中文输入、STA 超时隔离、高 DPI 映射）</summary>
+
+1. **三段式中文 / Unicode 无损输入引擎**：
+   - **第一段（UIA `ValuePattern`）**：仅在 `clear_before_typing=True` 或目标控件当前为空时直接赋值，避免覆盖已有内容；
+   - **第二段（`KEYEVENTF_UNICODE`）**：逐字符发送硬件级 Unicode 扫描码，彻底绕开微软拼音/搜狗输入法候选词截断与漏字问题；
+   - **第三段（剪贴板无损回退）**：在长文本或多行文本兜底粘贴后自动恢复用户原剪贴板内容（含非文本格式保护）。
+2. **后台无焦点操控与 RTL 防镜像保护**：
+   - `background_click_uia` 与后台文本赋值统一通过常驻单线程 **UIA STA Worker** 执行并强制 `1.5s` 超时熔断，防止卡死窗口拖垮整个 MCP Server；
+   - `PrintWindow` 后台抓屏自动检测 `WS_EX_LAYOUTRTL` 镜像窗口，命中时自动降级为屏幕截图，避免坐标左右翻转。
+3. **高 DPI `norm_1000` 统一坐标系**：
+   - 进程级启用 `PER_MONITOR_AWARE_V2`，无论单屏 100% 还是双屏异构 150%/200% 缩放，对外统一使用 `[0..1000]` 归一化坐标；支持 `crop_box` 局部高清原图裁剪，小图标与密集表格也能精准定位。
+
+</details>
 
 ---
 
@@ -127,6 +178,22 @@ cd Antigravity-use
 | **`computer_batch`** | 顺序执行最多 12 步动作，遇安全拦截立即中止，末步统一返回增量差分观测 | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放、刷新率）与可见顶层窗口 | `include_minimized`, `process_filter` |
 | **`computer_policy`** | 13 项策略与覆盖层管理：白名单（`allow_process`/`remove_process`）、宿主保护、确认模式/标题关键词、虚拟小鼠标与 HUD（含免确认 `release_hud`）、自动聚焦、Failsafe 热键与解锁 | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+
+<details>
+<summary>点击展开 <code>computer_act</code> 全部 19 种动作与 <code>computer_policy</code> 13 项操作清单</summary>
+
+- **`computer_act` 支持的动作（`action`）**：
+  - **鼠标交互**：`click`、`double_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`
+  - **文本与键盘**：`type`、`type_text_at`（支持 `clear_before_typing` 与 `press_enter` 原子组合）、`key`、`hotkey`
+  - **移动端投屏 / 触控语义**：`long_press`、`long_press_at`、`swipe`、`go_back`、`go_forward`
+  - **窗口与流控**：`focus_window`、`wait`（支持物理 `Esc` 毫秒级提前中断）
+- **`computer_policy` 支持的操作（`op`）**：
+  - **查询与白名单**：`get`、`allow_process`、`remove_process`
+  - **安全门控**：`set_confirm_mode`（`balanced` / `strict`）、`set_protect_host_app`、`set_auto_approve_confirm_tier`、`set_confirm_title_keywords`
+  - **视觉与交互体验**：`set_visual_indicator`、`set_ambient_hud`、`set_auto_focus_target`、`release_hud`
+  - **急停管理**：`set_failsafe_hotkey`、`reset_failsafe`
+
+</details>
 
 ---
 
@@ -208,8 +275,11 @@ Antigravity-use/
 ## 本地开发与测试
 
 ```powershell
-# 安装开发依赖（含 pytest）
+# 安装开发依赖（含 pytest、ruff、pytest-cov）
 uv sync --python 3.12 --extra dev
+
+# 运行静态代码检查
+uv run --no-sync --python 3.12 ruff check hooks tests
 
 # 运行全部无副作用单元测试与契约测试
 uv run --no-sync --python 3.12 pytest -v
@@ -220,6 +290,31 @@ uv run --no-sync --python 3.12 pytest -v
 ```
 
 欢迎阅读 [贡献指南](CONTRIBUTING.md)、[更新日志](CHANGELOG.md) 与 [安全政策](SECURITY.md)。
+
+---
+
+## 常见问题 (FAQ)
+
+<details>
+<summary>1. 按下 Esc 触发 Failsafe 急停锁定后如何恢复？</summary>
+
+触发物理 `Esc` 或鼠标移入主屏左上角 4px 热区后，AGYUse 会立即熔断所有写操作并写入锁定文件。只需在对话中让 Agent 调用或由用户批准执行 `computer_policy(op="reset_failsafe")` 即可解除锁定。
+
+</details>
+
+<details>
+<summary>2. 为什么任务管理器、注册表或管理员权限窗口无法操作？</summary>
+
+受 Windows **UIPI（用户界面特权隔离）** 机制与 AGYUse 安全护栏保护，普通权限进程无法向 `consent.exe`（UAC）或高完整性级别进程注入输入，AGYUse 会在动作执行前直接返回 `safety_decision: "blocked"` 防止 Agent 陷入死循环。
+
+</details>
+
+<details>
+<summary>3. 如何关闭任务结束后的极光 HUD 边框？</summary>
+
+Agent 在桌面任务完成后会自动调用免确认的 `computer_policy(op="release_hud")` 优雅淡出 HUD 与虚拟小鼠标；你也可以随时通过 `set_ambient_hud` / `set_visual_indicator` 永久切换开关。
+
+</details>
 
 ## 许可证
 

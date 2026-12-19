@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import math
 import os
 import sys
@@ -533,8 +534,9 @@ def build_glow_strip_image(
     return Image.merge("RGBA", (r, g, b, alpha_img))
 
 
+@functools.lru_cache(maxsize=32)
 def _load_ui_font(pixel_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """加载 Windows 清晰中文字体（Microsoft YaHei UI 优先，回退 Segoe UI / 默认字体）。"""
+    """加载并缓存 Windows 清晰中文字体（Microsoft YaHei UI 优先，回退 Segoe UI / 默认字体）。"""
     windir = os.environ.get("WINDIR", r"C:\Windows")
     fonts_dir = os.path.join(windir, "Fonts")
     candidates: list[tuple[str, int]] = [

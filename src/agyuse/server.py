@@ -20,6 +20,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 from agyuse.config import (  # noqa: E402
     get_audit_log_path,
     load_policy_config,
+    normalize_process_name,
     save_policy_config,
 )
 from agyuse.dpi import get_monitor_for_hwnd, list_monitors, rect_to_norm  # noqa: E402
@@ -419,10 +420,18 @@ def computer_policy(
             }
         )
 
+    def _invalid_policy_arg(error_msg: str, target_hint: str = "") -> str:
+        """记录策略参数校验失败审计日志并返回统一错误 JSON。"""
+        detail = f"{error_msg}: {target_hint}" if target_hint else error_msg
+        _policy.write_audit_log(
+            "computer_policy", op, None, False, "policy_invalid_arg", detail
+        )
+        return _dumps({"ok": False, "error": error_msg})
+
     if op == "allow_process":
         ok_proc, proc_or_err = _policy.validate_allow_process(process_name or "")
         if not ok_proc:
-            return _dumps({"ok": False, "error": proc_or_err})
+            return _invalid_policy_arg(proc_or_err, (process_name or "").strip())
         proc = proc_or_err
         if proc not in cfg.allowlist:
             cfg.allowlist.append(proc)
@@ -430,29 +439,29 @@ def computer_policy(
             cfg.confirm_required = [p for p in cfg.confirm_required if p != proc]
         save_policy_config(cfg)
     elif op == "remove_process":
-        if not process_name or not process_name.strip():
-            return _dumps({"ok": False, "error": "缺少 process_name"})
-        proc = process_name.strip().lower()
+        proc = normalize_process_name(process_name or "")
+        if not proc:
+            return _invalid_policy_arg("缺少 process_name")
         cfg.allowlist = [p for p in cfg.allowlist if p != proc]
         save_policy_config(cfg)
     elif op == "set_confirm_mode":
         if confirm_mode not in ("balanced", "strict"):
-            return _dumps({"ok": False, "error": "confirm_mode 必须为 balanced 或 strict"})
+            return _invalid_policy_arg("confirm_mode 必须为 balanced 或 strict")
         cfg.confirm_mode = confirm_mode
         save_policy_config(cfg)
     elif op == "set_protect_host_app":
         if enabled is None:
-            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+            return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.protect_host_app = bool(enabled)
         save_policy_config(cfg)
     elif op == "set_auto_approve_confirm_tier":
         if enabled is None:
-            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+            return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.auto_approve_confirm_tier = bool(enabled)
         save_policy_config(cfg)
     elif op == "set_visual_indicator":
         if enabled is None:
-            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+            return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.visual_indicator = bool(enabled)
         save_policy_config(cfg)
         if not cfg.visual_indicator:
@@ -460,14 +469,14 @@ def computer_policy(
             hide_agent_cursor()
     elif op == "set_ambient_hud":
         if enabled is None:
-            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+            return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.ambient_hud = bool(enabled)
         save_policy_config(cfg)
         if not cfg.ambient_hud:
             _hud.hide()
     elif op == "set_auto_focus_target":
         if enabled is None:
-            return _dumps({"ok": False, "error": "缺少 enabled 布尔值"})
+            return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.auto_focus_target = bool(enabled)
         save_policy_config(cfg)
     elif op == "release_hud":
@@ -485,12 +494,12 @@ def computer_policy(
         )
     elif op == "set_confirm_title_keywords":
         if keywords is None:
-            return _dumps({"ok": False, "error": "缺少 keywords 列表"})
+            return _invalid_policy_arg("缺少 keywords 列表")
         cfg.confirm_title_keywords = list(keywords)
         save_policy_config(cfg)
     elif op == "set_failsafe_hotkey":
         if failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
-            return _dumps({"ok": False, "error": "failsafe_hotkey 无效"})
+            return _invalid_policy_arg("failsafe_hotkey 无效")
         cfg.failsafe_hotkey = failsafe_hotkey
         save_policy_config(cfg)
     elif op == "reset_failsafe":

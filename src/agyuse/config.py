@@ -68,30 +68,34 @@ def normalize_process_name(name: str) -> str:
     return raw.rsplit("/", 1)[-1].strip().lower()
 
 
-def get_data_dir() -> Path:
-    """获取 AGYUse 持久化数据目录，优先使用插件环境变量 PLUGIN_DATA。"""
+def get_data_dir(ensure_exists: bool = False) -> Path:
+    """获取 AGYUse 持久化数据目录，优先使用插件环境变量 PLUGIN_DATA。
+
+    默认不创建目录，仅在显式传 ensure_exists=True 或实际写入文件时创建。
+    """
     plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
     if plugin_data:
         path = Path(plugin_data)
     else:
         path = Path.home() / ".agyuse"
-    path.mkdir(parents=True, exist_ok=True)
+    if ensure_exists:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def get_policy_path() -> Path:
+def get_policy_path(ensure_exists: bool = False) -> Path:
     """返回策略配置文件路径。"""
-    return get_data_dir() / "policy.json"
+    return get_data_dir(ensure_exists=ensure_exists) / "policy.json"
 
 
-def get_failsafe_lock_path() -> Path:
+def get_failsafe_lock_path(ensure_exists: bool = False) -> Path:
     """返回 Failsafe 急停锁文件路径。"""
-    return get_data_dir() / "failsafe.lock"
+    return get_data_dir(ensure_exists=ensure_exists) / "failsafe.lock"
 
 
-def get_audit_log_path() -> Path:
+def get_audit_log_path(ensure_exists: bool = False) -> Path:
     """返回 JSONL 安全审计日志文件路径。"""
-    return get_data_dir() / "audit.jsonl"
+    return get_data_dir(ensure_exists=ensure_exists) / "audit.jsonl"
 
 
 @dataclass

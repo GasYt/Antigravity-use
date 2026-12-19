@@ -7,6 +7,7 @@ import ctypes
 import os
 import queue
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -169,6 +170,24 @@ class _UiaStaWorker:
 
 
 _UIA_WORKER = _UiaStaWorker()
+
+
+def submit_uia_sta(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float = 1.5,
+    **kwargs: Any,
+) -> Any:
+    """向常驻 UIA STA Worker 提交任务并附带强超时保护；非 win32 平台安全降级。"""
+    if sys.platform != "win32":
+        return fn(*args, **kwargs)
+    wait_timeout = max(0.01, float(timeout))
+    fut = _UIA_WORKER.submit(fn, *args, **kwargs)
+    try:
+        return fut.result(timeout=wait_timeout)
+    except concurrent.futures.TimeoutError:
+        fut.cancel()
+        raise
 
 
 @dataclass(frozen=True)
@@ -459,6 +478,7 @@ def _uia_set_value_in_sta(
     target_hwnd: int,
     ref_node: UiaNode,
     text: str,
+    clear_before_typing: bool = False,
 ) -> bool:
     cx = (ref_node.physical_rect.left + ref_node.physical_rect.right) // 2
     cy = (ref_node.physical_rect.top + ref_node.physical_rect.bottom) // 2
@@ -475,6 +495,9 @@ def _uia_set_value_in_sta(
     vp = ctrl.GetValuePattern()
     if vp is None or vp.IsReadOnly:
         return False
+    # ValuePattern.SetValue 为全量替换；未要求清空且控件当前非空时禁止覆盖原内容
+    if not clear_before_typing and (vp.Value or ""):
+        return False
     vp.SetValue(text)
     return (vp.Value or "") == text
 
@@ -483,14 +506,25 @@ def try_uia_set_value(
     target_hwnd: int,
     ref_node: UiaNode | None,
     text: str,
+    clear_before_typing: bool = False,
 ) -> bool:
-    """尝试通过 UIA ValuePattern 直接设置文本（校验 target_hwnd 归属与 IsPassword）。"""
+    """尝试通过 UIA ValuePattern 直接设置文本（校验 target_hwnd 归属、IsPassword 与非空防覆盖）。"""
     if ref_node is None or ref_node.is_password or ref_node.readonly:
         return False
     if ref_node.role not in {"Edit", "Document", "ComboBox"}:
         return False
+    if not clear_before_typing and ref_node.value:
+        return False
     try:
-        fut = _UIA_WORKER.submit(_uia_set_value_in_sta, int(target_hwnd or 0), ref_node, text)
-        return bool(fut.result(timeout=1.0))
+        return bool(
+            submit_uia_sta(
+                _uia_set_value_in_sta,
+                int(target_hwnd or 0),
+                ref_node,
+                text,
+                clear_before_typing,
+                timeout=1.0,
+            )
+        )
     except Exception:
         return False

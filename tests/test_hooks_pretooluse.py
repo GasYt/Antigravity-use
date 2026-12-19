@@ -85,22 +85,68 @@ def test_release_hud_clean_allowed_and_extra_fields_denied(tmp_path: Path) -> No
     assert rc == 0
     assert data["decision"] == "allow"
 
-    dirty_payload = json.dumps(
+    # 宿主注入的 toolSummary 与审计 reason（含 None 与 500 字符边界）应放行
+    meta_ok_payload = json.dumps(
         {
             "toolCall": {
-                "name": "call_mcp_tool",
+                "name": "mcp_agyuse_agyuse_mcp_computer_policy",
                 "args": {
-                    "ServerName": "agyuse_mcp",
-                    "ToolName": "computer_policy",
-                    "Arguments": {"op": "release_hud", "enabled": False},
+                    "op": "release_hud",
+                    "toolSummary": "Release HUD overlay",
+                    "reason": "a" * 500,
+                    "enabled": None,
                 },
             }
         }
     )
-    rc, data = _run_hook(dirty_payload, {"PLUGIN_DATA": str(tmp_path)})
+    rc, data = _run_hook(meta_ok_payload, {"PLUGIN_DATA": str(tmp_path)})
     assert rc == 0
-    assert data["decision"] == "deny"
-    assert "enabled" in data["reason"]
+    assert data["decision"] == "allow"
+
+    # toolSummary / reason 非字符串或超长时必须拒绝
+    for bad_args, desc in (
+        ({"op": "release_hud", "toolSummary": 123}, "toolSummary"),
+        ({"op": "release_hud", "reason": True}, "reason"),
+        ({"op": "release_hud", "toolSummary": "x" * 501}, "toolSummary"),
+        ({"op": "release_hud", "reason": "r" * 501}, "reason"),
+    ):
+        bad_payload = json.dumps(
+            {
+                "toolCall": {
+                    "name": "mcp_agyuse_computer_policy",
+                    "args": bad_args,
+                }
+            }
+        )
+        rc, data = _run_hook(bad_payload, {"PLUGIN_DATA": str(tmp_path)})
+        assert rc == 0
+        assert data["decision"] == "deny", f"args={bad_args} got {data}"
+        assert desc in data["reason"]
+
+    # 夹带任何其他策略变更字段依然严格拒绝
+    for extra_key, extra_val in (
+        ("enabled", False),
+        ("process_name", "pwsh.exe"),
+        ("confirm_mode", "balanced"),
+        ("keywords", []),
+        ("failsafe_hotkey", "none"),
+    ):
+        dirty_payload = json.dumps(
+            {
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "agyuse_mcp",
+                        "ToolName": "computer_policy",
+                        "Arguments": {"op": "release_hud", extra_key: extra_val},
+                    },
+                }
+            }
+        )
+        rc, data = _run_hook(dirty_payload, {"PLUGIN_DATA": str(tmp_path)})
+        assert rc == 0
+        assert data["decision"] == "deny", f"extra={extra_key} got {data}"
+        assert extra_key in data["reason"]
 
 
 @pytest.mark.contract

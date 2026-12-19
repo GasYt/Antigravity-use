@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -176,6 +178,18 @@ class ActionRequest:
     magnitude: int | None = None
 
 
+def _supports_kwarg(fn: object, name: str) -> bool:
+    """检查目标可调用对象是否接受指定关键字参数（兼容旧版 mock lambda）。"""
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
 class ActionExecutor:
     """协调策略校验、safety_decision、租约校验、后台/前台输入、HUD 与批后观测的核心执行器。"""
 
@@ -195,6 +209,8 @@ class ActionExecutor:
         self._hud = hud
         self._cursor = cursor_overlay
         self._last_cursor_pos: tuple[int, int] | None = None
+        # 写操作串行互斥锁，防止并发 execute_action / execute_batch 争抢鼠标与焦点
+        self._exec_lock = threading.RLock()
 
     def _notify_hud(self, proc: str | None, target_hwnd: int | None = None) -> None:
         cfg = self._policy.config
@@ -406,18 +422,6 @@ class ActionExecutor:
         req_confirm_fn = getattr(self._policy, "requires_confirmation", None)
         if callable(req_confirm_fn):
             need_confirm, confirm_msg = req_confirm_fn(win, action_desc, keys=keys)
-        else:
-            cfg = self._policy.config
-            if (
-                tier == "confirm_required"
-                and cfg.confirm_mode == "strict"
-                and not cfg.auto_approve_confirm_tier
-            ):
-                need_confirm = True
-                confirm_msg = (
-                    f"进程 {win.process if win else ''} 属于 confirm_required 级别（strict 模式），"
-                    "请由用户确认安全后携带 safety_acknowledgement=true 重试。"
-                )
 
         if need_confirm:
             if not safety_acknowledgement:
@@ -484,7 +488,12 @@ class ActionExecutor:
                     tier="failsafe",
                 )
             ms = max(0, min(MAX_WAIT_MS, int(req.wait_ms)))
-            time.sleep(ms / 1000.0)
+            if not self._failsafe.sleep_unless_tripped(ms / 1000.0):
+                raise SafetyDecisionError(
+                    f"Failsafe 已激活: {self._failsafe.status()['reason']}",
+                    safety_decision="blocked",
+                    tier="failsafe",
+                )
             return {"ok": True, "action": "wait", "ms": ms}
 
         if act == "focus_window":
@@ -643,33 +652,34 @@ class ActionExecutor:
             elif act == "middle_click":
                 click_physical(px, py, button="middle", clicks=1)
             elif act == "long_press":
-                long_press_physical(px, py, duration_ms=req.duration_ms or 650)
+                lp_kwargs: dict = {"duration_ms": req.duration_ms or 650}
+                if _supports_kwarg(long_press_physical, "failsafe"):
+                    lp_kwargs["failsafe"] = self._failsafe
+                long_press_physical(px, py, **lp_kwargs)
             elif act == "drag":
                 assert end_pt is not None
                 ex, ey = end_pt
-                drag_physical(
-                    px,
-                    py,
-                    ex,
-                    ey,
-                    on_step=lambda ix, iy: self._show_cursor_immediate(
+                drag_kwargs: dict = {
+                    "on_step": lambda ix, iy: self._show_cursor_immediate(
                         ix, iy, act_label, action_kind="drag"
-                    ),
-                )
+                    )
+                }
+                if _supports_kwarg(drag_physical, "failsafe"):
+                    drag_kwargs["failsafe"] = self._failsafe
+                drag_physical(px, py, ex, ey, **drag_kwargs)
                 self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
             elif act == "swipe":
                 assert end_pt is not None
                 ex, ey = end_pt
-                swipe_physical(
-                    px,
-                    py,
-                    ex,
-                    ey,
-                    duration_ms=req.duration_ms or 280,
-                    on_step=lambda ix, iy: self._show_cursor_immediate(
+                swipe_kwargs: dict = {
+                    "duration_ms": req.duration_ms or 280,
+                    "on_step": lambda ix, iy: self._show_cursor_immediate(
                         ix, iy, act_label, action_kind="drag"
                     ),
-                )
+                }
+                if _supports_kwarg(swipe_physical, "failsafe"):
+                    swipe_kwargs["failsafe"] = self._failsafe
+                swipe_physical(px, py, ex, ey, **swipe_kwargs)
                 self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
 
             return {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
@@ -793,6 +803,7 @@ class ActionExecutor:
                 method=req.input_method,
                 target_hwnd=target_win.hwnd if target_win else 0,
                 ref_node=node,
+                clear_before_typing=req.clear_before_typing,
             )
             if req.press_enter:
                 time.sleep(0.008)
@@ -908,50 +919,59 @@ class ActionExecutor:
         safety_acknowledgement: bool = False,
     ) -> tuple[dict, bytes | None]:
         """执行单步操作并可选返回紧凑新观测。"""
-        snap, err = self._validate_lease(observation_id, allow_focus_change)
-        if err or snap is None:
-            return {"ok": False, "error": err}, None
+        with self._exec_lock:
+            snap, err = self._validate_lease(observation_id, allow_focus_change)
+            if err or snap is None:
+                return {"ok": False, "error": err}, None
 
-        t0 = time.monotonic()
-        try:
-            res = self._execute_single_step(
-                req,
-                snap,
-                tool_name="computer_act",
-                background_mode=background_mode,
-                safety_acknowledgement=safety_acknowledgement,
-            )
-        except SafetyDecisionError as exc:
-            self._release_hud()
-            return {
-                "ok": False,
-                "action": req.action,
-                "error": str(exc),
-                "safety_decision": exc.safety_decision,
-                "tier": exc.tier,
-            }, None
-        except Exception as exc:
-            self._release_hud()
-            return {"ok": False, "action": req.action, "error": str(exc)}, None
+            t0 = time.monotonic()
+            try:
+                res = self._execute_single_step(
+                    req,
+                    snap,
+                    tool_name="computer_act",
+                    background_mode=background_mode,
+                    safety_acknowledgement=safety_acknowledgement,
+                )
+            except SafetyDecisionError as exc:
+                self._release_hud()
+                return {
+                    "ok": False,
+                    "action": req.action,
+                    "error": str(exc),
+                    "safety_decision": exc.safety_decision,
+                    "tier": exc.tier,
+                }, None
+            except Exception as exc:
+                self._release_hud()
+                if self._failsafe.is_tripped():
+                    return {
+                        "ok": False,
+                        "action": req.action,
+                        "error": str(exc),
+                        "safety_decision": "blocked",
+                        "tier": "failsafe",
+                    }, None
+                return {"ok": False, "action": req.action, "error": str(exc)}, None
 
-        compact_res: dict = {
-            "ok": True,
-            "action": res.get("action", req.action),
-            "ms": int(round((time.monotonic() - t0) * 1000)),
-        }
-        if "mode" in res:
-            compact_res["mode"] = res["mode"]
+            compact_res: dict = {
+                "ok": True,
+                "action": res.get("action", req.action),
+                "ms": int(round((time.monotonic() - t0) * 1000)),
+            }
+            if "mode" in res:
+                compact_res["mode"] = res["mode"]
 
-        jpeg_bytes: bytes | None = None
-        if observe_after:
-            obs_payload, jpeg_bytes = self._observer.observe(
-                target=snap.target,
-                include_screenshot=include_screenshot,
-                compact=True,
-                diff=True,
-            )
-            compact_res["observation"] = obs_payload
-        return compact_res, jpeg_bytes
+            jpeg_bytes: bytes | None = None
+            if observe_after:
+                obs_payload, jpeg_bytes = self._observer.observe(
+                    target=snap.target,
+                    include_screenshot=include_screenshot,
+                    compact=True,
+                    diff=True,
+                )
+                compact_res["observation"] = obs_payload
+            return compact_res, jpeg_bytes
 
     def execute_batch(
         self,
@@ -972,103 +992,114 @@ class ActionExecutor:
                 "error": f"单次批处理最多允许 {MAX_BATCH_STEPS} 步，当前为 {len(steps)} 步。",
             }, None
 
-        snap, err = self._validate_lease(observation_id, allow_focus_change)
-        if err or snap is None:
-            return {"ok": False, "error": err}, None
+        with self._exec_lock:
+            snap, err = self._validate_lease(observation_id, allow_focus_change)
+            if err or snap is None:
+                return {"ok": False, "error": err}, None
 
-        t0 = time.monotonic()
-        completed = 0
-        failed_step: dict | None = None
-        safety_decision: str | None = None
-        n_steps = len(steps)
+            t0 = time.monotonic()
+            completed = 0
+            failed_step: dict | None = None
+            safety_decision: str | None = None
+            n_steps = len(steps)
 
-        for idx, step in enumerate(steps):
-            try:
-                # 每步执行前强制复检 Failsafe 状态与前台系统安全边界
-                if self._failsafe.is_tripped():
-                    raise SafetyDecisionError(
-                        f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
-                        safety_decision="blocked",
-                        tier="failsafe",
-                    )
-                fg_check = get_foreground_window_info()
-                if fg_check is not None:
-                    fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
-                    if fg_tier == "hard_block":
+            for idx, step in enumerate(steps):
+                try:
+                    # 每步执行前强制复检 Failsafe 状态与前台系统安全边界
+                    if self._failsafe.is_tripped():
                         raise SafetyDecisionError(
-                            f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                            f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
                             safety_decision="blocked",
-                            tier="hard_block",
+                            tier="failsafe",
                         )
+                    fg_check = get_foreground_window_info()
+                    if fg_check is not None:
+                        fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
+                        if fg_tier == "hard_block":
+                            raise SafetyDecisionError(
+                                f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                                safety_decision="blocked",
+                                tier="hard_block",
+                            )
 
-                step_res = self._execute_single_step(
-                    step,
-                    snap,
-                    tool_name="computer_batch",
-                    background_mode=background_mode,
-                    safety_acknowledgement=safety_acknowledgement,
+                    step_res = self._execute_single_step(
+                        step,
+                        snap,
+                        tool_name="computer_batch",
+                        background_mode=background_mode,
+                        safety_acknowledgement=safety_acknowledgement,
+                    )
+                    completed += 1
+                    if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
+                        new_win = get_window_info(int(step_res["hwnd"]))
+                        if new_win is not None:
+                            t_lower = (snap.target or "").strip().lower()
+                            use_new_rect = (
+                                t_lower in {"active_window", "foreground"}
+                                or t_lower.startswith(("hwnd:", "process:"))
+                            ) and new_win.rect.width > 0 and new_win.rect.height > 0
+                            snap = replace(
+                                snap,
+                                target_rect=new_win.rect if use_new_rect else snap.target_rect,
+                                foreground_hwnd=new_win.hwnd,
+                                foreground_process=new_win.process,
+                                foreground_title=new_win.title,
+                                target_hwnd=new_win.hwnd,
+                                target_process=new_win.process,
+                                target_title=new_win.title,
+                            )
+                    if idx + 1 < n_steps:
+                        time.sleep(0.005)
+                except SafetyDecisionError as exc:
+                    self._release_hud()
+                    safety_decision = exc.safety_decision
+                    failed_step = {
+                        "i": idx,
+                        "action": step.action,
+                        "error": str(exc),
+                        "safety_decision": exc.safety_decision,
+                        "tier": exc.tier,
+                    }
+                    break
+                except Exception as exc:
+                    self._release_hud()
+                    if self._failsafe.is_tripped():
+                        safety_decision = "blocked"
+                        failed_step = {
+                            "i": idx,
+                            "action": step.action,
+                            "error": str(exc),
+                            "safety_decision": "blocked",
+                            "tier": "failsafe",
+                        }
+                    else:
+                        failed_step = {
+                            "i": idx,
+                            "action": step.action,
+                            "error": str(exc),
+                        }
+                    break
+
+            ok = failed_step is None
+            out: dict = {
+                "ok": ok,
+                "done": completed,
+                "total": n_steps,
+                "ms": int(round((time.monotonic() - t0) * 1000)),
+            }
+            if failed_step is not None:
+                out["failed_step"] = failed_step
+                out["halted_at_index"] = failed_step["i"]
+            if safety_decision is not None:
+                out["safety_decision"] = safety_decision
+
+            jpeg_bytes: bytes | None = None
+            if observe_after:
+                obs_payload, jpeg_bytes = self._observer.observe(
+                    target=snap.target,
+                    include_screenshot=include_screenshot,
+                    compact=True,
+                    diff=True,
                 )
-                completed += 1
-                if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
-                    new_win = get_window_info(int(step_res["hwnd"]))
-                    if new_win is not None:
-                        t_lower = (snap.target or "").strip().lower()
-                        use_new_rect = (
-                            t_lower in {"active_window", "foreground"}
-                            or t_lower.startswith(("hwnd:", "process:"))
-                        ) and new_win.rect.width > 0 and new_win.rect.height > 0
-                        snap = replace(
-                            snap,
-                            target_rect=new_win.rect if use_new_rect else snap.target_rect,
-                            foreground_hwnd=new_win.hwnd,
-                            foreground_process=new_win.process,
-                            foreground_title=new_win.title,
-                            target_hwnd=new_win.hwnd,
-                            target_process=new_win.process,
-                            target_title=new_win.title,
-                        )
-                if idx + 1 < n_steps:
-                    time.sleep(0.005)
-            except SafetyDecisionError as exc:
-                self._release_hud()
-                safety_decision = exc.safety_decision
-                failed_step = {
-                    "i": idx,
-                    "action": step.action,
-                    "error": str(exc),
-                    "safety_decision": exc.safety_decision,
-                    "tier": exc.tier,
-                }
-                break
-            except Exception as exc:
-                self._release_hud()
-                failed_step = {
-                    "i": idx,
-                    "action": step.action,
-                    "error": str(exc),
-                }
-                break
-
-        ok = failed_step is None
-        out: dict = {
-            "ok": ok,
-            "done": completed,
-            "total": n_steps,
-            "ms": int(round((time.monotonic() - t0) * 1000)),
-        }
-        if failed_step is not None:
-            out["failed_step"] = failed_step
-            out["halted_at_index"] = failed_step["i"]
-        if safety_decision is not None:
-            out["safety_decision"] = safety_decision
-
-        jpeg_bytes: bytes | None = None
-        if observe_after:
-            obs_payload, jpeg_bytes = self._observer.observe(
-                target=snap.target,
-                include_screenshot=include_screenshot,
-                compact=True,
-                diff=True,
-            )
-            out["observation"] = obs_payload
-        return out, jpeg_bytes
+                out["observation"] = obs_payload
+            return out, jpeg_bytes
