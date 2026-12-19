@@ -48,3 +48,24 @@ jobs:
 
       - name: Run non-Windows unit and contract tests
         run: uv run --no-sync --python 3.12 pytest -v tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --python 3.12 --extra dev
+
+      - name: Lint with ruff
+        run: uv run --no-sync --python 3.12 ruff check hooks tests
+
+      - name: Run macOS unit and contract tests
+        run: uv run --no-sync --python 3.12 pytest -v tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py tests/test_macos_backend.py tests/test_macos_overlay_and_install.py tests/test_policy_and_failsafe.py

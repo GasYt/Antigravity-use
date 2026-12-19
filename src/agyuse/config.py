@@ -12,10 +12,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
-# 不可通过配置覆盖的绝对系统级高危进程（UAC 提权弹窗、锁屏登录界面）
-HARD_BLOCK_PROCESSES: frozenset[str] = frozenset({"consent.exe", "logonui.exe"})
+# 不可通过配置覆盖的绝对系统级高危进程（Windows UAC/锁屏、macOS 系统鉴权弹窗）
+HARD_BLOCK_PROCESSES: frozenset[str] = frozenset(
+    {"consent.exe", "logonui.exe", "securityagent", "coreautha"}
+)
 
 DEFAULT_ALLOWLIST: list[str] = [
+    # Windows 常用应用
     "notepad.exe",
     "calc.exe",
     "mspaint.exe",
@@ -26,9 +29,20 @@ DEFAULT_ALLOWLIST: list[str] = [
     "winword.exe",
     "excel.exe",
     "powerpnt.exe",
+    # macOS 常用应用
+    "textedit",
+    "calculator",
+    "preview",
+    "finder",
+    "notes",
+    "safari",
+    "google chrome",
+    "firefox",
+    "microsoft edge",
 ]
 
 DEFAULT_CONFIRM_REQUIRED: list[str] = [
+    # Windows 需确认应用
     "pwsh.exe",
     "powershell.exe",
     "cmd.exe",
@@ -42,9 +56,18 @@ DEFAULT_CONFIRM_REQUIRED: list[str] = [
     "mmc.exe",
     "control.exe",
     "systemsettings.exe",
+    # macOS 需确认应用
+    "terminal",
+    "iterm2",
+    "code",
+    "cursor",
+    "system settings",
+    "system preferences",
+    "activity monitor",
+    "keychain access",
 ]
 
-DEFAULT_HOST_PROCESSES: list[str] = ["antigravity.exe"]
+DEFAULT_HOST_PROCESSES: list[str] = ["antigravity.exe", "antigravity"]
 
 DEFAULT_CONFIRM_TITLE_KEYWORDS: list[str] = [
     "支付",
@@ -61,11 +84,14 @@ DEFAULT_CONFIRM_TITLE_KEYWORDS: list[str] = [
 
 
 def normalize_process_name(name: str) -> str:
-    """将进程名或完整可执行文件路径归一化为纯基名小写。"""
-    raw = (name or "").strip().replace("\\", "/")
+    """将进程名或完整可执行文件路径归一化为纯基名小写（兼容 Windows .exe 与 macOS .app）。"""
+    raw = (name or "").strip().replace("\\", "/").rstrip("/")
     if not raw:
         return ""
-    return raw.rsplit("/", 1)[-1].strip().lower()
+    base = raw.rsplit("/", 1)[-1].strip().lower()
+    if base.endswith(".app"):
+        base = base[:-4]
+    return base
 
 
 def get_data_dir(ensure_exists: bool = False) -> Path:

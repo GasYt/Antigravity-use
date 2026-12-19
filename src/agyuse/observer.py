@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 import threading
 import time
 import uuid
@@ -18,7 +19,6 @@ from agyuse.dpi import (
     MonitorInfo,
     Rect,
     enable_dpi_awareness,
-    get_primary_monitor,
     get_virtual_screen_rect,
     list_monitors,
 )
@@ -461,6 +461,25 @@ def _capture_jpeg(
     has_pwd_nodes = any(n.is_password for n in nodes)
 
     if target_hwnd:
+        if sys.platform == "darwin":
+            try:
+                from agyuse import macos_quartz
+
+                img = macos_quartz.capture_window_quartz(int(target_hwnd))
+                if img is not None:
+                    if norm_crop is not None:
+                        img = _crop_pil_image_norm(img, norm_crop)
+                    return _finalize_jpeg_image(
+                        img,
+                        max_dim=max_dim,
+                        nodes=nodes,
+                        annotate_uia=annotate_uia,
+                        quality=quality,
+                        norm_crop=norm_crop,
+                    )
+            except Exception:
+                pass
+
         # 1. 若测试/外部 monkeypatch 了 capture_window_printwindow，则优先兼容调用
         if (
             capture_window_printwindow is not None

@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "hooks\\run_hook.cmd",
+            "command": "hooks/run_hook.cmd",
             "timeout": 10
           }
         ]

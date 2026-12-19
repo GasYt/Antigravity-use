@@ -249,3 +249,90 @@ def test_config_data_dir_lazy_creation(monkeypatch, tmp_path):
     assert not another_dir.exists()
     save_policy_config(PolicyConfig(confirm_mode="strict"))
     assert (another_dir / "policy.json").exists()
+
+
+def test_macos_process_normalization_and_policy_tiers(monkeypatch, tmp_path):
+    from agyuse.config import normalize_process_name
+
+    # Windows .exe 行为保持不变
+    assert normalize_process_name(r"C:\Windows\System32\notepad.exe") == "notepad.exe"
+    assert normalize_process_name("Antigravity.exe") == "antigravity.exe"
+
+    # macOS .app 与 Unix 路径归一化
+    assert (
+        normalize_process_name("/System/Applications/TextEdit.app/Contents/MacOS/TextEdit")
+        == "textedit"
+    )
+    assert normalize_process_name("TextEdit.app") == "textedit"
+    assert normalize_process_name("/Applications/Google Chrome.app/") == "google chrome"
+
+    cfg_path = tmp_path / "policy.json"
+    audit_path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "macOS"))
+    engine = PolicyEngine(config_path=cfg_path, audit_path=audit_path)
+
+    # macOS 白名单 / confirm_required / 宿主 / 系统鉴权硬拦截
+    ok, tier, _ = engine.check_write_permission(_win("TextEdit.app"), "click")
+    assert ok is True and tier == "allow"
+
+    ok, tier, _ = engine.check_write_permission(_win("Terminal.app"), "type")
+    assert ok is True and tier == "confirm_required"
+
+    ok, tier, _ = engine.check_write_permission(_win("Antigravity.app"), "click")
+    assert ok is False and tier == "host_protected"
+
+    for auth_proc in ("SecurityAgent", "CoreAuthA"):
+        ok, tier, _ = engine.check_write_permission(_win(auth_proc), "click")
+        assert ok is False and tier == "hard_block"
+
+
+def test_macos_accessibility_permission_block_and_darwin_routing(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from agyuse import dpi, policy, uia
+
+    called: list[str] = []
+    fake_quartz = SimpleNamespace(
+        check_macos_permissions=lambda: {"accessibility": False, "screen_recording": True},
+        get_cursor_pos_macos=lambda: (called.append("cursor") or (123, 456)),
+        list_top_windows_macos=lambda include_minimized=False, process_filter=None: (
+            called.append("list_windows") or [_win("textedit")]
+        ),
+        is_hotkey_pressed_macos=lambda mode: (called.append(f"hotkey:{mode}") or True),
+    )
+    fake_ax = SimpleNamespace(
+        capture_ax_tree=lambda **kwargs: (called.append("ax_tree") or ([], False)),
+    )
+
+    import agyuse
+
+    monkeypatch.setitem(sys.modules, "agyuse.macos_quartz", fake_quartz)
+    monkeypatch.setitem(sys.modules, "agyuse.macos_ax", fake_ax)
+    monkeypatch.setattr(agyuse, "macos_quartz", fake_quartz, raising=False)
+    monkeypatch.setattr(agyuse, "macos_ax", fake_ax, raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # 1. Accessibility 权限缺失时拦截写入
+    desk_ok, desk_msg = policy.is_default_input_desktop()
+    assert desk_ok is False
+    assert "Accessibility" in desk_msg
+
+    engine = PolicyEngine(
+        config_path=tmp_path / "policy.json",
+        audit_path=tmp_path / "audit.jsonl",
+    )
+    ok, tier, reason = engine.check_write_permission(_win("textedit"), "click")
+    assert ok is False and tier == "hard_block_desktop"
+    assert "Accessibility" in reason
+
+    # 2. dpi / policy / uia / failsafe 路由至 macOS 模块
+    assert dpi.get_cursor_pos() == (123, 456)
+    wins = policy.list_top_windows()
+    assert len(wins) == 1 and wins[0].process == "textedit"
+    nodes, truncated = uia.capture_uia_tree(1001, Rect(0, 0, 800, 600))
+    assert nodes == [] and truncated is False
+
+    fs = FailsafeMonitor(lock_path=tmp_path / "failsafe.lock")
+    assert fs._is_hotkey_pressed("esc") is True
+    assert called == ["cursor", "list_windows", "ax_tree", "hotkey:esc"]

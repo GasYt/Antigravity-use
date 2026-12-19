@@ -327,8 +327,15 @@ class MonitorInfo:
 
 
 def enable_dpi_awareness() -> str:
-    """在进程最早期启用 Per-Monitor V2 DPI 感知（幂等；非 Windows 环境安全早退）。"""
+    """在进程最早期启用 Per-Monitor V2 DPI 感知（幂等；非 Windows 环境安全早退或路由至 macOS）。"""
     global _DPI_INITIALIZED
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return str(macos_quartz.enable_dpi_awareness_macos())
+        except ImportError:
+            return "darwin_fallback"
     if sys.platform != "win32":
         return "unsupported_platform"
     if _DPI_INITIALIZED:
@@ -363,6 +370,13 @@ def enable_dpi_awareness() -> str:
 
 def get_virtual_screen_rect() -> Rect:
     """获取跨所有显示器的虚拟桌面物理像素矩形。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.get_virtual_screen_rect_macos()
+        except ImportError:
+            return Rect(0, 0, 0, 0)
     enable_dpi_awareness()
     user32 = _get_dll("user32")
     if user32 is None:
@@ -397,6 +411,13 @@ def _query_refresh_hz(device_name: str) -> int:
 
 def list_monitors() -> list[MonitorInfo]:
     """枚举当前系统所有显示器及其物理分辨率、刷新率与有效 DPI。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.list_monitors_macos()
+        except ImportError:
+            return []
     enable_dpi_awareness()
     user32 = _get_dll("user32")
     if user32 is None:
@@ -501,6 +522,22 @@ def get_monitor_for_hwnd(
     monitors: list[MonitorInfo] | None = None,
 ) -> MonitorInfo:
     """按窗口矩形中心点（或 MonitorFromWindow）返回目标窗口所在显示器。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            try:
+                res = macos_quartz.get_monitor_for_window_macos(hwnd, monitors)
+            except TypeError:
+                res = macos_quartz.get_monitor_for_window_macos(hwnd)
+            if res is not None:
+                return res
+        except ImportError:
+            pass
+        mons = list_monitors() if monitors is None else list(monitors)
+        if mons:
+            return next((m for m in mons if m.is_primary), mons[0])
+        return get_primary_monitor()
     enable_dpi_awareness()
     mons = list_monitors() if monitors is None else list(monitors)
     if not mons:
@@ -543,6 +580,13 @@ def get_monitor_for_hwnd(
 
 def get_cursor_pos() -> tuple[int, int]:
     """获取当前物理像素鼠标坐标。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.get_cursor_pos_macos()
+        except ImportError:
+            return 0, 0
     enable_dpi_awareness()
     user32 = _get_dll("user32")
     if user32 is None:

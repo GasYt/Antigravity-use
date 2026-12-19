@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import sys
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
@@ -14,23 +15,95 @@ from agyuse.dpi import enable_dpi_awareness
 # 最先锁定高 DPI 感知，再加载 UIA 与 MCP 组件
 enable_dpi_awareness()
 
-from mcp.server.mcpserver import Image, MCPServer  # noqa: E402
-from mcp.types import ToolAnnotations  # noqa: E402
+from mcp.server.mcpserver import Image, MCPServer  # noqa: E402,I001
+from mcp.types import ToolAnnotations  # noqa: E402,I001
 
-from agyuse.config import (  # noqa: E402
+from agyuse.config import (  # noqa: E402,I001
     get_audit_log_path,
     load_policy_config,
     normalize_process_name,
     save_policy_config,
 )
-from agyuse.dpi import get_monitor_for_hwnd, list_monitors, rect_to_norm  # noqa: E402
-from agyuse.executor import ActionExecutor, ActionRequest  # noqa: E402
-from agyuse.failsafe import FailsafeMonitor  # noqa: E402
-from agyuse.input_win32 import release_all_inputs  # noqa: E402
-from agyuse.observer import ObservationStore, Observer  # noqa: E402
-from agyuse.overlay_hud import DesktopOverlayHUD  # noqa: E402
-from agyuse.policy import PolicyEngine, list_top_windows  # noqa: E402
-from agyuse.visual_indicator import AgentCursorOverlay, hide_agent_cursor  # noqa: E402
+from agyuse.dpi import get_monitor_for_hwnd, list_monitors, rect_to_norm  # noqa: E402,I001
+from agyuse.executor import ActionExecutor, ActionRequest  # noqa: E402,I001
+from agyuse.failsafe import FailsafeMonitor  # noqa: E402,I001
+from agyuse.observer import ObservationStore, Observer  # noqa: E402,I001
+from agyuse.policy import PolicyEngine, list_top_windows  # noqa: E402,I001
+
+
+class _NoopOverlay:
+    """非目标平台或模块未就绪时的空 HUD/光标兜底实现。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def show(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def hide(self) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def is_visible(self) -> bool:
+        return False
+
+    def is_capture_excluded(self) -> bool:
+        return True
+
+    def suspend_for_capture(self) -> None:
+        pass
+
+    def resume_after_capture(self) -> None:
+        pass
+
+    def move_to(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def move_immediate(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+if sys.platform == "darwin":
+    try:
+        from agyuse.macos_overlay import (  # noqa: E402,I001
+            MacOSAgentCursorOverlay as _PlatformCursorOverlay,
+            MacOSOverlayHUD as _PlatformOverlayHUD,
+            hide_agent_cursor_macos as hide_agent_cursor,
+        )
+    except ImportError:
+        _PlatformOverlayHUD = _NoopOverlay  # type: ignore[assignment,misc]
+        _PlatformCursorOverlay = _NoopOverlay  # type: ignore[assignment,misc]
+
+        def hide_agent_cursor() -> None:
+            pass
+
+    try:
+        from agyuse.macos_quartz import release_all_inputs_macos as release_all_inputs  # noqa: E402,I001
+    except ImportError:
+
+        def release_all_inputs() -> None:
+            pass
+elif sys.platform == "win32":
+    from agyuse.input_win32 import release_all_inputs  # noqa: E402,I001
+    from agyuse.overlay_hud import DesktopOverlayHUD as _PlatformOverlayHUD  # noqa: E402,I001
+    from agyuse.visual_indicator import (  # noqa: E402,I001
+        AgentCursorOverlay as _PlatformCursorOverlay,
+        hide_agent_cursor,
+    )
+else:
+    _PlatformOverlayHUD = _NoopOverlay  # type: ignore[assignment,misc]
+    _PlatformCursorOverlay = _NoopOverlay  # type: ignore[assignment,misc]
+
+    def hide_agent_cursor() -> None:
+        pass
+
+    def release_all_inputs() -> None:
+        pass
 
 
 ActionType = Literal[
@@ -81,8 +154,8 @@ class BatchStepModel(BaseModel):
     magnitude: int | None = None
 
 
-_hud = DesktopOverlayHUD(idle_hide_sec=12.0)
-_cursor_overlay = AgentCursorOverlay()
+_hud = _PlatformOverlayHUD(idle_hide_sec=12.0)
+_cursor_overlay = _PlatformCursorOverlay()
 
 
 def _cleanup_overlays() -> None:
@@ -399,26 +472,36 @@ def computer_policy(
     cfg = load_policy_config()
 
     if op == "get":
-        return _dumps(
-            {
-                "ok": True,
-                "allowlist": cfg.allowlist,
-                "confirm_required": cfg.confirm_required,
-                "host_processes": cfg.host_processes,
-                "protect_host_app": cfg.protect_host_app,
-                "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
-                "confirm_mode": cfg.confirm_mode,
-                "confirm_hotkeys": cfg.confirm_hotkeys,
-                "confirm_title_keywords": cfg.confirm_title_keywords,
-                "visual_indicator": cfg.visual_indicator,
-                "ambient_hud": cfg.ambient_hud,
-                "auto_focus_target": cfg.auto_focus_target,
-                "failsafe_hotkey": cfg.failsafe_hotkey,
-                "failsafe_corner": cfg.failsafe_corner,
-                "failsafe": _failsafe.status(),
-                "audit_log_path": str(get_audit_log_path()),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "platform": sys.platform,
+            "allowlist": cfg.allowlist,
+            "confirm_required": cfg.confirm_required,
+            "host_processes": cfg.host_processes,
+            "protect_host_app": cfg.protect_host_app,
+            "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
+            "confirm_mode": cfg.confirm_mode,
+            "confirm_hotkeys": cfg.confirm_hotkeys,
+            "confirm_title_keywords": cfg.confirm_title_keywords,
+            "visual_indicator": cfg.visual_indicator,
+            "ambient_hud": cfg.ambient_hud,
+            "auto_focus_target": cfg.auto_focus_target,
+            "failsafe_hotkey": cfg.failsafe_hotkey,
+            "failsafe_corner": cfg.failsafe_corner,
+            "failsafe": _failsafe.status(),
+            "audit_log_path": str(get_audit_log_path()),
+        }
+        if sys.platform == "darwin":
+            try:
+                from agyuse import macos_quartz
+
+                payload["macos_permissions"] = macos_quartz.check_macos_permissions()
+            except ImportError:
+                payload["macos_permissions"] = {
+                    "accessibility": False,
+                    "screen_recording": False,
+                }
+        return _dumps(payload)
 
     def _invalid_policy_arg(error_msg: str, target_hint: str = "") -> str:
         """记录策略参数校验失败审计日志并返回统一错误 JSON。"""

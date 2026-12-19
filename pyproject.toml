@@ -13,7 +13,10 @@ dependencies = [
     "mcp>=2.3.0,<3",
     "mss>=9.0.1",
     "pillow>=10.0.0",
-    "uiautomation>=2.0.20",
+    "uiautomation>=2.0.20; sys_platform == 'win32'",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

@@ -3,33 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
-from agyuse.background_win32 import (
-    background_click_postmessage,
-    background_click_uia,
-    background_key,
-    background_type,
-    focus_window_smooth,
-)
 from agyuse.dpi import get_cursor_pos, get_monitor_for_hwnd, norm_to_physical
 from agyuse.failsafe import FailsafeMonitor
-from agyuse.input_win32 import (
-    click_physical,
-    drag_physical,
-    long_press_physical,
-    move_physical,
-    resolve_vk,
-    scroll_physical,
-    send_hotkey,
-    swipe_physical,
-    type_text,
-)
 from agyuse.observer import ObservationSnapshot, ObservationStore, Observer
-from agyuse.overlay_hud import DesktopOverlayHUD
 from agyuse.policy import (
     PolicyEngine,
     WindowInfo,
@@ -41,12 +23,53 @@ from agyuse.policy import (
     redact_sensitive_text,
 )
 from agyuse.uia import UiaNode
-from agyuse.visual_indicator import (
-    AgentCursorOverlay,
-    hide_agent_cursor,
-    move_agent_cursor_immediate,
-    show_agent_cursor,
-)
+
+if sys.platform == "win32":
+    from agyuse.background_win32 import (
+        background_click_postmessage,
+        background_click_uia,
+        background_key,
+        background_type,
+        focus_window_smooth,
+    )
+    from agyuse.input_win32 import (
+        click_physical,
+        drag_physical,
+        long_press_physical,
+        move_physical,
+        resolve_vk,
+        scroll_physical,
+        send_hotkey,
+        swipe_physical,
+        type_text,
+    )
+    from agyuse.overlay_hud import DesktopOverlayHUD
+    from agyuse.visual_indicator import (
+        AgentCursorOverlay,
+        hide_agent_cursor,
+        move_agent_cursor_immediate,
+        show_agent_cursor,
+    )
+else:
+    background_click_postmessage = None  # type: ignore[assignment]
+    background_click_uia = None  # type: ignore[assignment]
+    background_key = None  # type: ignore[assignment]
+    background_type = None  # type: ignore[assignment]
+    focus_window_smooth = None  # type: ignore[assignment]
+    click_physical = None  # type: ignore[assignment]
+    drag_physical = None  # type: ignore[assignment]
+    long_press_physical = None  # type: ignore[assignment]
+    move_physical = None  # type: ignore[assignment]
+    resolve_vk = None  # type: ignore[assignment]
+    scroll_physical = None  # type: ignore[assignment]
+    send_hotkey = None  # type: ignore[assignment]
+    swipe_physical = None  # type: ignore[assignment]
+    type_text = None  # type: ignore[assignment]
+    DesktopOverlayHUD = Any  # type: ignore[assignment,misc]
+    AgentCursorOverlay = Any  # type: ignore[assignment,misc]
+    hide_agent_cursor = None  # type: ignore[assignment]
+    move_agent_cursor_immediate = None  # type: ignore[assignment]
+    show_agent_cursor = None  # type: ignore[assignment]
 
 MAX_BATCH_STEPS = 12
 MAX_WAIT_MS = 10000
@@ -277,15 +300,31 @@ class ActionExecutor:
                 idle_ms=idle_ms,
             )
         else:
-            show_agent_cursor(
-                px,
-                py,
-                action_label=label,
-                action_kind=action_kind,
-                pulse=pulse,
-                smooth=use_smooth,
-                idle_ms=idle_ms,
-            )
+            if sys.platform == "darwin":
+                try:
+                    from agyuse import macos_overlay
+
+                    macos_overlay.show_agent_cursor_macos(
+                        px,
+                        py,
+                        action_label=label,
+                        action_kind=action_kind,
+                        pulse=pulse,
+                        smooth=use_smooth,
+                        idle_ms=idle_ms,
+                    )
+                except Exception:
+                    pass
+            elif show_agent_cursor is not None:
+                show_agent_cursor(
+                    px,
+                    py,
+                    action_label=label,
+                    action_kind=action_kind,
+                    pulse=pulse,
+                    smooth=use_smooth,
+                    idle_ms=idle_ms,
+                )
 
     def _show_cursor_immediate(
         self,
@@ -309,19 +348,41 @@ class ActionExecutor:
                 idle_ms=idle_ms,
             )
         else:
-            move_agent_cursor_immediate(
-                px,
-                py,
-                action_label=label,
-                action_kind=action_kind,
-                idle_ms=idle_ms,
-            )
+            if sys.platform == "darwin":
+                try:
+                    from agyuse import macos_overlay
+
+                    macos_overlay.move_agent_cursor_immediate_macos(
+                        px,
+                        py,
+                        action_label=label,
+                        action_kind=action_kind,
+                        idle_ms=idle_ms,
+                    )
+                except Exception:
+                    pass
+            elif move_agent_cursor_immediate is not None:
+                move_agent_cursor_immediate(
+                    px,
+                    py,
+                    action_label=label,
+                    action_kind=action_kind,
+                    idle_ms=idle_ms,
+                )
 
     def _release_hud(self) -> None:
         if self._cursor is not None:
             self._cursor.release()
         else:
-            hide_agent_cursor()
+            if sys.platform == "darwin":
+                try:
+                    from agyuse import macos_overlay
+
+                    macos_overlay.hide_agent_cursor_macos()
+                except Exception:
+                    pass
+            elif hide_agent_cursor is not None:
+                hide_agent_cursor()
         if self._hud is not None:
             if hasattr(self._hud, "release"):
                 self._hud.release()
@@ -455,6 +516,19 @@ class ActionExecutor:
             return get_window_info(snap.target_hwnd)
         return None
 
+    def _focus_window(self, hwnd: int) -> bool:
+        """按当前平台路由窗口置前逻辑。"""
+        if sys.platform == "darwin":
+            try:
+                from agyuse import macos_quartz
+
+                if macos_quartz.focus_window_macos(hwnd):
+                    return True
+            except ImportError:
+                pass
+            return focus_window_by_hwnd(hwnd)
+        return bool((focus_window_smooth is not None and focus_window_smooth(hwnd)) or focus_window_by_hwnd(hwnd))
+
     def _try_auto_focus(self, bound_win: WindowInfo) -> None:
         if not self._policy.config.auto_focus_target:
             raise SafetyDecisionError(
@@ -462,7 +536,7 @@ class ActionExecutor:
                 safety_decision="blocked",
                 tier="focus_drift",
             )
-        if not (focus_window_smooth(bound_win.hwnd) or focus_window_by_hwnd(bound_win.hwnd)):
+        if not self._focus_window(bound_win.hwnd):
             raise RuntimeError(f"无法将目标窗口 {bound_win.process} (hwnd={bound_win.hwnd}) 置前。")
         time.sleep(0.035)
 
@@ -528,7 +602,7 @@ class ActionExecutor:
                 pulse=False,
                 smooth=False,
             )
-            if not (focus_window_smooth(chosen.hwnd) or focus_window_by_hwnd(chosen.hwnd)):
+            if not self._focus_window(chosen.hwnd):
                 raise RuntimeError(f"无法将窗口 {chosen.title} (hwnd={chosen.hwnd}) 置前。")
             time.sleep(0.035)
             return {"ok": True, "action": "focus_window", "hwnd": chosen.hwnd}
@@ -569,7 +643,15 @@ class ActionExecutor:
                                 px, py, _CURSOR_ACTION_LABELS.get(act, "点击"), action_kind=act, pulse=True
                             )
                             cursor_shown = True
-                        if background_click_uia(bound_win.hwnd, node):
+                        if sys.platform == "darwin":
+                            try:
+                                from agyuse import macos_ax
+
+                                if macos_ax.background_click_ax(bound_win.hwnd, node):
+                                    return {"ok": True, "action": act, "at": [px, py], "mode": "bg_ax"}
+                            except ImportError:
+                                pass
+                        elif background_click_uia is not None and background_click_uia(bound_win.hwnd, node):
                             return {"ok": True, "action": act, "at": [px, py], "mode": "bg_uia"}
                     if act in {"click", "right_click", "middle_click"}:
                         if not cursor_shown:
@@ -578,7 +660,11 @@ class ActionExecutor:
                             )
                             cursor_shown = True
                         btn = "left" if act == "click" else ("right" if act == "right_click" else "middle")
-                        if background_click_postmessage(bound_win.hwnd, px, py, button=btn):
+                        if (
+                            sys.platform != "darwin"
+                            and background_click_postmessage is not None
+                            and background_click_postmessage(bound_win.hwnd, px, py, button=btn)
+                        ):
                             return {"ok": True, "action": act, "at": [px, py], "mode": "bg_msg"}
                     if background_mode == "background":
                         raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
@@ -617,7 +703,12 @@ class ActionExecutor:
                         px, py, _format_scroll_label(dy, dx), action_kind="scroll", pulse=False
                     )
                     cursor_shown = True
-                scroll_physical(px, py, dy=dy, dx=dx)
+                if sys.platform == "darwin":
+                    from agyuse import macos_quartz
+
+                    macos_quartz.scroll_physical_macos(px, py, dy=dy, dx=dx)
+                else:
+                    scroll_physical(px, py, dy=dy, dx=dx)
                 return {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
 
             end_pt: tuple[int, int] | None = None
@@ -641,46 +732,93 @@ class ActionExecutor:
                 self._show_cursor(px, py, act_label, action_kind=act_kind, pulse=is_click_like)
                 cursor_shown = True
 
-            if act == "move":
-                move_physical(px, py)
-            elif act == "click":
-                click_physical(px, py, button="left", clicks=1)
-            elif act == "double_click":
-                click_physical(px, py, button="left", clicks=2)
-            elif act == "right_click":
-                click_physical(px, py, button="right", clicks=1)
-            elif act == "middle_click":
-                click_physical(px, py, button="middle", clicks=1)
-            elif act == "long_press":
-                lp_kwargs: dict = {"duration_ms": req.duration_ms or 650}
-                if _supports_kwarg(long_press_physical, "failsafe"):
-                    lp_kwargs["failsafe"] = self._failsafe
-                long_press_physical(px, py, **lp_kwargs)
-            elif act == "drag":
-                assert end_pt is not None
-                ex, ey = end_pt
-                drag_kwargs: dict = {
-                    "on_step": lambda ix, iy: self._show_cursor_immediate(
-                        ix, iy, act_label, action_kind="drag"
-                    )
-                }
-                if _supports_kwarg(drag_physical, "failsafe"):
-                    drag_kwargs["failsafe"] = self._failsafe
-                drag_physical(px, py, ex, ey, **drag_kwargs)
-                self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
-            elif act == "swipe":
-                assert end_pt is not None
-                ex, ey = end_pt
-                swipe_kwargs: dict = {
-                    "duration_ms": req.duration_ms or 280,
-                    "on_step": lambda ix, iy: self._show_cursor_immediate(
-                        ix, iy, act_label, action_kind="drag"
-                    ),
-                }
-                if _supports_kwarg(swipe_physical, "failsafe"):
-                    swipe_kwargs["failsafe"] = self._failsafe
-                swipe_physical(px, py, ex, ey, **swipe_kwargs)
-                self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
+            if sys.platform == "darwin":
+                from agyuse import macos_quartz
+
+                if act == "move":
+                    macos_quartz.move_physical_macos(px, py)
+                elif act == "click":
+                    macos_quartz.click_physical_macos(px, py, button="left", clicks=1)
+                elif act == "double_click":
+                    macos_quartz.click_physical_macos(px, py, button="left", clicks=2)
+                elif act == "right_click":
+                    macos_quartz.click_physical_macos(px, py, button="right", clicks=1)
+                elif act == "middle_click":
+                    macos_quartz.click_physical_macos(px, py, button="middle", clicks=1)
+                elif act == "long_press":
+                    lp_fn = macos_quartz.long_press_physical_macos
+                    lp_kwargs_mac: dict = {"duration_ms": req.duration_ms or 650}
+                    if _supports_kwarg(lp_fn, "failsafe"):
+                        lp_kwargs_mac["failsafe"] = self._failsafe
+                    lp_fn(px, py, **lp_kwargs_mac)
+                elif act == "drag":
+                    assert end_pt is not None
+                    ex, ey = end_pt
+                    drag_fn = macos_quartz.drag_physical_macos
+                    drag_kwargs_mac: dict = {
+                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                            ix, iy, act_label, action_kind="drag"
+                        )
+                    }
+                    if _supports_kwarg(drag_fn, "failsafe"):
+                        drag_kwargs_mac["failsafe"] = self._failsafe
+                    drag_fn(px, py, ex, ey, **drag_kwargs_mac)
+                    self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
+                elif act == "swipe":
+                    assert end_pt is not None
+                    ex, ey = end_pt
+                    swipe_fn = macos_quartz.swipe_physical_macos
+                    swipe_kwargs_mac: dict = {
+                        "duration_ms": req.duration_ms or 280,
+                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                            ix, iy, act_label, action_kind="drag"
+                        ),
+                    }
+                    if _supports_kwarg(swipe_fn, "failsafe"):
+                        swipe_kwargs_mac["failsafe"] = self._failsafe
+                    swipe_fn(px, py, ex, ey, **swipe_kwargs_mac)
+                    self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
+            else:
+                if act == "move":
+                    move_physical(px, py)
+                elif act == "click":
+                    click_physical(px, py, button="left", clicks=1)
+                elif act == "double_click":
+                    click_physical(px, py, button="left", clicks=2)
+                elif act == "right_click":
+                    click_physical(px, py, button="right", clicks=1)
+                elif act == "middle_click":
+                    click_physical(px, py, button="middle", clicks=1)
+                elif act == "long_press":
+                    lp_kwargs: dict = {"duration_ms": req.duration_ms or 650}
+                    if _supports_kwarg(long_press_physical, "failsafe"):
+                        lp_kwargs["failsafe"] = self._failsafe
+                    long_press_physical(px, py, **lp_kwargs)
+                elif act == "drag":
+                    assert end_pt is not None
+                    ex, ey = end_pt
+                    drag_kwargs: dict = {
+                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                            ix, iy, act_label, action_kind="drag"
+                        )
+                    }
+                    if _supports_kwarg(drag_physical, "failsafe"):
+                        drag_kwargs["failsafe"] = self._failsafe
+                    drag_physical(px, py, ex, ey, **drag_kwargs)
+                    self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
+                elif act == "swipe":
+                    assert end_pt is not None
+                    ex, ey = end_pt
+                    swipe_kwargs: dict = {
+                        "duration_ms": req.duration_ms or 280,
+                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                            ix, iy, act_label, action_kind="drag"
+                        ),
+                    }
+                    if _supports_kwarg(swipe_physical, "failsafe"):
+                        swipe_kwargs["failsafe"] = self._failsafe
+                    swipe_physical(px, py, ex, ey, **swipe_kwargs)
+                    self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
 
             return {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
 
@@ -726,20 +864,44 @@ class ActionExecutor:
                         self._show_cursor(
                             click_pt[0], click_pt[1], type_label, action_kind="type", pulse=False
                         )
-                        if node is None:
+                        if (
+                            node is None
+                            and sys.platform != "darwin"
+                            and background_click_postmessage is not None
+                        ):
                             background_click_postmessage(bound_win.hwnd, click_pt[0], click_pt[1])
                     else:
                         ax, ay = self._current_cursor_anchor(bound_win)
                         self._show_cursor(
                             ax, ay, type_label, action_kind="type", pulse=False, smooth=False
                         )
-                    ok_bg, used_bg = background_type(
-                        bound_win.hwnd,
-                        req.text,
-                        ref_node=node,
-                        clear_before_typing=req.clear_before_typing,
-                        press_enter=req.press_enter,
-                    )
+                    if sys.platform == "darwin":
+                        ok_bg = False
+                        used_bg = "ax_unavailable"
+                        if node is not None and not req.press_enter:
+                            try:
+                                from agyuse import macos_ax
+
+                                if macos_ax.try_ax_set_value(
+                                    bound_win.hwnd,
+                                    node,
+                                    req.text,
+                                    clear_before_typing=req.clear_before_typing,
+                                ):
+                                    ok_bg = True
+                                    used_bg = "ax_value"
+                            except ImportError:
+                                pass
+                    elif background_type is not None:
+                        ok_bg, used_bg = background_type(
+                            bound_win.hwnd,
+                            req.text,
+                            ref_node=node,
+                            clear_before_typing=req.clear_before_typing,
+                            press_enter=req.press_enter,
+                        )
+                    else:
+                        ok_bg, used_bg = False, "unsupported_platform"
                     if ok_bg:
                         return {"ok": True, "action": "type", "method": used_bg, "mode": "bg"}
                     if background_mode == "background":
@@ -767,7 +929,12 @@ class ActionExecutor:
                     req.text, node, hit_win, self._policy.config.confirm_title_keywords
                 )
                 self._show_cursor(px, py, type_label, action_kind="type", pulse=True)
-                click_physical(px, py, button="left", clicks=1)
+                if sys.platform == "darwin":
+                    from agyuse import macos_quartz
+
+                    macos_quartz.click_physical_macos(px, py, button="left", clicks=1)
+                else:
+                    click_physical(px, py, button="left", clicks=1)
                 time.sleep(0.01)
                 target_win = hit_win
             else:
@@ -792,27 +959,50 @@ class ActionExecutor:
                 )
                 target_win = fg
 
-            if req.clear_before_typing:
-                send_hotkey(["ctrl", "a"], failsafe=self._failsafe)
-                time.sleep(0.008)
-                send_hotkey(["backspace"], failsafe=self._failsafe)
-                time.sleep(0.008)
+            if sys.platform == "darwin":
+                from agyuse import macos_quartz
 
-            used = type_text(
-                text=req.text,
-                method=req.input_method,
-                target_hwnd=target_win.hwnd if target_win else 0,
-                ref_node=node,
-                clear_before_typing=req.clear_before_typing,
-            )
-            if req.press_enter:
-                time.sleep(0.008)
-                send_hotkey(["enter"], failsafe=self._failsafe)
+                if req.clear_before_typing:
+                    macos_quartz.send_hotkey_macos(["cmd", "a"], failsafe=self._failsafe)
+                    time.sleep(0.008)
+                    macos_quartz.send_hotkey_macos(["backspace"], failsafe=self._failsafe)
+                    time.sleep(0.008)
+
+                used = macos_quartz.type_text_macos(
+                    text=req.text,
+                    method=req.input_method,
+                    target_hwnd=target_win.hwnd if target_win else 0,
+                    ref_node=node,
+                    clear_before_typing=req.clear_before_typing,
+                )
+                if req.press_enter:
+                    time.sleep(0.008)
+                    macos_quartz.send_hotkey_macos(["enter"], failsafe=self._failsafe)
+            else:
+                if req.clear_before_typing:
+                    send_hotkey(["ctrl", "a"], failsafe=self._failsafe)
+                    time.sleep(0.008)
+                    send_hotkey(["backspace"], failsafe=self._failsafe)
+                    time.sleep(0.008)
+
+                used = type_text(
+                    text=req.text,
+                    method=req.input_method,
+                    target_hwnd=target_win.hwnd if target_win else 0,
+                    ref_node=node,
+                    clear_before_typing=req.clear_before_typing,
+                )
+                if req.press_enter:
+                    time.sleep(0.008)
+                    send_hotkey(["enter"], failsafe=self._failsafe)
             return {"ok": True, "action": "type", "method": used, "mode": "fg"}
 
         if act in {"go_back", "go_forward"}:
             nav_vk = 0xA6 if act == "go_back" else 0xA7
-            nav_keys = ["alt", "left"] if act == "go_back" else ["alt", "right"]
+            if sys.platform == "darwin":
+                nav_keys = ["cmd", "["] if act == "go_back" else ["cmd", "]"]
+            else:
+                nav_keys = ["alt", "left"] if act == "go_back" else ["alt", "right"]
             nav_label = _CURSOR_ACTION_LABELS.get(act, "导航")
             audited_hwnd = 0
 
@@ -829,7 +1019,12 @@ class ActionExecutor:
                 self._notify_hud(bound_win.process, target_hwnd=bound_win.hwnd)
                 ax, ay = self._current_cursor_anchor(bound_win)
                 self._show_cursor(ax, ay, nav_label, action_kind="nav", pulse=False, smooth=False)
-                if background_mode in ("auto", "background") and background_key(bound_win.hwnd, nav_vk):
+                if (
+                    sys.platform != "darwin"
+                    and background_mode in ("auto", "background")
+                    and background_key is not None
+                    and background_key(bound_win.hwnd, nav_vk)
+                ):
                     return {"ok": True, "action": act, "mode": "bg_msg"}
                 if background_mode == "background":
                     raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
@@ -851,7 +1046,12 @@ class ActionExecutor:
             )
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, nav_label, action_kind="nav", pulse=False, smooth=False)
-            send_hotkey(nav_keys, failsafe=self._failsafe)
+            if sys.platform == "darwin":
+                from agyuse import macos_quartz
+
+                macos_quartz.send_hotkey_macos(nav_keys, failsafe=self._failsafe)
+            else:
+                send_hotkey(nav_keys, failsafe=self._failsafe)
             return {"ok": True, "action": act, "mode": "fg"}
 
         if act in {"key", "hotkey"}:
@@ -875,7 +1075,13 @@ class ActionExecutor:
                 ax, ay = self._current_cursor_anchor(bound_win)
                 self._show_cursor(ax, ay, key_label, action_kind=act, pulse=False, smooth=False)
 
-                if background_mode in ("auto", "background") and len(keys) == 1:
+                if (
+                    sys.platform != "darwin"
+                    and background_mode in ("auto", "background")
+                    and len(keys) == 1
+                    and resolve_vk is not None
+                    and background_key is not None
+                ):
                     try:
                         vk = resolve_vk(keys[0])
                     except ValueError:
@@ -903,7 +1109,12 @@ class ActionExecutor:
             )
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, key_label, action_kind=act, pulse=False, smooth=False)
-            send_hotkey(keys, failsafe=self._failsafe)
+            if sys.platform == "darwin":
+                from agyuse import macos_quartz
+
+                macos_quartz.send_hotkey_macos(keys, failsafe=self._failsafe)
+            else:
+                send_hotkey(keys, failsafe=self._failsafe)
             return {"ok": True, "action": act, "keys": keys, "mode": "fg"}
 
         raise ValueError(f"不支持的动作类型: {req.action!r}")

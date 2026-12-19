@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -65,7 +66,9 @@ class FailsafeMonitor:
 
     @staticmethod
     def _drain_escape_latch() -> None:
-        """读取一次 GetAsyncKeyState(VK_ESCAPE) 清零 0x0001 历史按下标志位。"""
+        """读取一次 GetAsyncKeyState(VK_ESCAPE) 清零 0x0001 历史按下标志位（仅 Windows）。"""
+        if sys.platform != "win32":
+            return
         try:
             ctypes.windll.user32.GetAsyncKeyState(VK_ESCAPE)
         except Exception:
@@ -106,6 +109,19 @@ class FailsafeMonitor:
 
     def _is_hotkey_pressed(self, mode: str) -> bool:
         if mode == "none":
+            return False
+        if sys.platform == "darwin":
+            if mode == "esc":
+                with self._state_lock:
+                    if time.monotonic() <= self._self_escape_until:
+                        return False
+            try:
+                from agyuse import macos_quartz
+
+                return bool(macos_quartz.is_hotkey_pressed_macos(mode))
+            except ImportError:
+                return False
+        if sys.platform != "win32":
             return False
         user32 = ctypes.windll.user32
         esc_state = int(user32.GetAsyncKeyState(VK_ESCAPE))

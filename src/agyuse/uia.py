@@ -17,9 +17,12 @@ from typing import Any, Callable
 
 from agyuse.dpi import Rect, enable_dpi_awareness, rect_to_norm
 
-# 必须先锁定 DPI 感知，再导入 uiautomation
+# 必须先锁定 DPI 感知，再导入 uiautomation（仅在 Windows 平台导入）
 enable_dpi_awareness()
-import uiautomation as auto  # noqa: E402
+if sys.platform == "win32":
+    import uiautomation as auto  # noqa: E402
+else:
+    auto = None  # type: ignore[assignment]
 
 INTERACTIVE_ROLES: frozenset[str] = frozenset(
     {
@@ -415,7 +418,22 @@ def capture_uia_tree(
     max_depth: int = 10,
     time_budget_sec: float = 1.2,
 ) -> tuple[list[UiaNode], bool]:
-    """采集并剪枝目标窗口/桌面的 UIA 树（专用 STA Worker + 强超时保护），返回 (节点列表, 是否被截断)。"""
+    """采集并剪枝目标窗口/桌面的 UIA / AX 树，返回 (节点列表, 是否被截断)。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_ax
+
+            return macos_ax.capture_ax_tree(
+                target_hwnd=target_hwnd,
+                target_rect=target_rect,
+                max_nodes=max_nodes,
+                max_depth=max_depth,
+                time_budget_sec=time_budget_sec,
+            )
+        except ImportError:
+            return [], False
+    if sys.platform != "win32" or auto is None:
+        return [], False
     enable_dpi_awareness()
     budget = max(0.2, float(time_budget_sec))
     deadline = time.monotonic() + budget
@@ -508,12 +526,28 @@ def try_uia_set_value(
     text: str,
     clear_before_typing: bool = False,
 ) -> bool:
-    """尝试通过 UIA ValuePattern 直接设置文本（校验 target_hwnd 归属、IsPassword 与非空防覆盖）。"""
+    """尝试通过 UIA ValuePattern 或 macOS AXValue 直接设置文本（校验归属、密码与非空防覆盖）。"""
     if ref_node is None or ref_node.is_password or ref_node.readonly:
         return False
     if ref_node.role not in {"Edit", "Document", "ComboBox"}:
         return False
     if not clear_before_typing and ref_node.value:
+        return False
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_ax
+
+            return bool(
+                macos_ax.try_ax_set_value(
+                    int(target_hwnd or 0),
+                    ref_node,
+                    text,
+                    clear_before_typing=clear_before_typing,
+                )
+            )
+        except ImportError:
+            return False
+    if sys.platform != "win32" or auto is None:
         return False
     try:
         return bool(

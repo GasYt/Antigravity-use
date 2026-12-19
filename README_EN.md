@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
-  <p><strong>Native Windows Computer Use Plugin for Google Antigravity</strong></p>
+  <p><strong>Native Windows &amp; macOS Computer Use Plugin for Google Antigravity</strong></p>
   <p>Incremental UIA Diff (94%+ Smaller Multi-Turn Context) · Millisecond Batching · Background Control · Google/Claude Computer Use Alignment · Antigravity Aurora HUD</p>
 
   <p>
@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
     <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
     <a href="https://github.com/GasYt/Antigravity-use/stargazers"><img src="https://img.shields.io/github/stars/GasYt/Antigravity-use?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
@@ -42,27 +42,27 @@
       <td align="center"><strong>12 steps/call</strong><br /><sub>Millisecond Batching</sub></td>
       <td align="center"><strong>1.5s Timeout</strong><br /><sub>Resident UIA STA Pool</sub></td>
       <td align="center"><strong>4 Guardrails</strong><br /><sub>Hook + Policy + Failsafe</sub></td>
-      <td align="center"><strong>0 Build Deps</strong><br /><sub>Pure Python + Win32</sub></td>
+      <td align="center"><strong>0 Build Deps</strong><br /><sub>Pure Python + Win32 / Quartz</sub></td>
     </tr>
   </table>
 </div>
 
 > [!NOTE]
-> - **Platform Support**: Currently built for **Windows 10/11** only. **Linux** and **macOS** versions are in development and coming soon.
+> - **Platform Support**: Now natively supports both **Windows 10/11** and **macOS (Apple Silicon / Intel)**; **Linux** support is still in development.
 > - **Languages**: Currently available in **Simplified Chinese** and **English**; additional languages are being synced.
 
 ---
 
 ## Why AGYUse?
 
-**AGYUse** brings OpenAI Codex / Google AI Studio-grade Computer Use capabilities natively to **Google Antigravity** on Windows 10/11. Built purely with Python 3.12, `uv`, MCP 2.x (Stdio), and Win32 UIA / `ctypes`, it requires **zero C++ compilation** and ships **no unsigned `.exe` binaries** (no Windows Defender false positives).
+**AGYUse** brings OpenAI Codex / Google AI Studio-grade Computer Use capabilities natively to **Google Antigravity** on **Windows 10/11** and **macOS 13+**. Built purely with Python 3.12, `uv`, MCP 2.x (Stdio), Win32 UIA / `ctypes` on Windows, and native `Quartz CGWindow` + `AXUIElement` + `CGEvent` + Retina `norm_1000` on macOS, it requires **zero C++ compilation** and ships **no unsigned binaries** (no Windows Defender false positives).
 
 | Dimension | Traditional Screenshot GUI Agents | AGYUse |
 | :--- | :--- | :--- |
-| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA DSL + Incremental Diff (94%+ smaller multi-turn context) + on-demand HD `crop_box`** |
-| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **`PrintWindow` background capture + focus-free UIA Pattern / `PostMessageW`**, smooth-focusing allowlisted windows only when needed |
+| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL + Incremental Diff (94%+ smaller multi-turn context) + on-demand HD `crop_box`** |
+| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` / macOS `Quartz CGWindow` background capture + focus-free UIA Pattern / `PostMessageW` / `AXUIElement`**, smooth-focusing allowlisted windows only when needed |
 | **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Google Computer Use**: atomic `type_text_at` (`clear_before_typing`/`press_enter`), `long_press`, `swipe`, `go_back`/`go_forward` |
-| **High-DPI & CJK Input** | Click offsets at 150%+ scaling; dropped characters in IMEs | `PER_MONITOR_AWARE_V2` + `norm_1000` mapping; **UIA `ValuePattern` → `KEYEVENTF_UNICODE` → non-text-safe clipboard restore** |
+| **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → non-text-safe clipboard restore** |
 | **Visual Feedback & Guardrails** | No status visibility or brittle hard blocks | **Aurora vignette + Obsidian Glass HUD + native-Hz virtual cursor**; physical `Esc` Failsafe + sensitive title/hotkey gating + `safety_decision` |
 
 ---
@@ -103,9 +103,9 @@ Instead of sending full-resolution screenshots or hundreds of JSON lines on ever
 
 ```mermaid
 flowchart LR
-    Obs["1. Observe<br/>Compact UIA DSL + Diff<br/>On-demand PrintWindow / crop_box"] --> Lease["2. Lease Issue<br/>Bind observation_id<br/>Window state & element coords"]
+    Obs["1. Observe<br/>Compact UIA / AXUIElement DSL + Diff<br/>On-demand PrintWindow / CGWindow / crop_box"] --> Lease["2. Lease Issue<br/>Bind observation_id<br/>Window state & element coords"]
     Lease --> Guard["3. Dual Guardrails<br/>PreToolUse Hook + Failsafe<br/>PolicyEngine & Title Keywords"]
-    Guard --> Exec["4. Hybrid Execution<br/>SendInput + Virtual Cursor<br/>Background UIA STA / PostMessageW"]
+    Guard --> Exec["4. Hybrid Execution<br/>SendInput / CGEvent + Virtual Cursor<br/>Background UIA STA / AXUIElement"]
     Exec --> Diff["5. Delta Receipt & Audit<br/>Auto uia_diff return<br/>JSONL audit trail"]
 ```
 
@@ -119,8 +119,10 @@ flowchart LR
 2. **Background Control & RTL Anti-Mirror Guard**:
    - `background_click_uia` and background text assignment run on a resident single-thread **UIA STA Worker** with a strict `1.5s` timeout circuit breaker so hung apps never stall the MCP server;
    - `PrintWindow` capture automatically detects `WS_EX_LAYOUTRTL` windows and falls back to screen capture to prevent mirrored coordinate offsets.
-3. **High-DPI `norm_1000` Coordinate System**:
-   - Process-wide `PER_MONITOR_AWARE_V2` normalizes any single or mixed-DPI multi-monitor setup (`100%`, `150%`, `200%`) into `[0..1000]` coordinates, paired with `crop_box` for crisp local HD inspection.
+3. **High-DPI & Retina `norm_1000` Coordinate System**:
+   - Process-wide `PER_MONITOR_AWARE_V2` on Windows and native **Retina `norm_1000`** logical/physical scaling on macOS normalize any single or mixed-DPI multi-monitor setup (`100%`, `150%`, `200%`) into `[0..1000]` coordinates, paired with `crop_box` for crisp local HD inspection.
+4. **macOS Native Backend Stack**:
+   - Uses `Quartz CGWindow` for window enumeration and background capture, `AXUIElement` for accessibility tree traversal and focus-free semantic actions, and `CGEvent` for high-precision pointer/keyboard & Unicode input injection.
 
 </details>
 
@@ -129,11 +131,13 @@ flowchart LR
 ## Quick Start
 
 ### Prerequisites
-- **OS**: Windows 10 / Windows 11 (64-bit)
+- **OS**: Windows 10 / Windows 11 (64-bit) or **macOS 13+ (Apple Silicon / Intel)**
 - **Python**: 3.12+
 - **Package Manager**: [`uv`](https://docs.astral.sh/uv/)
 
 ### One-Command Install for Google Antigravity
+
+#### Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/GasYt/Antigravity-use.git
@@ -141,8 +145,19 @@ cd Antigravity-use
 .\install.ps1
 ```
 
+#### macOS (Terminal)
+
+```bash
+git clone https://github.com/GasYt/Antigravity-use.git
+cd Antigravity-use
+chmod +x install.sh && ./install.sh
+```
+
+> [!IMPORTANT]
+> **macOS Permissions**: Before running desktop observation or input actions on macOS, open **System Settings → Privacy & Security** and grant **Accessibility** and **Screen Recording** permissions to your terminal app (e.g., Terminal / iTerm2) and **Google Antigravity**.
+
 The installer automatically:
-1. Deploys the plugin manifest, rules (`rules/AGENTS.md`), skills (`skills/agyuse/SKILL.md`), and source code to `%USERPROFILE%\.gemini\config\plugins\agyuse\`;
+1. Deploys the plugin manifest, rules (`rules/AGENTS.md`), skills (`skills/agyuse/SKILL.md`), and source code to `%USERPROFILE%\.gemini\config\plugins\agyuse\` (Windows) or `~/.gemini/config/plugins/agyuse/` (macOS);
 2. Creates an isolated virtual environment via `uv sync --python 3.12 --no-dev`;
 3. Generates `mcp_config.json` locked to the install path (with all 5 core tools marked `"eager": true`).
 
@@ -150,9 +165,14 @@ Restart or refresh **Google Antigravity**, and **AGYUse Computer Use** will appe
 
 ### Uninstall
 
-```powershell
-.\install.ps1 -Uninstall
-```
+- **Windows**:
+  ```powershell
+  .\install.ps1 -Uninstall
+  ```
+- **macOS**:
+  ```bash
+  ./install.sh --uninstall
+  ```
 
 ---
 
@@ -266,6 +286,7 @@ Antigravity-use/
 ├── src/agyuse/            # Core modules (MCP Server, UIA observer, background control, DPI, HUD, Failsafe, Policy)
 ├── tests/                 # Unit, contract, and live E2E tests
 ├── install.ps1            # Windows one-command installer/uninstaller
+├── install.sh             # macOS one-command installer/uninstaller
 ├── plugin.json            # Google Antigravity plugin manifest
 └── pyproject.toml         # Python 3.12+ & pytest configuration
 ```

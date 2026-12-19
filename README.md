@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
-  <p><strong>原生 Google Antigravity Windows 桌面 Computer Use 插件</strong></p>
+  <p><strong>原生 Google Antigravity Windows &amp; macOS 双平台桌面 Computer Use 插件</strong></p>
   <p>增量 UIA 差分（多轮省 94%+ 上下文）· 毫秒级批处理 · 后台无焦点操控 · Google/Claude Computer Use 对齐 · Antigravity 极光 HUD</p>
 
   <p>
@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
     <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
     <a href="https://github.com/GasYt/Antigravity-use/stargazers"><img src="https://img.shields.io/github/stars/GasYt/Antigravity-use?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT License" /></a>
@@ -42,27 +42,27 @@
       <td align="center"><strong>12 步/次</strong><br /><sub>毫秒级批量编排</sub></td>
       <td align="center"><strong>1.5s 熔断</strong><br /><sub>常驻 STA 防卡死</sub></td>
       <td align="center"><strong>4 层防线</strong><br /><sub>Hook + 策略 + 急停</sub></td>
-      <td align="center"><strong>0 编译依赖</strong><br /><sub>纯 Python + Win32</sub></td>
+      <td align="center"><strong>0 编译依赖</strong><br /><sub>纯 Python + Win32 / Quartz</sub></td>
     </tr>
   </table>
 </div>
 
 > [!NOTE]
-> - **平台支持**：当前版本仅完成 **Windows 10/11** 平台开发，**Linux** 与 **macOS** 适配版本正在开发中，即将推出。
+> - **平台支持**：现已原生支持 **Windows 10/11** 与 **macOS (Apple Silicon / Intel)** 双平台；**Linux** 适配版本仍在开发中。
 > - **多语言支持**：当前提供 **简体中文** 与 **English** 文档，更多语言正在同步中。
 
 ---
 
 ## 为什么选择 AGYUse？
 
-**AGYUse** 对标 OpenAI Codex / Google AI Studio Computer Use，专为 **Google Antigravity** 与 Windows 10/11 桌面环境深度打磨。全部采用纯 Python 3.12 + `uv` + MCP 2.x (Stdio) + Win32 UIA / `ctypes` 实现，**零 C++ 编译依赖、零未签名 `.exe` 二进制分发**（无 Defender 误报困扰）。
+**AGYUse** 对标 OpenAI Codex / Google AI Studio Computer Use，专为 **Google Antigravity** 与 **Windows 10/11 + macOS 13+** 桌面环境深度打磨。Windows 端基于纯 Python 3.12 + `uv` + MCP 2.x (Stdio) + Win32 UIA / `ctypes`，macOS 端基于原生 `Quartz CGWindow` + `AXUIElement` + `CGEvent` + Retina `norm_1000`，**零 C++ 编译依赖、零未签名二进制分发**（无 Defender 误报困扰）。
 
 | 能力维度 | 传统截图型 GUI 工具 | AGYUse |
 | :--- | :--- | :--- |
-| **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA DSL + 增量差分（多轮省 94%+）+ 按需 `crop_box` 局部高清裁剪** |
-| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **`PrintWindow` 后台抓屏 + UIA Pattern / `PostMessage` 无焦点操控**，必要时平滑聚焦白名单窗口 |
+| **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL + 增量差分（多轮省 94%+）+ 按需 `crop_box` 局部高清裁剪** |
+| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow` / macOS `Quartz CGWindow` 后台抓屏 + UIA Pattern / `PostMessage` / `AXUIElement` 无焦点操控**，必要时平滑聚焦白名单窗口 |
 | **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Google Computer Use**：原子 `type_text_at`（`clear_before_typing`/`press_enter`）、`long_press`、`swipe`、`go_back`/`go_forward` |
-| **高 DPI 与中文输入** | 150%+ 缩放点击偏位，微软拼音漏字串码 | `PER_MONITOR_AWARE_V2` + `norm_1000` 坐标系；**UIA `ValuePattern` → `KEYEVENTF_UNICODE` → 剪贴板无损恢复** |
+| **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 剪贴板无损恢复** |
 | **视觉反馈与安全护栏** | 无状态感知或硬阻断缺乏协议 | **极光柔雾 + 黑曜石毛玻璃 HUD + 原生刷新率虚拟小鼠标**；物理 `Esc` Failsafe + 敏感标题/热键 + `safety_decision` 协议 |
 
 ---
@@ -103,9 +103,9 @@
 
 ```mermaid
 flowchart LR
-    Obs["1. 观测感知<br/>UIA 紧凑树 + 增量 Diff<br/>按需 PrintWindow / crop_box"] --> Lease["2. 租约签发<br/>生成 observation_id<br/>绑定窗口状态与元素坐标"]
+    Obs["1. 观测感知<br/>UIA / AXUIElement 紧凑树 + 增量 Diff<br/>按需 PrintWindow / CGWindow / crop_box"] --> Lease["2. 租约签发<br/>生成 observation_id<br/>绑定窗口状态与元素坐标"]
     Lease --> Guard["3. 双重门禁校验<br/>PreToolUse Hook + Failsafe<br/>PolicyEngine 白名单与敏感词"]
-    Guard --> Exec["4. 混合执行引擎<br/>前台 SendInput + 虚拟小鼠标<br/>后台 UIA STA / PostMessageW"]
+    Guard --> Exec["4. 混合执行引擎<br/>SendInput / CGEvent + 虚拟小鼠标<br/>后台 UIA STA / AXUIElement"]
     Exec --> Diff["5. 增量回执与审计<br/>自动返回 uia_diff<br/>写入 JSONL 审计日志"]
 ```
 
@@ -119,8 +119,10 @@ flowchart LR
 2. **后台无焦点操控与 RTL 防镜像保护**：
    - `background_click_uia` 与后台文本赋值统一通过常驻单线程 **UIA STA Worker** 执行并强制 `1.5s` 超时熔断，防止卡死窗口拖垮整个 MCP Server；
    - `PrintWindow` 后台抓屏自动检测 `WS_EX_LAYOUTRTL` 镜像窗口，命中时自动降级为屏幕截图，避免坐标左右翻转。
-3. **高 DPI `norm_1000` 统一坐标系**：
-   - 进程级启用 `PER_MONITOR_AWARE_V2`，无论单屏 100% 还是双屏异构 150%/200% 缩放，对外统一使用 `[0..1000]` 归一化坐标；支持 `crop_box` 局部高清原图裁剪，小图标与密集表格也能精准定位。
+3. **高 DPI 与 Retina `norm_1000` 统一坐标系**：
+   - Windows 进程级启用 `PER_MONITOR_AWARE_V2`，macOS 原生适配 **Retina `norm_1000`** 逻辑/物理像素映射，无论单屏 100% 还是双屏异构 150%/200% 缩放，对外统一使用 `[0..1000]` 归一化坐标；支持 `crop_box` 局部高清原图裁剪，小图标与密集表格也能精准定位。
+4. **macOS 原生后端技术栈**：
+   - 使用 `Quartz CGWindow` 枚举窗口与后台捕获，`AXUIElement` 遍历可访问性控件树并执行无焦点语义操作，结合 `CGEvent` 注入高精度键鼠与 Unicode 文本事件。
 
 </details>
 
@@ -129,11 +131,13 @@ flowchart LR
 ## 快速安装
 
 ### 前置要求
-- **操作系统**：Windows 10 / Windows 11（64 位）
+- **操作系统**：Windows 10 / Windows 11（64 位）或 **macOS 13+（Apple Silicon / Intel）**
 - **Python**：3.12+
 - **包管理器**：[`uv`](https://docs.astral.sh/uv/)
 
 ### 一键部署到 Google Antigravity
+
+#### Windows (PowerShell)
 
 ```powershell
 git clone https://github.com/GasYt/Antigravity-use.git
@@ -141,8 +145,19 @@ cd Antigravity-use
 .\install.ps1
 ```
 
+#### macOS (Terminal)
+
+```bash
+git clone https://github.com/GasYt/Antigravity-use.git
+cd Antigravity-use
+chmod +x install.sh && ./install.sh
+```
+
+> [!IMPORTANT]
+> **macOS 系统权限开启说明**：首次在 macOS 上运行桌面观测或键鼠操控前，请前往 **系统设置 → 隐私与安全性**，为你的终端应用（如 Terminal / iTerm2）及 **Google Antigravity** 开启 **辅助功能 (Accessibility)** 与 **屏幕录制 (Screen Recording)** 权限。
+
 安装脚本会自动完成：
-1. 将插件清单、规则（`rules/AGENTS.md`）、技能（`skills/agyuse/SKILL.md`）与源码部署至 `%USERPROFILE%\.gemini\config\plugins\agyuse\`；
+1. 将插件清单、规则（`rules/AGENTS.md`）、技能（`skills/agyuse/SKILL.md`）与源码部署至 `%USERPROFILE%\.gemini\config\plugins\agyuse\`（Windows）或 `~/.gemini/config/plugins/agyuse/`（macOS）；
 2. 使用 `uv sync --python 3.12 --no-dev` 创建独立虚拟环境；
 3. 生成锁定安装目录路径的 `mcp_config.json`（5 个核心工具默认启用 `"eager": true`）。
 
@@ -150,9 +165,14 @@ cd Antigravity-use
 
 ### 卸载
 
-```powershell
-.\install.ps1 -Uninstall
-```
+- **Windows**：
+  ```powershell
+  .\install.ps1 -Uninstall
+  ```
+- **macOS**：
+  ```bash
+  ./install.sh --uninstall
+  ```
 
 ---
 
@@ -266,6 +286,7 @@ Antigravity-use/
 ├── src/agyuse/            # 核心实现（MCP Server、UIA 观测、后台操控、DPI、HUD、Failsafe、Policy）
 ├── tests/                 # 单元测试、契约测试与实机 E2E 测试
 ├── install.ps1            # Windows 一键部署/卸载脚本
+├── install.sh             # macOS 一键部署/卸载脚本
 ├── plugin.json            # Google Antigravity 插件清单
 └── pyproject.toml         # Python 3.12+ 项目与测试配置
 ```

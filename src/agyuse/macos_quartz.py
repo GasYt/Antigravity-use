@@ -1,0 +1,1166 @@
+"""macOS (Darwin) Quartz/AppKit 底层显示器、窗口枚举、后台截图、输入注入与权限检测模块。
+
+所有 PyObjC 导入均采用惰性/受保护方式，确保在 Windows/Linux 下导入本模块不报错，
+并支持跨平台 Mock 单元测试。
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+from typing import Any
+
+from PIL import Image
+
+from agyuse.dpi import MonitorInfo, Rect
+
+logger = logging.getLogger(__name__)
+
+# 受保护导入 PyObjC 框架，非 macOS 或未安装 PyObjC 时置为 None
+try:
+    import Quartz  # type: ignore[import-not-found]
+except Exception:
+    Quartz = None  # type: ignore[assignment]
+
+try:
+    import AppKit  # type: ignore[import-not-found]
+except Exception:
+    AppKit = None  # type: ignore[assignment]
+
+try:
+    import ApplicationServices  # type: ignore[import-not-found]
+except Exception:
+    ApplicationServices = None  # type: ignore[assignment]
+
+# 延迟导入策略数据结构，避免循环依赖
+from agyuse.policy import WindowInfo  # noqa: E402
+
+_CLIPBOARD_LOCK = threading.Lock()
+
+# macOS 常见系统鉴权/高权限进程名（小写无 .app 后缀）
+_ELEVATED_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
+        "securityagent",
+        "authorizationhost",
+        "coreautha",
+        "sudo",
+    }
+)
+
+# macOS 虚拟键码映射表（CGKeyCode）
+_MACOS_KEYCODES: dict[str, int] = {
+    "a": 0x00,
+    "s": 0x01,
+    "d": 0x02,
+    "f": 0x03,
+    "h": 0x04,
+    "g": 0x05,
+    "z": 0x06,
+    "x": 0x07,
+    "c": 0x08,
+    "v": 0x09,
+    "b": 0x0B,
+    "q": 0x0C,
+    "w": 0x0D,
+    "e": 0x0E,
+    "r": 0x0F,
+    "y": 0x10,
+    "t": 0x11,
+    "1": 0x12,
+    "2": 0x13,
+    "3": 0x14,
+    "4": 0x15,
+    "6": 0x16,
+    "5": 0x17,
+    "=": 0x18,
+    "9": 0x19,
+    "7": 0x1A,
+    "-": 0x1B,
+    "8": 0x1C,
+    "0": 0x1D,
+    "]": 0x1E,
+    "o": 0x1F,
+    "u": 0x20,
+    "[": 0x21,
+    "i": 0x22,
+    "p": 0x23,
+    "enter": 0x24,
+    "return": 0x24,
+    "l": 0x25,
+    "j": 0x26,
+    "'": 0x27,
+    "k": 0x28,
+    ";": 0x29,
+    "\\": 0x2A,
+    ",": 0x2B,
+    "/": 0x2C,
+    "n": 0x2D,
+    "m": 0x2E,
+    ".": 0x2F,
+    "tab": 0x30,
+    "space": 0x31,
+    "`": 0x32,
+    "backspace": 0x33,
+    "esc": 0x35,
+    "escape": 0x35,
+    "cmd": 0x37,
+    "command": 0x37,
+    "win": 0x37,
+    "lwin": 0x37,
+    "rwin": 0x36,
+    "meta": 0x37,
+    "super": 0x37,
+    "shift": 0x38,
+    "lshift": 0x38,
+    "rshift": 0x3C,
+    "capslock": 0x39,
+    "alt": 0x3A,
+    "option": 0x3A,
+    "menu": 0x3A,
+    "lalt": 0x3A,
+    "ralt": 0x3D,
+    "ctrl": 0x3B,
+    "control": 0x3B,
+    "lctrl": 0x3B,
+    "rctrl": 0x3E,
+    "f17": 0x40,
+    "f18": 0x4F,
+    "f19": 0x50,
+    "f20": 0x5A,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f3": 0x63,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f11": 0x67,
+    "f13": 0x69,
+    "f16": 0x6A,
+    "f14": 0x6B,
+    "f10": 0x6D,
+    "f12": 0x6F,
+    "f15": 0x71,
+    "help": 0x72,
+    "home": 0x73,
+    "pageup": 0x74,
+    "delete": 0x75,
+    "del": 0x75,
+    "f4": 0x76,
+    "end": 0x77,
+    "f2": 0x78,
+    "pagedown": 0x79,
+    "f1": 0x7A,
+    "left": 0x7B,
+    "right": 0x7C,
+    "down": 0x7D,
+    "up": 0x7E,
+}
+
+# 修饰键名称到 CGEventFlags 属性名与默认掩码的映射
+_MODIFIER_FLAG_ATTRS: dict[str, tuple[str, int]] = {
+    "cmd": ("kCGEventFlagMaskCommand", 0x00100000),
+    "command": ("kCGEventFlagMaskCommand", 0x00100000),
+    "win": ("kCGEventFlagMaskCommand", 0x00100000),
+    "lwin": ("kCGEventFlagMaskCommand", 0x00100000),
+    "rwin": ("kCGEventFlagMaskCommand", 0x00100000),
+    "meta": ("kCGEventFlagMaskCommand", 0x00100000),
+    "super": ("kCGEventFlagMaskCommand", 0x00100000),
+    "ctrl": ("kCGEventFlagMaskControl", 0x00040000),
+    "control": ("kCGEventFlagMaskControl", 0x00040000),
+    "lctrl": ("kCGEventFlagMaskControl", 0x00040000),
+    "rctrl": ("kCGEventFlagMaskControl", 0x00040000),
+    "alt": ("kCGEventFlagMaskAlternate", 0x00080000),
+    "option": ("kCGEventFlagMaskAlternate", 0x00080000),
+    "menu": ("kCGEventFlagMaskAlternate", 0x00080000),
+    "lalt": ("kCGEventFlagMaskAlternate", 0x00080000),
+    "ralt": ("kCGEventFlagMaskAlternate", 0x00080000),
+    "shift": ("kCGEventFlagMaskShift", 0x00020000),
+    "lshift": ("kCGEventFlagMaskShift", 0x00020000),
+    "rshift": ("kCGEventFlagMaskShift", 0x00020000),
+}
+
+
+def _quartz() -> Any | None:
+    """获取 Quartz 模块（支持测试 monkeypatch 或惰性导入）。"""
+    global Quartz
+    if Quartz is not None:
+        return Quartz
+    try:
+        import Quartz as q  # type: ignore[import-not-found]
+
+        Quartz = q
+        return q
+    except Exception:
+        return None
+
+
+def _appkit() -> Any | None:
+    """获取 AppKit 模块（支持测试 monkeypatch 或惰性导入）。"""
+    global AppKit
+    if AppKit is not None:
+        return AppKit
+    try:
+        import AppKit as ak  # type: ignore[import-not-found]
+
+        AppKit = ak
+        return ak
+    except Exception:
+        return None
+
+
+def _app_services() -> Any | None:
+    """获取 ApplicationServices 模块（支持测试 monkeypatch 或惰性导入）。"""
+    global ApplicationServices
+    if ApplicationServices is not None:
+        return ApplicationServices
+    try:
+        import ApplicationServices as aps  # type: ignore[import-not-found]
+
+        ApplicationServices = aps
+        return aps
+    except Exception:
+        return None
+
+
+def _qconst(q: Any, name: str, default: Any = 0) -> Any:
+    """安全读取 Quartz 常量，缺失时返回默认值。"""
+    return getattr(q, name, default) if q is not None else default
+
+
+def _normalize_macos_process_name(name: str) -> str:
+    """将 macOS 应用名或路径归一化为小写应用名（移除 .app 后缀）。"""
+    raw = (name or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    base = raw.rsplit("/", 1)[-1].strip().lower()
+    if base.endswith(".app"):
+        base = base[:-4]
+    return base
+
+
+def _extract_rect_coords(rect_obj: Any) -> tuple[int, int, int, int]:
+    """从 CGRect（对象或 dict）提取 (left, top, width, height)。"""
+    if rect_obj is None:
+        return 0, 0, 0, 0
+    if isinstance(rect_obj, dict):
+        x = int(round(float(rect_obj.get("X", rect_obj.get("x", 0)) or 0)))
+        y = int(round(float(rect_obj.get("Y", rect_obj.get("y", 0)) or 0)))
+        w = int(round(float(rect_obj.get("Width", rect_obj.get("width", 0)) or 0)))
+        h = int(round(float(rect_obj.get("Height", rect_obj.get("height", 0)) or 0)))
+        return x, y, w, h
+    origin = getattr(rect_obj, "origin", None)
+    size = getattr(rect_obj, "size", None)
+    if origin is not None and size is not None:
+        x = int(round(float(getattr(origin, "x", 0) or 0)))
+        y = int(round(float(getattr(origin, "y", 0) or 0)))
+        w = int(round(float(getattr(size, "width", 0) or 0)))
+        h = int(round(float(getattr(size, "height", 0) or 0)))
+        return x, y, w, h
+    if isinstance(rect_obj, (tuple, list)) and len(rect_obj) == 2:
+        ox, oy = rect_obj[0]
+        sw, sh = rect_obj[1]
+        return int(round(float(ox))), int(round(float(oy))), int(round(float(sw))), int(round(float(sh)))
+    return 0, 0, 0, 0
+
+
+def _is_pid_root(pid: int) -> bool:
+    """检测指定 PID 是否以 root (UID == 0) 运行。"""
+    if pid <= 0:
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "uid=", "-p", str(int(pid))],
+            stderr=subprocess.DEVNULL,
+            timeout=0.5,
+            text=True,
+        ).strip()
+        if out and int(out) == 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def check_macos_permissions(prompt: bool = False) -> dict[str, bool]:
+    """检测 macOS TCC 权限（辅助功能 Accessibility 与屏幕录制 Screen Recording）。"""
+    accessibility_ok = False
+    screen_ok = False
+
+    aps = _app_services()
+    q = _quartz()
+
+    # 1. 检测辅助功能权限
+    ax_opts_fn = getattr(aps, "AXIsProcessTrustedWithOptions", None) or getattr(
+        q, "AXIsProcessTrustedWithOptions", None
+    )
+    if callable(ax_opts_fn):
+        try:
+            prompt_key = (
+                getattr(aps, "kAXTrustedCheckOptionPrompt", None)
+                or getattr(q, "kAXTrustedCheckOptionPrompt", None)
+                or "AXTrustedCheckOptionPrompt"
+            )
+            accessibility_ok = bool(ax_opts_fn({prompt_key: bool(prompt)}))
+        except Exception:
+            accessibility_ok = False
+    else:
+        ax_fn = getattr(aps, "AXIsProcessTrusted", None) or getattr(q, "AXIsProcessTrusted", None)
+        if callable(ax_fn):
+            try:
+                accessibility_ok = bool(ax_fn())
+            except Exception:
+                accessibility_ok = False
+
+    # 2. 检测屏幕录制权限
+    preflight_fn = getattr(q, "CGPreflightScreenCaptureAccess", None)
+    if callable(preflight_fn):
+        try:
+            screen_ok = bool(preflight_fn())
+        except Exception:
+            screen_ok = False
+        if not screen_ok and prompt:
+            req_fn = getattr(q, "CGRequestScreenCaptureAccess", None)
+            if callable(req_fn):
+                try:
+                    screen_ok = bool(req_fn())
+                except Exception:
+                    screen_ok = False
+
+    return {
+        "accessibility": bool(accessibility_ok),
+        "screen_recording": bool(screen_ok),
+    }
+
+
+def enable_dpi_awareness_macos() -> str:
+    """macOS Quartz 天然使用全局逻辑点坐标系，返回平台标识。"""
+    return "macos_quartz_points"
+
+
+def _get_active_display_ids(q: Any) -> list[int]:
+    """兼容 PyObjC 返回格式枚举活跃显示器 ID 列表。"""
+    fn = getattr(q, "CGGetActiveDisplayList", None)
+    if not callable(fn):
+        return []
+    try:
+        res = fn(32, None, None)
+    except TypeError:
+        try:
+            res = fn()
+        except Exception:
+            return []
+    except Exception:
+        return []
+
+    if isinstance(res, tuple):
+        # PyObjC 典型签名返回 (err, displays, count) 或 (displays, count)
+        if len(res) == 3:
+            err, displays, count = res
+            if err not in (0, None):
+                return []
+            return [int(d) for d in list(displays)[: int(count)]]
+        if len(res) == 2:
+            displays, count = res
+            return [int(d) for d in list(displays)[: int(count)]]
+    if isinstance(res, (list, tuple)):
+        return [int(d) for d in res]
+    return []
+
+
+def list_monitors_macos() -> list[MonitorInfo]:
+    """枚举当前 macOS 所有活跃显示器及其逻辑矩形、刷新率与 Retina DPI。"""
+    q = _quartz()
+    if q is None:
+        return []
+
+    display_ids = _get_active_display_ids(q)
+    if not display_ids:
+        return []
+
+    ak = _appkit()
+    ns_screens: list[Any] = []
+    if ak is not None:
+        try:
+            ns_screen_cls = getattr(ak, "NSScreen", None)
+            if ns_screen_cls is not None and callable(getattr(ns_screen_cls, "screens", None)):
+                ns_screens = list(ns_screen_cls.screens() or [])
+        except Exception:
+            ns_screens = []
+
+    monitors: list[MonitorInfo] = []
+    primary_height = 0
+    raw_entries: list[dict[str, Any]] = []
+
+    for idx, did in enumerate(display_ids):
+        bounds_fn = getattr(q, "CGDisplayBounds", None)
+        x, y, w, h = _extract_rect_coords(bounds_fn(did)) if callable(bounds_fn) else (0, 0, 0, 0)
+        if w <= 0 or h <= 0:
+            continue
+
+        is_main_fn = getattr(q, "CGDisplayIsMain", None)
+        is_primary = bool(is_main_fn(did)) if callable(is_main_fn) else (x == 0 and y == 0)
+        if is_primary:
+            primary_height = h
+
+        pix_wide_fn = getattr(q, "CGDisplayPixelsWide", None)
+        pix_w = int(pix_wide_fn(did)) if callable(pix_wide_fn) else w
+        scale_factor = (float(pix_w) / float(w)) if (w > 0 and pix_w > 0) else 1.0
+        dpi = max(96, int(round(96.0 * scale_factor)))
+
+        refresh_hz = 60
+        copy_mode_fn = getattr(q, "CGDisplayCopyDisplayMode", None)
+        mode_hz_fn = getattr(q, "CGDisplayModeGetRefreshRate", None)
+        if callable(copy_mode_fn) and callable(mode_hz_fn):
+            try:
+                mode = copy_mode_fn(did)
+                if mode is not None:
+                    hz = int(round(float(mode_hz_fn(mode) or 0)))
+                    if hz > 1:
+                        refresh_hz = hz
+            except Exception:
+                pass
+
+        raw_entries.append(
+            {
+                "idx": idx,
+                "did": did,
+                "rect": Rect(x, y, x + w, y + h),
+                "is_primary": is_primary,
+                "dpi": dpi,
+                "refresh_hz": refresh_hz,
+            }
+        )
+
+    if not raw_entries:
+        return []
+    if primary_height <= 0:
+        primary_height = raw_entries[0]["rect"].height
+
+    # 匹配 NSScreen visibleFrame 以计算工作区（Cocoa 原点位于主屏左下角，需翻转 Y 轴）
+    screen_work_map: dict[int, Rect] = {}
+    for scr in ns_screens:
+        try:
+            desc = scr.deviceDescription() if callable(getattr(scr, "deviceDescription", None)) else {}
+            scr_num = int(desc.get("NSScreenNumber", 0) or 0) if isinstance(desc, dict) else 0
+            vf = scr.visibleFrame() if callable(getattr(scr, "visibleFrame", None)) else None
+            if scr_num and vf is not None:
+                vx, vy, vw, vh = _extract_rect_coords(vf)
+                top = int(primary_height - (vy + vh))
+                screen_work_map[scr_num] = Rect(vx, top, vx + vw, top + vh)
+        except Exception:
+            continue
+
+    for idx, item in enumerate(raw_entries):
+        did = item["did"]
+        rect = item["rect"]
+        work_area = screen_work_map.get(did, rect)
+        dev_name = f"Display-{did}"
+        monitors.append(
+            MonitorInfo(
+                id=idx,
+                device=dev_name,
+                is_primary=item["is_primary"],
+                physical_rect=rect,
+                work_area=work_area,
+                dpi_x=item["dpi"],
+                dpi_y=item["dpi"],
+                refresh_hz=item["refresh_hz"],
+                device_name=dev_name,
+            )
+        )
+    return monitors
+
+
+def get_virtual_screen_rect_macos() -> Rect:
+    """获取跨所有 macOS 显示器的虚拟桌面逻辑点矩形。"""
+    mons = list_monitors_macos()
+    if not mons:
+        return Rect(0, 0, 0, 0)
+    left = min(m.physical_rect.left for m in mons)
+    top = min(m.physical_rect.top for m in mons)
+    right = max(m.physical_rect.right for m in mons)
+    bottom = max(m.physical_rect.bottom for m in mons)
+    return Rect(left, top, right, bottom)
+
+
+def _point_to_rect_dist_sq(px: int, py: int, rect: Rect) -> int:
+    max_x = max(rect.left, rect.right - 1)
+    max_y = max(rect.top, rect.bottom - 1)
+    dx = rect.left - px if px < rect.left else (px - max_x if px > max_x else 0)
+    dy = rect.top - py if py < rect.top else (py - max_y if py > max_y else 0)
+    return dx * dx + dy * dy
+
+
+def get_monitor_for_window_macos(hwnd: int) -> MonitorInfo:
+    """根据窗口中心点定位所在 macOS 显示器，未找到时返回主显示器。"""
+    mons = list_monitors_macos()
+    if not mons:
+        return MonitorInfo(0, "PRIMARY", True, Rect(0, 0, 0, 0), Rect(0, 0, 0, 0), 96, 96, 60, "PRIMARY")
+
+    win = get_window_info_macos(hwnd)
+    if win is not None and win.rect.width > 0 and win.rect.height > 0:
+        cx = (win.rect.left + win.rect.right) // 2
+        cy = (win.rect.top + win.rect.bottom) // 2
+        for m in mons:
+            r = m.physical_rect
+            if r.left <= cx < r.right and r.top <= cy < r.bottom:
+                return m
+        return min(mons, key=lambda m: _point_to_rect_dist_sq(cx, cy, m.physical_rect))
+
+    for m in mons:
+        if m.is_primary:
+            return m
+    return mons[0]
+
+
+def get_cursor_pos_macos() -> tuple[int, int]:
+    """获取当前鼠标全局逻辑点坐标。"""
+    q = _quartz()
+    if q is None:
+        return 0, 0
+    ev_create = getattr(q, "CGEventCreate", None)
+    ev_loc = getattr(q, "CGEventGetLocation", None)
+    if not callable(ev_create) or not callable(ev_loc):
+        return 0, 0
+    try:
+        ev = ev_create(None)
+        if ev is None:
+            return 0, 0
+        pt = ev_loc(ev)
+        return int(round(float(getattr(pt, "x", 0) or 0))), int(round(float(getattr(pt, "y", 0) or 0)))
+    except Exception:
+        return 0, 0
+
+
+def _get_frontmost_pid() -> int:
+    """获取当前前台应用的 PID。"""
+    ak = _appkit()
+    if ak is None:
+        return 0
+    try:
+        ws_cls = getattr(ak, "NSWorkspace", None)
+        if ws_cls is None:
+            return 0
+        ws = ws_cls.sharedWorkspace()
+        app = ws.frontmostApplication() if ws is not None else None
+        if app is None:
+            return 0
+        return int(app.processIdentifier())
+    except Exception:
+        return 0
+
+
+def list_top_windows_macos(include_minimized: bool = False) -> list[WindowInfo]:
+    """枚举当前 macOS 顶层窗口（使用 kCGWindowNumber 作为 hwnd）。"""
+    q = _quartz()
+    if q is None:
+        return []
+
+    copy_fn = getattr(q, "CGWindowListCopyWindowInfo", None)
+    if not callable(copy_fn):
+        return []
+
+    opt_onscreen = _qconst(q, "kCGWindowListOptionOnScreenOnly", 1)
+    opt_all = _qconst(q, "kCGWindowListOptionAll", 0)
+    opt_excl_desktop = _qconst(q, "kCGWindowListExcludeDesktopElements", 16)
+    null_wid = _qconst(q, "kCGNullWindowID", 0)
+
+    options = (opt_all if include_minimized else opt_onscreen) | opt_excl_desktop
+    try:
+        raw_list = copy_fn(options, null_wid)
+    except Exception:
+        return []
+    if not raw_list:
+        return []
+
+    k_num = _qconst(q, "kCGWindowNumber", "kCGWindowNumber")
+    k_pid = _qconst(q, "kCGWindowOwnerPID", "kCGWindowOwnerPID")
+    k_owner = _qconst(q, "kCGWindowOwnerName", "kCGWindowOwnerName")
+    k_name = _qconst(q, "kCGWindowName", "kCGWindowName")
+    k_bounds = _qconst(q, "kCGWindowBounds", "kCGWindowBounds")
+    k_layer = _qconst(q, "kCGWindowLayer", "kCGWindowLayer")
+    k_onscreen = _qconst(q, "kCGWindowIsOnscreen", "kCGWindowIsOnscreen")
+
+    fg_pid = _get_frontmost_pid()
+    fg_assigned = False
+    uid_cache: dict[int, bool] = {}
+    results: list[WindowInfo] = []
+
+    for entry in raw_list:
+        if not isinstance(entry, dict):
+            continue
+        hwnd = int(entry.get(k_num, 0) or 0)
+        pid = int(entry.get(k_pid, 0) or 0)
+        if hwnd <= 0 or pid <= 0:
+            continue
+
+        owner_raw = str(entry.get(k_owner, "") or "")
+        proc = _normalize_macos_process_name(owner_raw)
+        title = str(entry.get(k_name, "") or "")
+        layer = int(entry.get(k_layer, 0) or 0)
+
+        # 仅保留常规应用窗口 (layer == 0) 与系统鉴权窗口
+        if layer != 0 and proc not in _ELEVATED_PROCESS_NAMES:
+            continue
+
+        is_onscreen = bool(entry.get(k_onscreen, True))
+        is_minimized = not is_onscreen
+        if not include_minimized and is_minimized:
+            continue
+
+        x, y, w, h = _extract_rect_coords(entry.get(k_bounds))
+        if w <= 0 or h <= 0:
+            continue
+
+        if pid not in uid_cache:
+            uid_cache[pid] = (proc in _ELEVATED_PROCESS_NAMES) or _is_pid_root(pid)
+        is_elevated = uid_cache[pid]
+
+        is_fg = False
+        if fg_pid > 0 and pid == fg_pid and not fg_assigned and not is_minimized:
+            is_fg = True
+            fg_assigned = True
+
+        results.append(
+            WindowInfo(
+                hwnd=hwnd,
+                pid=pid,
+                process=proc,
+                title=title,
+                rect=Rect(x, y, x + w, y + h),
+                is_foreground=is_fg,
+                is_minimized=is_minimized,
+                is_elevated=is_elevated,
+            )
+        )
+    return results
+
+
+def get_foreground_window_info_macos() -> WindowInfo | None:
+    """获取当前前台窗口元数据。"""
+    wins = list_top_windows_macos(include_minimized=False)
+    for w in wins:
+        if w.is_foreground:
+            return w
+    fg_pid = _get_frontmost_pid()
+    if fg_pid > 0:
+        for w in wins:
+            if w.pid == fg_pid:
+                return w
+    return None
+
+
+def get_window_info_macos(hwnd: int) -> WindowInfo | None:
+    """根据 kCGWindowNumber 获取窗口元数据。"""
+    if not isinstance(hwnd, int) or hwnd <= 0:
+        return None
+    for w in list_top_windows_macos(include_minimized=True):
+        if w.hwnd == hwnd:
+            return w
+    return None
+
+
+def get_window_at_point_macos(x: int, y: int) -> WindowInfo | None:
+    """按全局逻辑点坐标从前到后命中顶层可见窗口。"""
+    ix, iy = int(x), int(y)
+    for w in list_top_windows_macos(include_minimized=False):
+        r = w.rect
+        if r.left <= ix < r.right and r.top <= iy < r.bottom:
+            return w
+    return None
+
+
+def capture_window_quartz(hwnd: int) -> Image.Image | None:
+    """使用 CGWindowListCreateImage 抓取无遮挡后台单窗口图像并转为 PIL RGB Image。"""
+    if not isinstance(hwnd, int) or hwnd <= 0:
+        return None
+    q = _quartz()
+    if q is None:
+        return None
+
+    create_img = getattr(q, "CGWindowListCreateImage", None)
+    if not callable(create_img):
+        return None
+
+    cg_rect_null = _qconst(q, "CGRectNull", ((0, 0), (0, 0)))
+    opt_incl = _qconst(q, "kCGWindowListOptionIncludingWindow", 8)
+    img_opt = _qconst(q, "kCGWindowImageBoundsIgnoreFraming", 1)
+
+    try:
+        cg_img = create_img(cg_rect_null, opt_incl, int(hwnd), img_opt)
+    except Exception:
+        return None
+    if cg_img is None:
+        return None
+
+    try:
+        width = int(q.CGImageGetWidth(cg_img))
+        height = int(q.CGImageGetHeight(cg_img))
+        if width <= 0 or height <= 0:
+            return None
+        bytes_per_row = int(q.CGImageGetBytesPerRow(cg_img))
+        provider = q.CGImageGetDataProvider(cg_img)
+        if provider is None:
+            return None
+        data = q.CGDataProviderCopyData(provider)
+        if data is None:
+            return None
+        raw_bytes = bytes(data)
+        rgba = Image.frombuffer("RGBA", (width, height), raw_bytes, "raw", "BGRA", bytes_per_row, 1)
+        return rgba.convert("RGB")
+    except Exception:
+        return None
+
+
+def _check_failsafe(failsafe: Any, action_name: str) -> None:
+    if failsafe is not None and callable(getattr(failsafe, "is_tripped", None)) and failsafe.is_tripped():
+        raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
+
+
+def _sleep_with_failsafe(duration_sec: float, failsafe: Any, action_name: str) -> None:
+    if duration_sec <= 0.0:
+        _check_failsafe(failsafe, action_name)
+        return
+    if failsafe is None:
+        time.sleep(duration_sec)
+        return
+    sleep_fn = getattr(failsafe, "sleep_unless_tripped", None)
+    if callable(sleep_fn):
+        if not sleep_fn(duration_sec):
+            raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
+        return
+    deadline = time.monotonic() + duration_sec
+    while True:
+        _check_failsafe(failsafe, action_name)
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            return
+        time.sleep(min(0.025, left))
+
+
+def _post_mouse_event(q: Any, event_type: Any, x: int, y: int, button: Any, click_state: int = 1) -> None:
+    ev = q.CGEventCreateMouseEvent(None, event_type, (float(x), float(y)), button)
+    if ev is None:
+        return
+    if click_state > 1:
+        set_field = getattr(q, "CGEventSetIntegerValueField", None)
+        field_id = _qconst(q, "kCGMouseEventClickState", 1)
+        if callable(set_field):
+            set_field(ev, field_id, int(click_state))
+    q.CGEventPost(_qconst(q, "kCGHIDEventTap", 0), ev)
+
+
+def _mouse_constants(q: Any, button: str) -> tuple[Any, Any, Any, Any]:
+    btn = (button or "left").strip().lower()
+    if btn == "right":
+        return (
+            _qconst(q, "kCGMouseButtonRight", 1),
+            _qconst(q, "kCGEventRightMouseDown", 3),
+            _qconst(q, "kCGEventRightMouseUp", 4),
+            _qconst(q, "kCGEventRightMouseDragged", 7),
+        )
+    if btn == "middle":
+        return (
+            _qconst(q, "kCGMouseButtonCenter", 2),
+            _qconst(q, "kCGEventOtherMouseDown", 25),
+            _qconst(q, "kCGEventOtherMouseUp", 26),
+            _qconst(q, "kCGEventOtherMouseDragged", 27),
+        )
+    return (
+        _qconst(q, "kCGMouseButtonLeft", 0),
+        _qconst(q, "kCGEventLeftMouseDown", 1),
+        _qconst(q, "kCGEventLeftMouseUp", 2),
+        _qconst(q, "kCGEventLeftMouseDragged", 6),
+    )
+
+
+def move_physical_macos(x: int, y: int) -> None:
+    """移动鼠标到全局逻辑点坐标。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 move_physical_macos。")
+    _post_mouse_event(
+        q,
+        _qconst(q, "kCGEventMouseMoved", 5),
+        int(x),
+        int(y),
+        _qconst(q, "kCGMouseButtonLeft", 0),
+    )
+
+
+def click_physical_macos(x: int, y: int, button: str = "left", double: bool = False) -> None:
+    """在指定全局逻辑点坐标执行单击或双击。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 click_physical_macos。")
+    cg_btn, ev_down, ev_up, _ = _mouse_constants(q, button)
+    _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(x), int(y), cg_btn)
+    _post_mouse_event(q, ev_down, int(x), int(y), cg_btn, click_state=1)
+    _post_mouse_event(q, ev_up, int(x), int(y), cg_btn, click_state=1)
+    if double:
+        time.sleep(0.015)
+        _post_mouse_event(q, ev_down, int(x), int(y), cg_btn, click_state=2)
+        _post_mouse_event(q, ev_up, int(x), int(y), cg_btn, click_state=2)
+
+
+def drag_physical_macos(
+    sx: int,
+    sy: int,
+    ex: int,
+    ey: int,
+    button: str = "left",
+    duration_ms: int = 220,
+    failsafe: Any = None,
+) -> None:
+    """从起点平滑拖拽到终点（支持 Failsafe 急停中止并释放鼠标）。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 drag_physical_macos。")
+    cg_btn, ev_down, ev_up, ev_drag = _mouse_constants(q, button)
+    n_steps = 10
+    step_delay = max(0.002, (max(40, int(duration_ms)) / 1000.0) / n_steps)
+
+    _check_failsafe(failsafe, "drag")
+    _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(sx), int(sy), cg_btn)
+    _sleep_with_failsafe(0.005, failsafe, "drag")
+    _check_failsafe(failsafe, "drag")
+    _post_mouse_event(q, ev_down, int(sx), int(sy), cg_btn)
+    try:
+        for i in range(1, n_steps + 1):
+            _check_failsafe(failsafe, "drag")
+            ix = round(sx + (ex - sx) * (i / n_steps))
+            iy = round(sy + (ey - sy) * (i / n_steps))
+            _post_mouse_event(q, ev_drag, ix, iy, cg_btn)
+            _sleep_with_failsafe(step_delay, failsafe, "drag")
+    finally:
+        _post_mouse_event(q, ev_up, int(ex), int(ey), cg_btn)
+
+
+def long_press_physical_macos(
+    x: int,
+    y: int,
+    duration_ms: int = 650,
+    failsafe: Any = None,
+) -> None:
+    """在指定坐标执行长按。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 long_press_physical_macos。")
+    ms = max(150, min(5000, int(duration_ms)))
+    cg_btn, ev_down, ev_up, _ = _mouse_constants(q, "left")
+
+    _check_failsafe(failsafe, "long_press")
+    _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(x), int(y), cg_btn)
+    _sleep_with_failsafe(0.015, failsafe, "long_press")
+    _check_failsafe(failsafe, "long_press")
+    _post_mouse_event(q, ev_down, int(x), int(y), cg_btn)
+    try:
+        _sleep_with_failsafe(ms / 1000.0, failsafe, "long_press")
+    finally:
+        _post_mouse_event(q, ev_up, int(x), int(y), cg_btn)
+
+
+def swipe_physical_macos(
+    sx: int,
+    sy: int,
+    ex: int,
+    ey: int,
+    duration_ms: int = 280,
+    failsafe: Any = None,
+) -> None:
+    """执行平滑缓动滑屏手势。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 swipe_physical_macos。")
+    ms = max(80, min(3000, int(duration_ms)))
+    n_steps = 16
+    step_delay = (ms / 1000.0) / n_steps
+    cg_btn, ev_down, ev_up, ev_drag = _mouse_constants(q, "left")
+
+    _check_failsafe(failsafe, "swipe")
+    _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(sx), int(sy), cg_btn)
+    _sleep_with_failsafe(0.015, failsafe, "swipe")
+    _check_failsafe(failsafe, "swipe")
+    _post_mouse_event(q, ev_down, int(sx), int(sy), cg_btn)
+    try:
+        for i in range(1, n_steps + 1):
+            _check_failsafe(failsafe, "swipe")
+            t = i / n_steps
+            ease = 3.0 * t * t - 2.0 * t * t * t
+            ix = round(sx + (ex - sx) * ease)
+            iy = round(sy + (ey - sy) * ease)
+            _post_mouse_event(q, ev_drag, ix, iy, cg_btn)
+            _sleep_with_failsafe(step_delay, failsafe, "swipe")
+    finally:
+        _post_mouse_event(q, ev_up, int(ex), int(ey), cg_btn)
+
+
+def scroll_physical_macos(x: int, y: int, dy: int = 0, dx: int = 0) -> None:
+    """在指定坐标执行垂直/水平滚轮滚动。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 scroll_physical_macos。")
+    move_physical_macos(x, y)
+    if dy == 0 and dx == 0:
+        return
+    unit = _qconst(q, "kCGScrollEventUnitLine", 1)
+    ev = q.CGEventCreateScrollWheelEvent(None, unit, 2, int(dy), int(dx))
+    if ev is not None:
+        q.CGEventPost(_qconst(q, "kCGHIDEventTap", 0), ev)
+
+
+def _resolve_macos_keycode(key_name: str) -> int:
+    k = (key_name or "").strip().lower()
+    if k in _MACOS_KEYCODES:
+        return _MACOS_KEYCODES[k]
+    raise ValueError(f"未知 macOS 按键名称: {key_name!r}")
+
+
+def send_hotkey_macos(keys: list[str]) -> None:
+    """按顺序按下并逆序释放 macOS 组合键（支持 cmd/ctrl/alt/shift 修饰掩码）。"""
+    q = _quartz()
+    if q is None:
+        raise RuntimeError("Quartz 不可用，无法执行 send_hotkey_macos。")
+
+    cleaned = [(k or "").strip().lower() for k in keys if (k or "").strip()]
+    if not cleaned:
+        return
+
+    flags = 0
+    keycodes: list[int] = []
+    for k in cleaned:
+        if k in _MODIFIER_FLAG_ATTRS:
+            attr_name, default_mask = _MODIFIER_FLAG_ATTRS[k]
+            flags |= int(_qconst(q, attr_name, default_mask))
+        kc = _resolve_macos_keycode(k)
+        if kc not in keycodes:
+            keycodes.append(kc)
+
+    tap = _qconst(q, "kCGHIDEventTap", 0)
+    set_flags = getattr(q, "CGEventSetFlags", None)
+
+    for kc in keycodes:
+        ev = q.CGEventCreateKeyboardEvent(None, kc, True)
+        if ev is not None:
+            if flags and callable(set_flags):
+                set_flags(ev, flags)
+            q.CGEventPost(tap, ev)
+
+    time.sleep(0.005)
+
+    for kc in reversed(keycodes):
+        ev = q.CGEventCreateKeyboardEvent(None, kc, False)
+        if ev is not None:
+            if flags and callable(set_flags):
+                set_flags(ev, flags)
+            q.CGEventPost(tap, ev)
+
+
+def _send_unicode_text_macos(text: str) -> bool:
+    """通过 CGEventKeyboardSetUnicodeString 分块直接注入 Unicode 文本。"""
+    if not text:
+        return True
+    q = _quartz()
+    if q is None:
+        return False
+    set_unicode = getattr(q, "CGEventKeyboardSetUnicodeString", None)
+    create_kb = getattr(q, "CGEventCreateKeyboardEvent", None)
+    post_ev = getattr(q, "CGEventPost", None)
+    if not (callable(set_unicode) and callable(create_kb) and callable(post_ev)):
+        return False
+
+    tap = _qconst(q, "kCGHIDEventTap", 0)
+    chunk_size = 20
+    for i in range(0, len(text), chunk_size):
+        chunk = text[i : i + chunk_size]
+        utf16_len = len(chunk.encode("utf-16-le")) // 2
+        ev_down = create_kb(None, 0, True)
+        if ev_down is None:
+            return False
+        set_unicode(ev_down, utf16_len, chunk)
+        post_ev(tap, ev_down)
+
+        ev_up = create_kb(None, 0, False)
+        if ev_up is not None:
+            set_unicode(ev_up, utf16_len, chunk)
+            post_ev(tap, ev_up)
+    return True
+
+
+def _get_clipboard_text_macos() -> str | None:
+    ak = _appkit()
+    if ak is not None:
+        try:
+            pb_cls = getattr(ak, "NSPasteboard", None)
+            pb_type = getattr(ak, "NSPasteboardTypeString", "public.utf8-plain-text")
+            if pb_cls is not None:
+                pb = pb_cls.generalPasteboard()
+                val = pb.stringForType_(pb_type)
+                return str(val) if val is not None else None
+        except Exception:
+            pass
+    try:
+        return subprocess.check_output(["pbpaste"], stderr=subprocess.DEVNULL, timeout=1.0, text=True)
+    except Exception:
+        return None
+
+
+def _set_clipboard_text_macos(text: str) -> bool:
+    ak = _appkit()
+    if ak is not None:
+        try:
+            pb_cls = getattr(ak, "NSPasteboard", None)
+            pb_type = getattr(ak, "NSPasteboardTypeString", "public.utf8-plain-text")
+            if pb_cls is not None:
+                pb = pb_cls.generalPasteboard()
+                pb.clearContents()
+                return bool(pb.setString_forType_(text, pb_type))
+        except Exception:
+            pass
+    try:
+        subprocess.run(["pbcopy"], input=text, text=True, check=True, timeout=1.0)
+        return True
+    except Exception:
+        return False
+
+
+def _paste_text_with_restore_macos(text: str) -> bool:
+    """备份剪贴板、写入目标文本、发送 Cmd+V 并恢复原剪贴板。"""
+    with _CLIPBOARD_LOCK:
+        backup = _get_clipboard_text_macos()
+        if not _set_clipboard_text_macos(text):
+            return False
+        try:
+            send_hotkey_macos(["cmd", "v"])
+            time.sleep(0.1)
+            return True
+        finally:
+            if backup is not None:
+                _set_clipboard_text_macos(backup)
+            else:
+                _set_clipboard_text_macos("")
+
+
+def type_text_macos(
+    text: str,
+    method: str = "auto",
+    ref_node: Any = None,
+    target_hwnd: int | None = None,
+    clear_before_typing: bool = False,
+) -> str:
+    """macOS 三段式回退输入：AXValue -> CGEventKeyboardSetUnicodeString -> 剪贴板 Cmd+V 粘贴。"""
+    from agyuse import macos_ax
+
+    m = (method or "auto").strip().lower()
+    if m in ("ax", "uia"):
+        if macos_ax.try_ax_set_value(
+            text=text,
+            ref_node=ref_node,
+            target_hwnd=target_hwnd,
+            clear_before_typing=clear_before_typing,
+        ):
+            return "ax"
+        raise RuntimeError("AXValue 注入不可用或被防覆盖策略拒绝。")
+
+    if m == "unicode":
+        if _send_unicode_text_macos(text):
+            return "unicode"
+        raise RuntimeError("CGEventKeyboardSetUnicodeString 文本注入失败。")
+
+    if m == "paste":
+        if _paste_text_with_restore_macos(text):
+            return "paste"
+        raise RuntimeError("macOS 剪贴板粘贴输入失败。")
+
+    # auto 模式三段式回退
+    if ref_node is not None and "\n" not in text and len(text) <= 200:
+        if clear_before_typing or not getattr(ref_node, "value", ""):
+            if macos_ax.try_ax_set_value(
+                text=text,
+                ref_node=ref_node,
+                target_hwnd=target_hwnd,
+                clear_before_typing=clear_before_typing,
+            ):
+                return "ax"
+
+    if len(text) <= 300:
+        if _send_unicode_text_macos(text):
+            return "unicode"
+
+    if _paste_text_with_restore_macos(text):
+        return "paste"
+
+    if _send_unicode_text_macos(text):
+        return "unicode"
+
+    raise RuntimeError("macOS 文本输入所有通道均失败。")
+
+
+def focus_window_macos(hwnd: int) -> bool:
+    """激活目标进程并将指定窗口置顶（NSRunningApplication + AX kAXRaiseAction）。"""
+    win = get_window_info_macos(hwnd)
+    if win is None:
+        return False
+
+    activated = False
+    ak = _appkit()
+    if ak is not None:
+        try:
+            running_cls = getattr(ak, "NSRunningApplication", None)
+            if running_cls is not None:
+                app = running_cls.runningApplicationWithProcessIdentifier_(win.pid)
+                if app is not None:
+                    flag = getattr(ak, "NSApplicationActivateIgnoringOtherApps", 1 << 1)
+                    activated = bool(app.activateWithOptions_(flag))
+        except Exception:
+            activated = False
+
+    from agyuse import macos_ax
+
+    raised = macos_ax.raise_ax_window(win.pid, hwnd, target_rect=win.rect)
+    return bool(activated or raised)
+
+
+def release_all_inputs_macos() -> None:
+    """释放常见修饰键与鼠标按键，防止 Failsafe 急停时按键卡死。"""
+    q = _quartz()
+    if q is None:
+        return
+    tap = _qconst(q, "kCGHIDEventTap", 0)
+    for kc in (0x37, 0x36, 0x38, 0x3C, 0x3A, 0x3D, 0x3B, 0x3E):
+        try:
+            ev = q.CGEventCreateKeyboardEvent(None, kc, False)
+            if ev is not None:
+                q.CGEventPost(tap, ev)
+        except Exception:
+            pass
+    cx, cy = get_cursor_pos_macos()
+    for btn in ("left", "right", "middle"):
+        try:
+            cg_btn, _, ev_up, _ = _mouse_constants(q, btn)
+            _post_mouse_event(q, ev_up, cx, cy, cg_btn)
+        except Exception:
+            pass
+
+
+def is_hotkey_pressed_macos(vk_or_name: str) -> bool:
+    """轮询物理按键是否处于按下状态（供 Failsafe 监控 Esc 等急停热键）。"""
+    q = _quartz()
+    if q is None:
+        return False
+    key_state_fn = getattr(q, "CGEventSourceKeyState", None)
+    if not callable(key_state_fn):
+        return False
+
+    try:
+        if isinstance(vk_or_name, int):
+            kc = vk_or_name
+        else:
+            raw = str(vk_or_name).strip().lower()
+            kc = int(raw, 0) if raw.isdigit() or raw.startswith("0x") else _resolve_macos_keycode(raw)
+        state_id = _qconst(q, "kCGEventSourceStateHIDSystemState", 1)
+        return bool(key_state_fn(state_id, kc))
+    except Exception:
+        return False

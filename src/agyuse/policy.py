@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import re
+import sys
 import threading
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -60,11 +61,16 @@ _HOTKEY_ALIASES: dict[str, str] = {
 }
 _MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
 
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+if sys.platform == "win32":
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+else:
+    WNDENUMPROC = None
 
 
 def _configure_win32_prototypes() -> None:
     """配置本模块调用的 Win32 ctypes 原型，避免 64 位句柄截断。"""
+    if sys.platform != "win32":
+        return
     try:
         kernel32 = ctypes.windll.kernel32
         advapi32 = ctypes.windll.advapi32
@@ -196,7 +202,7 @@ class WindowInfo:
 
 def get_process_name_by_pid(pid: int) -> str:
     """根据 PID 查询可执行文件名（小写，例如 notepad.exe）。"""
-    if pid <= 0:
+    if sys.platform != "win32" or pid <= 0:
         return ""
     kernel32 = ctypes.windll.kernel32
     hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
@@ -213,7 +219,9 @@ def get_process_name_by_pid(pid: int) -> str:
 
 
 def is_process_elevated(pid: int | None = None) -> bool:
-    """检测目标进程（默认当前进程）是否以管理员 UAC 提权运行。"""
+    """检测目标进程（默认当前进程）是否以管理员 UAC 提权运行（非 Windows 平台返回 False）。"""
+    if sys.platform != "win32":
+        return False
     kernel32 = ctypes.windll.kernel32
     advapi32 = ctypes.windll.advapi32
     if pid is None:
@@ -251,7 +259,25 @@ def is_process_elevated(pid: int | None = None) -> bool:
 
 
 def is_default_input_desktop() -> tuple[bool, str]:
-    """检测当前活动输入桌面是否为普通用户桌面（排除锁屏 Winlogon / 屏保）。"""
+    """检测当前活动输入桌面是否为普通用户桌面，或在 macOS 下检查辅助功能权限。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            perms = macos_quartz.check_macos_permissions()
+            if not isinstance(perms, dict) or not perms.get("accessibility", False):
+                return (
+                    False,
+                    "macOS 辅助功能 (Accessibility) 权限未开启，请在系统设置 -> 隐私与安全性中授权",
+                )
+            return True, "macOS"
+        except ImportError:
+            return (
+                False,
+                "macOS 辅助功能 (Accessibility) 权限未开启，请在系统设置 -> 隐私与安全性中授权",
+            )
+    if sys.platform != "win32":
+        return False, "unsupported_platform"
     user32 = ctypes.windll.user32
     hdesk = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
     if not hdesk:
@@ -270,7 +296,19 @@ def is_default_input_desktop() -> tuple[bool, str]:
 
 
 def get_window_info(hwnd: int, fg_hwnd: int | None = None) -> WindowInfo | None:
-    """获取指定 HWND 的窗口元数据。"""
+    """获取指定 HWND / CGWindowID 的窗口元数据。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            try:
+                return macos_quartz.get_window_info_macos(hwnd, fg_hwnd=fg_hwnd)
+            except TypeError:
+                return macos_quartz.get_window_info_macos(hwnd)
+        except ImportError:
+            return None
+    if sys.platform != "win32":
+        return None
     enable_dpi_awareness()
     if not hwnd:
         return None
@@ -307,6 +345,15 @@ def get_window_info(hwnd: int, fg_hwnd: int | None = None) -> WindowInfo | None:
 
 def get_foreground_window_info() -> WindowInfo | None:
     """获取当前系统前台窗口元数据。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.get_foreground_window_info_macos()
+        except ImportError:
+            return None
+    if sys.platform != "win32":
+        return None
     enable_dpi_awareness()
     fg = int(ctypes.windll.user32.GetForegroundWindow())
     return get_window_info(fg, fg_hwnd=fg)
@@ -314,6 +361,15 @@ def get_foreground_window_info() -> WindowInfo | None:
 
 def get_window_at_point(px: int, py: int) -> WindowInfo | None:
     """根据物理坐标获取实际命中的顶层窗口（防透明/遮挡穿窗误操作）。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.get_window_at_point_macos(int(px), int(py))
+        except ImportError:
+            return None
+    if sys.platform != "win32":
+        return None
     enable_dpi_awareness()
     user32 = ctypes.windll.user32
     pt = POINT(int(px), int(py))
@@ -329,6 +385,18 @@ def list_top_windows(
     process_filter: str | None = None,
 ) -> list[WindowInfo]:
     """枚举当前所有可见顶层应用窗口。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return macos_quartz.list_top_windows_macos(
+                include_minimized=include_minimized,
+                process_filter=process_filter,
+            )
+        except ImportError:
+            return []
+    if sys.platform != "win32":
+        return []
     enable_dpi_awareness()
     user32 = ctypes.windll.user32
     fg_hwnd = int(user32.GetForegroundWindow())
@@ -360,6 +428,15 @@ def list_top_windows(
 
 def focus_window_by_hwnd(hwnd: int) -> bool:
     """将指定窗口恢复并激活到前台。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            return bool(macos_quartz.focus_window_macos(hwnd))
+        except ImportError:
+            return False
+    if sys.platform != "win32":
+        return False
     user32 = ctypes.windll.user32
     if not user32.IsWindow(hwnd):
         return False

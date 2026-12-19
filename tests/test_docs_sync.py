@@ -113,5 +113,17 @@ def test_ci_workflow_covers_windows_and_linux() -> None:
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "windows-latest" in ci_text
     assert "ubuntu-latest" in ci_text
+    assert "macos-latest" in ci_text
     assert "ruff check" in ci_text
     assert "tests/test_docs_sync.py" in ci_text
+
+
+@pytest.mark.contract
+def test_docs_include_macos_install_and_stack() -> None:
+    for rel_path in ("README.md", "README_EN.md"):
+        text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert "./install.sh" in text, f"{rel_path} 缺少 macOS ./install.sh 安装说明"
+        assert "Quartz CGWindow" in text, f"{rel_path} 缺少 macOS Quartz CGWindow 技术栈说明"
+        assert "AXUIElement" in text, f"{rel_path} 缺少 macOS AXUIElement 技术栈说明"
+        assert "CGEvent" in text, f"{rel_path} 缺少 macOS CGEvent 技术栈说明"
+        assert "norm_1000" in text, f"{rel_path} 缺少 norm_1000 坐标系说明"

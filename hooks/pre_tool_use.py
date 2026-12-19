@@ -18,8 +18,9 @@ AGYUSE_TOOLS = {
 }
 READONLY_TOOLS = {"computer_observe", "computer_windows"}
 
-HARD_BLOCK_PROCESSES = {"consent.exe", "logonui.exe"}
+HARD_BLOCK_PROCESSES = {"consent.exe", "logonui.exe", "securityagent", "coreautha"}
 DEFAULT_ALLOWLIST = {
+    # Windows 常用应用
     "notepad.exe",
     "calc.exe",
     "mspaint.exe",
@@ -30,8 +31,19 @@ DEFAULT_ALLOWLIST = {
     "winword.exe",
     "excel.exe",
     "powerpnt.exe",
+    # macOS 常用应用
+    "textedit",
+    "calculator",
+    "preview",
+    "finder",
+    "notes",
+    "safari",
+    "google chrome",
+    "firefox",
+    "microsoft edge",
 }
 DEFAULT_CONFIRM_REQUIRED = {
+    # Windows 需确认应用
     "pwsh.exe",
     "powershell.exe",
     "cmd.exe",
@@ -45,8 +57,17 @@ DEFAULT_CONFIRM_REQUIRED = {
     "mmc.exe",
     "control.exe",
     "systemsettings.exe",
+    # macOS 需确认应用
+    "terminal",
+    "iterm2",
+    "code",
+    "cursor",
+    "system settings",
+    "system preferences",
+    "activity monitor",
+    "keychain access",
 }
-DEFAULT_HOST_PROCESSES = {"antigravity.exe"}
+DEFAULT_HOST_PROCESSES = {"antigravity.exe", "antigravity"}
 DEFAULT_CONFIRM_TITLE_KEYWORDS = [
     "支付",
     "收银台",
@@ -78,11 +99,13 @@ _HOTKEY_ALIASES: dict[str, str] = {
     "rwin": "win",
     "meta": "win",
     "super": "win",
+    "command": "cmd",
+    "cmd": "cmd",
     "escape": "esc",
     "return": "enter",
     "delete": "del",
 }
-_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3, "cmd": 4}
 
 
 def _get_data_dir() -> Path:
@@ -103,11 +126,14 @@ def _load_policy() -> dict:
 
 
 def _normalize_process_name(name: str) -> str:
-    """归一化进程名为纯基名小写（兼容完整路径与正反斜杠）。"""
-    raw = (name or "").strip().replace("\\", "/")
+    """归一化进程名为纯基名小写（兼容完整路径、正反斜杠与 macOS .app 后缀）。"""
+    raw = (name or "").strip().replace("\\", "/").rstrip("/")
     if not raw:
         return ""
-    return raw.rsplit("/", 1)[-1].strip().lower()
+    base = raw.rsplit("/", 1)[-1].strip().lower()
+    if base.endswith(".app"):
+        base = base[:-4]
+    return base
 
 
 def _normalize_hotkey(keys: list[str] | str) -> str:
@@ -131,6 +157,16 @@ def _normalize_hotkey(keys: list[str] | str) -> str:
 
 def _get_foreground_window() -> tuple[str, str]:
     """获取当前前台窗口 (进程名小写, 窗口标题)，失败时返回空字符串。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            fg = macos_quartz.get_foreground_window_info_macos()
+            if fg is not None:
+                return _normalize_process_name(fg.process), fg.title or ""
+        except Exception:
+            pass
+        return "", ""
     if sys.platform != "win32":
         return "", ""
     try:
@@ -220,9 +256,9 @@ def _extract_step_hotkey(step: dict) -> str:
     """从单步动作字典提取并归一化隐式或显式热键签名。"""
     act = str(step.get("action") or "").strip().lower()
     if act == "go_back":
-        return _normalize_hotkey(["alt", "left"])
+        return _normalize_hotkey(["cmd", "["] if sys.platform == "darwin" else ["alt", "left"])
     if act == "go_forward":
-        return _normalize_hotkey(["alt", "right"])
+        return _normalize_hotkey(["cmd", "]"] if sys.platform == "darwin" else ["alt", "right"])
     if act in ("key", "hotkey"):
         keys = step.get("keys")
         if isinstance(keys, list) and keys:
