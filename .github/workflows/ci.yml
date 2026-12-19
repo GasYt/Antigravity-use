@@ -64,8 +64,17 @@ jobs:
       - name: Install dependencies
         run: uv sync --python 3.12 --extra dev
 
+      - name: Check macOS environment & PyObjC imports
+        run: |
+          sw_vers
+          /bin/bash --version | head -n 2
+          uv run --no-sync --python 3.12 python -c "import objc, AppKit, Quartz, ApplicationServices; print('PyObjC:', objc.__version__); print('AXIsProcessTrustedWithOptions:', hasattr(ApplicationServices, 'AXIsProcessTrustedWithOptions')); print('CGPreflightScreenCaptureAccess:', hasattr(Quartz, 'CGPreflightScreenCaptureAccess')); print('CGGetActiveDisplayList:', hasattr(Quartz, 'CGGetActiveDisplayList')); print('CGWindowListCopyWindowInfo:', hasattr(Quartz, 'CGWindowListCopyWindowInfo')); print('AXValueGetValue:', hasattr(ApplicationServices, 'AXValueGetValue'))"
+
+      - name: Check install.sh syntax with system /bin/bash (3.2)
+        run: /bin/bash -n install.sh
+
       - name: Lint with ruff
         run: uv run --no-sync --python 3.12 ruff check hooks tests
 
       - name: Run macOS unit and contract tests
-        run: uv run --no-sync --python 3.12 pytest -v tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py tests/test_macos_backend.py tests/test_macos_overlay_and_install.py tests/test_policy_and_failsafe.py
+        run: uv run --no-sync --python 3.12 pytest -v -rA tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py tests/test_macos_backend.py tests/test_macos_overlay_and_install.py tests/test_policy_and_failsafe.py tests/test_macos_smoke.py
