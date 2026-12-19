@@ -209,7 +209,7 @@ def test_hook_hotkey_normalization_and_host_focus_matching(monkeypatch, tmp_path
     (tmp_path / "policy.json").write_text(
         json.dumps(
             {
-                "confirm_hotkeys": ["Delete+Menu+Control", "LWin+Return", "escape", "Menu+Left", "Menu+Right"],
+                "confirm_hotkeys": ["Delete+Menu+Control", "LWin+Return", "escape", "Menu+Left", "Menu+Right", "cmd+[", "cmd+]"],
                 "confirm_mode": "balanced",
             }
         ),
@@ -256,7 +256,8 @@ def test_hook_hotkey_normalization_and_host_focus_matching(monkeypatch, tmp_path
         fg_title="Browser",
     )
     assert res_back["decision"] == "ask"
-    assert "alt+left" in res_back["reason"]
+    expected_back = "cmd+[" if sys.platform == "darwin" else "alt+left"
+    assert expected_back in res_back["reason"]
 
     # computer_batch: 包含 go_forward 与 text 回退热键
     res_batch_fwd = mod.evaluate(
@@ -270,7 +271,8 @@ def test_hook_hotkey_normalization_and_host_focus_matching(monkeypatch, tmp_path
         fg_title="Browser",
     )
     assert res_batch_fwd["decision"] == "ask"
-    assert "alt+right" in res_batch_fwd["reason"]
+    expected_fwd = "cmd+]" if sys.platform == "darwin" else "alt+right"
+    assert expected_fwd in res_batch_fwd["reason"]
 
     res_batch_text = mod.evaluate(
         {

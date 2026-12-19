@@ -178,13 +178,15 @@ def test_policy_confirm_title_hotkey_allow_validation_and_audit_rotation(monkeyp
 
 
 def test_failsafe_edge_detection_0x8001_and_virtual_screen_corner(monkeypatch, tmp_path):
+    import sys
     from types import SimpleNamespace
 
     fs = FailsafeMonitor(lock_path=tmp_path / "failsafe.lock")
 
     # 1. 0x8001 短按低位（0x0001）即可触发 Esc 检测
     fake_user32 = SimpleNamespace(GetAsyncKeyState=lambda vk: 0x0001 if vk == 0x1B else 0)
-    monkeypatch.setattr("ctypes.windll", SimpleNamespace(user32=fake_user32))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("ctypes.windll", SimpleNamespace(user32=fake_user32), raising=False)
     assert fs._is_hotkey_pressed("esc") is True
 
     # 2. 虚拟桌面外角检测：左侧有扩展屏 [-1920, 0, 2560, 1600] 时，主屏 (0,0) 不误触，虚拟外角 (-1920,0) 离开再进入触发
