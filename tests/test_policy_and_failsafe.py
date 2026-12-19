@@ -120,6 +120,7 @@ def test_plugin_json_valid_and_version_matches():
     import json
     import tomllib
     from pathlib import Path
+
     import agyuse
 
     repo_root = Path(__file__).resolve().parent.parent

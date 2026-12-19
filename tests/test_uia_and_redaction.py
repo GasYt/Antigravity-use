@@ -113,6 +113,7 @@ def test_uia_compact_line_and_size_reduction():
 
 def test_try_uia_set_value_root_hwnd_ownership_check(monkeypatch):
     from types import SimpleNamespace
+
     from agyuse import uia
 
     # 控件归属不同顶层窗口时拒绝写入
@@ -127,6 +128,7 @@ def test_try_uia_set_value_root_hwnd_ownership_check(monkeypatch):
 
 def test_capture_uia_tree_timeout_degradation(monkeypatch):
     import concurrent.futures
+
     from agyuse import uia
 
     class _SlowFuture:
@@ -171,6 +173,7 @@ def test_compute_uia_diff_semantic_key_matching():
 
 def test_observer_target_failure_no_primary_fallback_and_password_masking(monkeypatch, tmp_path):
     from PIL import Image
+
     from agyuse.failsafe import FailsafeMonitor
     from agyuse.observer import ObservationStore, Observer, _mask_password_regions
 

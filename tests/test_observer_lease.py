@@ -162,7 +162,9 @@ def test_observe_compact_reduces_payload_over_75_percent(monkeypatch, tmp_path):
 
 def test_crop_box_mapping_and_hd_cropped_capture(monkeypatch, tmp_path):
     import io
+
     from PIL import Image
+
     from agyuse.observer import _capture_jpeg, _resolve_crop_rect
 
     target_rect = Rect(100, 200, 1100, 1000)  # 1000x800

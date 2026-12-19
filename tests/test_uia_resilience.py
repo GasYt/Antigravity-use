@@ -37,6 +37,7 @@ def test_classify_uia_hresult_from_exception_text() -> None:
 @pytest.mark.unit
 def test_submit_uia_sta_timeout_cancels_future(monkeypatch: pytest.MonkeyPatch) -> None:
     import concurrent.futures
+
     from agyuse import uia
 
     cancelled = {"value": False}
@@ -69,6 +70,7 @@ def test_try_uia_set_value_guards_non_empty_value_without_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
+
     from agyuse import uia
     from agyuse.dpi import Rect
 

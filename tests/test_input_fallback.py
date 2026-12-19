@@ -109,8 +109,9 @@ def test_clipboard_has_non_text_data_detects_mixed_unicode_and_html_or_dib(monke
 
 
 def test_send_inputs_short_write_raises_runtime_error(monkeypatch):
-    import pytest
     from types import SimpleNamespace
+
+    import pytest
 
     fake_user32 = SimpleNamespace(SendInput=lambda n, arr, sz: 0)
     monkeypatch.setattr(input_win32.ctypes.windll, "user32", fake_user32)
@@ -230,6 +231,7 @@ def test_type_text_uia_respects_clear_before_typing(monkeypatch):
 def test_failsafe_sleep_unless_tripped(tmp_path):
     import threading
     import time
+
     from agyuse.failsafe import FailsafeMonitor
 
     fs = FailsafeMonitor(lock_path=tmp_path / "fs.lock")
@@ -249,7 +251,9 @@ def test_failsafe_sleep_unless_tripped(tmp_path):
 def test_long_press_drag_swipe_abort_on_failsafe_and_release_button(monkeypatch, tmp_path):
     import threading
     import time
+
     import pytest
+
     from agyuse.failsafe import FailsafeMonitor
 
     mouse_flags = []
@@ -315,6 +319,7 @@ def test_executor_wait_aborts_on_failsafe_and_serializes_actions(monkeypatch, tm
     import threading
     import time
     from types import SimpleNamespace
+
     from agyuse.executor import ActionExecutor, ActionRequest
     from agyuse.failsafe import FailsafeMonitor
     from agyuse.observer import ObservationStore
