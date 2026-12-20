@@ -1306,6 +1306,8 @@ class MacOSPiPOverlay:
         card_width: int = DEFAULT_PIP_WIDTH,
         card_height: int = DEFAULT_PIP_HEIGHT,
         exclude_from_capture: bool = True,
+        _backend: Any = None,
+        _in_helper: bool = False,
     ) -> None:
         if corner not in _VALID_CORNERS:
             raise ValueError(f"Unsupported corner: {corner!r}")
@@ -1317,6 +1319,9 @@ class MacOSPiPOverlay:
         self._card_width = max(120, int(card_width))
         self._card_height = max(90, int(card_height))
         self._exclude_from_capture = bool(exclude_from_capture)
+        self._backend = _backend
+        self._custom_backend = _backend is not None
+        self._in_helper = bool(_in_helper)
 
         self._lock = threading.RLock()
         self._process_name: str = ""
@@ -1331,6 +1336,13 @@ class MacOSPiPOverlay:
         self._capture_excluded: bool = False
         self._idle_timer: threading.Timer | None = None
         self._window: tuple[Any, Any] | None = None
+
+    def _resolve_backend(self) -> Any:
+        from .macos_overlay import _get_macos_backend
+
+        if self._custom_backend:
+            return self._backend
+        return _get_macos_backend()
 
     def is_visible(self) -> bool:
         with self._lock:
@@ -1370,7 +1382,13 @@ class MacOSPiPOverlay:
         work_rect: Rect | tuple[int, int, int, int] | None = None,
     ) -> None:
         del hwnd  # macOS 无 Win32 HWND 抓屏链路，直接渲染传入 frame 或占位
-        from .macos_overlay import _dispatch_main, _get_macos_backend
+        from .macos_overlay import (
+            _dispatch_main,
+            _encode_pil_png_b64,
+            _get_hud_helper_client,
+            _serialize_rect,
+            _should_use_macos_helper,
+        )
 
         resolved_rect: Rect | None = None
         if monitor is not None:
@@ -1411,13 +1429,63 @@ class MacOSPiPOverlay:
             self._visible = True
             self._arm_idle_timer_locked()
 
-        backend = _get_macos_backend()
+            snap_process = self._process_name
+            snap_status = self._action_status
+            snap_point = list(self._last_point_norm) if self._last_point_norm is not None else None
+            snap_idle = self._active_idle_timeout_sec
+            snap_rect = _serialize_rect(self._target_work_rect)
+
+        backend = self._resolve_backend()
         if backend is None:
+            if frame_copy is not None:
+                with self._lock:
+                    if self._frame is frame_copy:
+                        self._frame = None
+                try:
+                    frame_copy.close()
+                except Exception:
+                    pass
+            return
+        if _should_use_macos_helper(
+            custom_backend=self._custom_backend,
+            in_helper=self._in_helper,
+            backend=backend,
+        ):
+            with self._lock:
+                self._capture_excluded = bool(
+                    self._exclude_from_capture and hasattr(backend.appkit, "NSWindowSharingNone")
+                )
+            frame_b64 = _encode_pil_png_b64(frame_copy)
+            # Helper 进程已收到独立图像副本，及时释放主进程冗余缓存
+            if frame_copy is not None:
+                with self._lock:
+                    if self._frame is frame_copy:
+                        self._frame = None
+                try:
+                    frame_copy.close()
+                except Exception:
+                    pass
+            _get_hud_helper_client().send(
+                {
+                    "cmd": "pip_update",
+                    "process_name": snap_process,
+                    "action_status": snap_status,
+                    "last_point_norm": snap_point,
+                    "frame_b64": frame_b64,
+                    "idle_timeout_sec": snap_idle,
+                    "work_rect": snap_rect,
+                    "corner": self._corner,
+                    "margin": self._margin,
+                    "card_width": self._card_width,
+                    "card_height": self._card_height,
+                    "exclude_from_capture": self._exclude_from_capture,
+                }
+            )
             return
         _dispatch_main(backend, self._ui_sync_and_show, backend)
 
     def hide(self) -> None:
-        from .macos_overlay import _dispatch_main, _get_macos_backend
+        from .macos_overlay import _dispatch_main, _get_hud_helper_client, _should_use_macos_helper
 
         with self._lock:
             self._visible = False
@@ -1425,8 +1493,15 @@ class MacOSPiPOverlay:
             self._suspended_was_visible = False
             self._cancel_idle_timer_locked()
 
-        backend = _get_macos_backend()
+        backend = self._resolve_backend()
         if backend is None:
+            return
+        if _should_use_macos_helper(
+            custom_backend=self._custom_backend,
+            in_helper=self._in_helper,
+            backend=backend,
+        ):
+            _get_hud_helper_client().send_if_running({"cmd": "pip_hide"})
             return
         _dispatch_main(backend, self._ui_hide)
 
@@ -1434,7 +1509,7 @@ class MacOSPiPOverlay:
         self.hide()
 
     def suspend_for_capture(self, *, force: bool = False) -> None:
-        from .macos_overlay import _dispatch_main, _get_macos_backend
+        from .macos_overlay import _dispatch_main, _get_hud_helper_client, _should_use_macos_helper
 
         with self._lock:
             if (self._capture_excluded and not force) or not self._visible or self._suspended or self._closed:
@@ -1443,13 +1518,20 @@ class MacOSPiPOverlay:
             self._suspended_was_visible = True
             self._cancel_idle_timer_locked()
 
-        backend = _get_macos_backend()
+        backend = self._resolve_backend()
         if backend is None:
+            return
+        if _should_use_macos_helper(
+            custom_backend=self._custom_backend,
+            in_helper=self._in_helper,
+            backend=backend,
+        ):
+            _get_hud_helper_client().send_if_running({"cmd": "pip_suspend", "force": bool(force)})
             return
         _dispatch_main(backend, self._ui_hide)
 
     def resume_after_capture(self) -> None:
-        from .macos_overlay import _dispatch_main, _get_macos_backend
+        from .macos_overlay import _dispatch_main, _get_hud_helper_client, _should_use_macos_helper
 
         with self._lock:
             if not self._suspended:
@@ -1462,13 +1544,20 @@ class MacOSPiPOverlay:
 
         if not restore:
             return
-        backend = _get_macos_backend()
+        backend = self._resolve_backend()
         if backend is None:
+            return
+        if _should_use_macos_helper(
+            custom_backend=self._custom_backend,
+            in_helper=self._in_helper,
+            backend=backend,
+        ):
+            _get_hud_helper_client().send({"cmd": "pip_resume"})
             return
         _dispatch_main(backend, self._ui_sync_and_show, backend)
 
     def close(self) -> None:
-        from .macos_overlay import _dispatch_main, _get_macos_backend
+        from .macos_overlay import _dispatch_main, _get_hud_helper_client, _should_use_macos_helper
 
         with self._lock:
             self._visible = False
@@ -1484,10 +1573,17 @@ class MacOSPiPOverlay:
                     pass
                 self._frame = None
 
-        backend = _get_macos_backend()
+        backend = self._resolve_backend()
         if backend is None:
             with self._lock:
                 self._window = None
+            return
+        if _should_use_macos_helper(
+            custom_backend=self._custom_backend,
+            in_helper=self._in_helper,
+            backend=backend,
+        ):
+            _get_hud_helper_client().send_if_running({"cmd": "pip_close"})
             return
         _dispatch_main(backend, self._ui_close)
 
@@ -1498,8 +1594,11 @@ class MacOSPiPOverlay:
         self.close()
 
     def _ui_sync_and_show(self, backend: Any) -> None:
+        import inspect
+
         from .macos_overlay import (
             _create_transparent_nswindow,
+            _get_backing_scale,
             _pil_image_to_nsimage,
             _screen_height_for_flip,
             _to_cocoa_y,
@@ -1519,9 +1618,10 @@ class MacOSPiPOverlay:
             card_w = self._card_width
             card_h = self._card_height
 
-        work_rect, _backing_scale = _resolve_macos_work_rect(backend, explicit_rect)
+        work_rect, _ = _resolve_macos_work_rect(backend, explicit_rect)
+        backing_scale = _get_backing_scale(backend.appkit)
         screen_h = _screen_height_for_flip(backend.appkit, work_rect)
-        # macOS 窗口与 NSScreen.visibleFrame 均使用 logical points 坐标系，统一按 1.0 绘制避免 Retina 2x 膨胀
+        # macOS NSWindow 几何尺寸严格保持 1x logical points，避免 Retina 2x 膨胀
         logical_scale = 1.0
         x, y, w, h = compute_pip_bounds(
             work_rect,
@@ -1532,6 +1632,13 @@ class MacOSPiPOverlay:
             scale=logical_scale,
         )
 
+        supports_logical_size = False
+        try:
+            supports_logical_size = "logical_size" in inspect.signature(_pil_image_to_nsimage).parameters
+        except Exception:
+            supports_logical_size = False
+        render_scale = backing_scale if supports_logical_size else logical_scale
+
         try:
             card_img = build_pip_card_image(
                 frame,
@@ -1540,7 +1647,7 @@ class MacOSPiPOverlay:
                 last_point_norm=last_point_norm,
                 card_width=card_w,
                 card_height=card_h,
-                scale=logical_scale,
+                scale=render_scale,
             )
         finally:
             if frame is not None:
@@ -1549,7 +1656,10 @@ class MacOSPiPOverlay:
                 except Exception:
                     pass
 
-        ns_img = _pil_image_to_nsimage(backend.appkit, card_img)
+        if supports_logical_size:
+            ns_img = _pil_image_to_nsimage(backend.appkit, card_img, logical_size=(w, h))
+        else:
+            ns_img = _pil_image_to_nsimage(backend.appkit, card_img)
         try:
             card_img.close()
         except Exception:
@@ -1584,6 +1694,11 @@ class MacOSPiPOverlay:
         try:
             win.setFrame_display_(backend.appkit.NSMakeRect(float(x), float(cocoa_y), float(w), float(h)), False)
             img_view.setFrame_(backend.appkit.NSMakeRect(0.0, 0.0, float(w), float(h)))
+            if hasattr(img_view, "setImageScaling_"):
+                try:
+                    img_view.setImageScaling_(getattr(backend.appkit, "NSImageScaleProportionallyUpOrDown", 3))
+                except Exception:
+                    pass
             img_view.setImage_(ns_img)
             win.orderFrontRegardless()
         except Exception:

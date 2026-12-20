@@ -6,8 +6,8 @@
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-226%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 226 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.7.0-6366F1?style=flat-square" alt="Version v0.7.0" />
+    <img src="https://img.shields.io/badge/Tests-269%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 269 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.8.0-6366F1?style=flat-square" alt="Version v0.8.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -59,11 +59,11 @@
 
 | Dimension | Traditional Screenshot GUI Agents | AGYUse |
 | :--- | :--- | :--- |
-| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL + Incremental Diff (94%+ smaller) + WinEvent Hot Cache + Native Offline OCR Fallback (WinRT / Vision) + HD `crop_box`** |
-| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` / macOS `Quartz CGWindow` capture + focus-free control + bottom-right PiP live preview workbench** |
+| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL (with Chromium/Electron `WM_GETOBJECT` wake-up & macOS menu traversal) + Incremental Diff (94%+ smaller) + WinEvent / macOS Window-Stack Hot Cache + Warm-Pipe Offline OCR (WinRT ~12.5ms / Vision) + HD `crop_box`** |
+| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` (with GPU black/transparent frame fallback to `PW_DEFAULT`/`mss`) / macOS `ScreenCaptureKit` & `Quartz CGWindow` capture + focus-free control + bottom-right PiP live preview workbench** |
 | **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, plus **local dynamic semantic selectors** (`match_name`/`match_role`) for millisecond popup-menu combos |
 | **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → non-text-safe clipboard restore** |
-| **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor**; **Soft Yield** on physical mouse move (no deadlock) + **Single/Double `Esc` graded control** + `safety_decision` |
+| **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor** (dockless macOS GUI Helper + Retina 2x); **Soft Yield** on physical mouse move (no deadlock) + **Single/Double `Esc` graded control** + `safety_decision` |
 
 ---
 
@@ -116,13 +116,13 @@ flowchart LR
    - **Tier 1 (UIA `ValuePattern`)**: Only writes directly when `clear_before_typing=True` or the target control is currently empty, preventing accidental text overwrite;
    - **Tier 2 (`KEYEVENTF_UNICODE`)**: Dispatches hardware-level Unicode scan codes per character, bypassing IME candidate composition drops;
    - **Tier 3 (Clipboard Safe Fallback)**: Restores the user's original clipboard payload (including non-text formats) after multi-line or fallback paste.
-2. **Background Control & RTL Anti-Mirror Guard**:
-   - `background_click_uia` and background text assignment run on a resident single-thread **UIA STA Worker** with a strict `1.5s` timeout circuit breaker so hung apps never stall the MCP server;
-   - `PrintWindow` capture automatically detects `WS_EX_LAYOUTRTL` windows and falls back to screen capture to prevent mirrored coordinate offsets.
+2. **Background Control, GPU Frame Fallback & RTL Anti-Mirror Guard**:
+   - `background_click_uia` and background text assignment run on a resident single-thread **UIA STA Worker** with a strict `1.5s` timeout circuit breaker and automatic `WM_GETOBJECT` wake-up (60s cache) for lazy Chromium/Electron/WebView2 accessibility trees;
+   - `PrintWindow` capture automatically detects `WS_EX_LAYOUTRTL` windows as well as GPU-composited all-black/all-transparent bad frames, falling back through `PW_DEFAULT` → foreground `mss`; Windows WinRT OCR runs via a resident warm-pipe in-memory Worker (`~12.5ms` from the 2nd call, zero temp files).
 3. **High-DPI & Retina `norm_1000` Coordinate System**:
    - Process-wide `PER_MONITOR_AWARE_V2` on Windows and native **Retina `norm_1000`** logical/physical scaling on macOS normalize any single or mixed-DPI multi-monitor setup (`100%`, `150%`, `200%`) into `[0..1000]` coordinates, paired with `crop_box` for crisp local HD inspection.
-4. **macOS Native Backend Stack**:
-   - Uses `Quartz CGWindow` for window enumeration and background capture, `AXUIElement` for accessibility tree traversal and focus-free semantic actions, and `CGEvent` for high-precision pointer/keyboard & Unicode input injection.
+4. **macOS Native Backend & GUI Helper Stack**:
+   - Prefers `ScreenCaptureKit` (`SCScreenshotManager`) and `Quartz CGWindow` for window enumeration and background capture, uses `AXUIElement` for accessibility tree traversal (including `AXMenu`/`AXPopover`/`AXSheet` menu traversal and `_MacOSWindowStateDriver` hot cache invalidation) and focus-free semantic actions, and injects high-precision pointer/keyboard & Unicode input via `CGEvent`; HUD/annotations/PiP render in Retina 2x via a resident dockless GUI Helper (`macos_hud_helper.py`).
 
 </details>
 

@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v0.8.0] - 2026-12-20
+
+### 双平台真机深度优化：macOS Helper 渲染、ScreenCaptureKit/Menu 穿透与 Windows 热管道 OCR/Chromium/GPU 抓屏兜底
+- **macOS 常驻无 Dock 图标 GUI Helper 渲染子进程与 Retina `2x` 高清纹理（`macos_hud_helper.py`, `macos_overlay.py`, `pip_overlay.py`）**：
+  - 彻底解决 macOS MCP Stdio `asyncio` 事件循环下 `AppHelper.callAfter` 无法驱动 AppKit 窗口刷新与不渲染的问题，将极光柔雾 HUD、极光圈注（`annotate`）、虚拟小鼠标与画中画（PiP）预览托管至独立无 Dock 图标（`NSApplicationActivationPolicyProhibited`）常驻 GUI Helper 子进程；
+  - 升级 Retina `2x` 高清纹理渲染，消除高分屏下的字体与描边发虚。
+- **macOS 原生感知补齐与窗口栈热缓存驱动（`pyproject.toml`, `macos_backend.py`, `ocr.py`, `hot_state.py`）**：
+  - 在 `pyproject.toml` 的 `darwin` 依赖中补齐 `pyobjc-framework-Vision>=10.0`，修复 `./install.sh` 漏装 `Vision` 框架导致原生离线 OCR 空转的问题；
+  - 优先采用 `ScreenCaptureKit`（`SCScreenshotManager`）执行无感后台窗口截图（按需回退 `Quartz CGWindow`）；
+  - 增强应用级顶部菜单栏与右键菜单（`AXMenu` / `AXPopover` / `AXSheet`）动态选择器穿透能力，并引入 `_MacOSWindowStateDriver` 窗口栈实时脏缓存驱动，实现与 Windows `SetWinEventHook` 对等的低开销热缓存失效。
+- **Windows WinRT OCR 常驻热管道内存流 Worker（`ocr.py`）**：
+  - 将 Windows 原生 `Windows.Media.Ocr` 从每次冷启动隐藏 PowerShell + 磁盘临时图片重构为常驻热管道内存流 Worker（零磁盘临时文件、直接通过内存流解码），实测第 2 次起 OCR 耗时从 `~800ms` 降至 `~12.5ms`，空闲 `30s` 自动退出零常驻占用。
+- **Windows Chromium / Electron / WebView2 惰性无障碍树自动唤醒（`uia.py`）**：
+  - 针对 Chromium / Electron / WebView2 默认惰性关闭 UIA 树的问题，自动探测并发送 `WM_GETOBJECT` 唤醒无障碍树，配合 `60s` 进程/窗口级唤醒缓存避免重复发送消息开销。
+- **Windows GPU 硬件合成窗口 `PrintWindow` 坏帧极速检测与多级回退（`background_win32.py`）**：
+  - 针对 GPU 硬件加速/DirectComposition 合成窗口 `PrintWindow(PW_RENDERFULLCONTENT)` 偶发返回全黑或全透明坏帧的问题，加入极速坏帧像素抽样检测，命中后自动按 `PW_DEFAULT` → 前台 `mss` 多级回退，保障后台/自绘窗口观测可靠性。
+
 ## [v0.7.0] - 2026-12-20
 
 ### 零依赖原生感知提速、后台画中画工作台与原生 MCP App 控制台

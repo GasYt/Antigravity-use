@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
@@ -357,6 +358,158 @@ class _Win32EventHookDriver:
             del cb_ref
 
 
+class _MacOSWindowStateDriver:
+    """macOS (Darwin) 轻量窗口栈与弹出层热感知脏检测驱动（租约期按 120ms 间隔采样，到期自动休眠）。"""
+
+    def __init__(self, poll_interval_sec: float = 0.12) -> None:
+        self._poll_interval_sec = max(0.01, float(poll_interval_sec))
+        self._wake_event = threading.Event()
+
+    @staticmethod
+    def _get_quartz() -> Any | None:
+        try:
+            from agyuse import macos_quartz
+
+            q = macos_quartz._quartz()
+            if q is None or not callable(getattr(q, "CGWindowListCopyWindowInfo", None)):
+                return None
+            return q
+        except Exception:
+            return None
+
+    def is_available(self) -> bool:
+        """检查 Quartz 窗口信息采集接口是否可用。"""
+        return self._get_quartz() is not None
+
+    def wake(self) -> None:
+        """立即唤醒阻塞中的采样循环以便退出。"""
+        self._wake_event.set()
+
+    def _snapshot_windows(
+        self,
+    ) -> tuple[tuple[int, int] | None, dict[int, tuple[int, int]]] | None:
+        """读取可见顶层窗口轻量快照签名：返回 (最前窗口(pid, wid), {wid: (layer, 哈希)})。"""
+        q = self._get_quartz()
+        if q is None:
+            return None
+
+        try:
+            from agyuse import macos_quartz
+
+            copy_fn = getattr(q, "CGWindowListCopyWindowInfo", None)
+            if not callable(copy_fn):
+                return None
+            opt_onscreen = getattr(q, "kCGWindowListOptionOnScreenOnly", 1)
+            null_wid = getattr(q, "kCGNullWindowID", 0)
+            raw_list = copy_fn(opt_onscreen, null_wid)
+        except Exception:
+            return None
+
+        if raw_list is None:
+            return None
+
+        k_num = getattr(q, "kCGWindowNumber", "kCGWindowNumber")
+        k_pid = getattr(q, "kCGWindowOwnerPID", "kCGWindowOwnerPID")
+        k_name = getattr(q, "kCGWindowName", "kCGWindowName")
+        k_bounds = getattr(q, "kCGWindowBounds", "kCGWindowBounds")
+        k_layer = getattr(q, "kCGWindowLayer", "kCGWindowLayer")
+        k_onscreen = getattr(q, "kCGWindowIsOnscreen", "kCGWindowIsOnscreen")
+
+        try:
+            fg_pid = macos_quartz._get_frontmost_pid()
+        except Exception:
+            fg_pid = 0
+
+        win_sigs: dict[int, tuple[int, int]] = {}
+        first_fg_layer0: tuple[int, int] | None = None
+        first_fg_any: tuple[int, int] | None = None
+        first_layer0: tuple[int, int] | None = None
+        first_any: tuple[int, int] | None = None
+
+        for entry in raw_list:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                wid = int(entry.get(k_num, 0) or 0)
+                pid = int(entry.get(k_pid, 0) or 0)
+                if wid <= 0 or pid <= 0:
+                    continue
+                if not bool(entry.get(k_onscreen, True)):
+                    continue
+                layer = int(entry.get(k_layer, 0) or 0)
+                bounds = macos_quartz._extract_rect_coords(entry.get(k_bounds))
+                if bounds[2] <= 0 or bounds[3] <= 0:
+                    continue
+                name = str(entry.get(k_name, "") or "")
+            except Exception:
+                continue
+
+            sig_hash = hash((bounds, layer, name))
+            win_sigs[wid] = (layer, sig_hash)
+
+            pair = (pid, wid)
+            if first_any is None:
+                first_any = pair
+            if layer == 0 and first_layer0 is None:
+                first_layer0 = pair
+            if fg_pid > 0 and pid == fg_pid:
+                if first_fg_any is None:
+                    first_fg_any = pair
+                if layer == 0 and first_fg_layer0 is None:
+                    first_fg_layer0 = pair
+
+        fg_pair = first_fg_layer0 or first_fg_any or first_layer0 or first_any
+        return fg_pair, win_sigs
+
+    def run_loop(
+        self,
+        *,
+        on_event: Callable[[int, int, int], None],
+        is_stopped: Callable[[], bool],
+        get_lease_until: Callable[[], float],
+        on_ready: Callable[[], None],
+    ) -> None:
+        self._wake_event.clear()
+        baseline = self._snapshot_windows()
+        if baseline is None:
+            return
+        prev_fg, prev_wins = baseline
+        on_ready()
+
+        while not is_stopped():
+            remaining_sec = get_lease_until() - time.monotonic()
+            if remaining_sec <= 0.0:
+                break
+            wait_sec = min(self._poll_interval_sec, remaining_sec)
+            if self._wake_event.wait(timeout=wait_sec):
+                break
+            if is_stopped() or time.monotonic() >= get_lease_until():
+                break
+
+            cur = self._snapshot_windows()
+            if cur is None:
+                break
+            cur_fg, cur_wins = cur
+
+            if cur_fg != prev_fg:
+                fg_wid = cur_fg[1] if cur_fg is not None else 0
+                on_event(EVENT_SYSTEM_FOREGROUND, fg_wid, fg_wid)
+
+            dirty_wids: list[int] = []
+            for wid, sig in cur_wins.items():
+                prev_sig = prev_wins.get(wid)
+                if prev_sig is None or prev_sig != sig:
+                    dirty_wids.append(wid)
+            for wid in prev_wins:
+                if wid not in cur_wins:
+                    dirty_wids.append(wid)
+
+            for wid in dirty_wids:
+                on_event(EVENT_OBJECT_LOCATIONCHANGE, wid, wid)
+
+            prev_fg, prev_wins = cur_fg, cur_wins
+
+
 @dataclass
 class _CacheEntry:
     """单条热感知 UIA 观测缓存记录。"""
@@ -439,7 +592,7 @@ class HotObservationCache:
         self._listener_active: bool = False
 
         if enable_win_events is None:
-            self._enable_win_events = sys.platform == "win32"
+            self._enable_win_events = sys.platform in ("win32", "darwin")
         else:
             self._enable_win_events = bool(enable_win_events)
 
@@ -447,6 +600,9 @@ class HotObservationCache:
             self._driver: _HookDriverProtocol | None = hook_driver
         elif self._enable_win_events and sys.platform == "win32":
             self._driver = _Win32EventHookDriver()
+        elif self._enable_win_events and sys.platform == "darwin":
+            macos_driver = _MacOSWindowStateDriver()
+            self._driver = macos_driver if macos_driver.is_available() else None
         else:
             self._driver = None
 
@@ -565,11 +721,11 @@ class HotObservationCache:
         except Exception:
             ready_event.set()
         finally:
-            ready_event.set()
             with self._lock:
                 self._listener_active = False
                 if self._listener_thread is threading.current_thread():
                     self._listener_thread = None
+            ready_event.set()
 
     def put(
         self,

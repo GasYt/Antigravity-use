@@ -4,19 +4,28 @@ from __future__ import annotations
 
 import ctypes
 import io
+import sys
 import time
 from collections import deque
 from ctypes import wintypes
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageStat
+
+try:
+    import mss  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover
+    mss = None  # type: ignore[assignment]
 
 from agyuse.dpi import POINT, RECT, Rect, enable_dpi_awareness
 from agyuse.uia import submit_uia_sta
 
-# 必须先锁定 DPI 感知，再导入 uiautomation
+# 必须先锁定 DPI 感知，再按平台导入 uiautomation（非 Windows CI 跳过导入）
 enable_dpi_awareness()
-import uiautomation as auto  # noqa: E402
+if sys.platform == "win32":
+    import uiautomation as auto  # noqa: E402
+else:
+    auto = None  # type: ignore[assignment]
 
 # PrintWindow flags
 PW_DEFAULT = 0
@@ -224,7 +233,8 @@ def _configure_win32_prototypes() -> None:
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
-_configure_win32_prototypes()
+if sys.platform == "win32" and hasattr(ctypes, "windll"):
+    _configure_win32_prototypes()
 
 
 def _is_valid_window(hwnd: int) -> bool:
@@ -274,11 +284,83 @@ def _is_all_black(img: Image.Image) -> bool:
     return img.getbbox() is None
 
 
+def is_blank_or_black_frame(
+    img: Image.Image,
+    *,
+    max_luma_cutoff: int = 3,
+    std_cutoff: float = 0.5,
+) -> bool:
+    """极速检测 PrintWindow 产生的死黑或全透明坏帧（不误判正常暗黑模式应用或纯白帧）。"""
+    if img is None or img.width <= 0 or img.height <= 0:
+        return True
+
+    target_w = min(32, max(1, img.width))
+    target_h = min(32, max(1, img.height))
+
+    # 若携带 Alpha 通道且缩略采样后全透明，则视为坏帧
+    if "A" in img.getbands():
+        alpha = img.getchannel("A")
+        alpha_sample = alpha
+        try:
+            if alpha.size != (target_w, target_h):
+                alpha_sample = alpha.resize((target_w, target_h), Image.Resampling.NEAREST)
+            alpha_min_max = ImageStat.Stat(alpha_sample).extrema[0]
+            if alpha_min_max[1] <= 0:
+                return True
+        finally:
+            if alpha_sample is not alpha:
+                alpha_sample.close()
+            alpha.close()
+
+    gray = img.convert("L")
+    sample = gray
+    try:
+        if gray.size != (target_w, target_h):
+            sample = gray.resize((target_w, target_h), Image.Resampling.NEAREST)
+        stat = ImageStat.Stat(sample)
+        _min_val, max_val = stat.extrema[0]
+        mean_val = float(stat.mean[0])
+        std_val = float(stat.stddev[0])
+    finally:
+        if sample is not gray:
+            sample.close()
+        gray.close()
+
+    if max_val <= max_luma_cutoff:
+        return True
+    if mean_val <= max(2.0, float(max_luma_cutoff)) and std_val < std_cutoff:
+        return True
+    return False
+
+
+def _capture_foreground_rect_mss(left: int, top: int, width: int, height: int) -> Image.Image | None:
+    """使用 mss 截取前台未最小化窗口物理矩形区域的真实桌面合成画面。"""
+    if mss is None or width <= 0 or height <= 0:
+        return None
+    try:
+        factory = getattr(mss, "mss", None) or getattr(mss, "MSS", None)
+        if factory is None:
+            return None
+        with factory() as sct:
+            shot = sct.grab(
+                {
+                    "left": int(left),
+                    "top": int(top),
+                    "width": int(width),
+                    "height": int(height),
+                }
+            )
+            return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    except Exception:
+        return None
+
+
 def capture_window_image(hwnd: int) -> Image.Image | None:
     """使用 Win32 PrintWindow 抓取后台/被遮挡窗口原始 RGB 图像（零 JPEG 编解码开销）。
 
-    优先使用 PW_RENDERFULLCONTENT(2)，若失败或画面全黑则降级为 0。
-    若窗口无效、已最小化、抓取失败或画面仍全黑，返回 None。
+    优先使用 PW_RENDERFULLCONTENT(2)，若失败或检测到死黑坏帧则降级为 PW_DEFAULT(0)；
+    若两次 PrintWindow 均为坏帧（或失败）且窗口当前处于前台未最小化，则回退使用 mss 抓取其物理矩形。
+    若窗口无效、已最小化或仍无法获取有效画面，返回 None。
     """
     enable_dpi_awareness()
     user32 = ctypes.windll.user32
@@ -323,9 +405,13 @@ def capture_window_image(hwnd: int) -> Image.Image | None:
             if not ok:
                 continue
             candidate = _extract_image_from_bitmap(mem_dc, hbmp, width, height)
-            if candidate is not None and not _is_all_black(candidate):
+            if candidate is None:
+                continue
+            if not is_blank_or_black_frame(candidate):
                 img = candidate
                 break
+            # 立即释放被丢弃的黑帧/坏帧内存，防止大图重试泄漏
+            candidate.close()
     except Exception:
         return None
     finally:
@@ -337,6 +423,14 @@ def capture_window_image(hwnd: int) -> Image.Image | None:
             gdi32.DeleteDC(mem_dc)
         if hdc_screen:
             user32.ReleaseDC(0, hdc_screen)
+
+    if img is None:
+        try:
+            fg_hwnd = user32.GetForegroundWindow()
+            if fg_hwnd == hwnd and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                img = _capture_foreground_rect_mss(rect.left, rect.top, width, height)
+        except Exception:
+            img = None
 
     return img
 
@@ -488,7 +582,7 @@ def _background_click_uia_in_sta(hwnd: int, ref_node: Any) -> bool:
 def background_click_uia(hwnd: int, ref_node: Any, timeout: float = 1.5) -> bool:
     """优先通过 UIA Pattern（Invoke / Toggle / SelectionItem）在后台完成无焦点点击。"""
     enable_dpi_awareness()
-    if not _is_valid_window(hwnd) or ref_node is None:
+    if not _is_valid_window(hwnd) or ref_node is None or auto is None:
         return False
 
     try:
@@ -632,7 +726,7 @@ def _try_background_uia_set_value(
     timeout: float = 1.5,
 ) -> bool:
     """在不依赖前台遮挡状态下，尝试通过 UIA ValuePattern.SetValue 直接写入文本。"""
-    if ref_node is None:
+    if ref_node is None or auto is None:
         return False
     if bool(_node_attr(ref_node, "is_password", False)) or bool(_node_attr(ref_node, "readonly", False)):
         return False

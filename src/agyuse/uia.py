@@ -68,6 +68,39 @@ VALUE_ROLES: frozenset[str] = frozenset({"Edit", "Document", "ComboBox", "Spinne
 PASSWORD_HINT_RE = re.compile(r"(password|passwd|密码|口令|secret|token)", re.IGNORECASE)
 GA_ROOT = 2
 
+# Chromium / Electron / WebView2 惰性无障碍树唤醒常量与缓存
+WM_GETOBJECT = 0x003D
+OBJID_CLIENT = -4
+OBJID_CLIENT_DWORD = 0xFFFFFFFC
+SMTO_ABORTIFHUNG = 0x0002
+_CHROMIUM_WAKE_TTL_SEC = 60.0
+_CHROMIUM_WAKE_WAIT_SEC = 0.075
+_FRAME_AUTOMATION_IDS: frozenset[str] = frozenset(
+    {"minimize", "maximize", "restore", "close", "system", "minimize-restore"}
+)
+_WOKEN_CHROMIUM_HWNDS: dict[int, float] = {}
+_WOKEN_CHROMIUM_LOCK = threading.Lock()
+
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+_WNDENUMPROC = _WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+_IID_IACCESSIBLE = _GUID(
+    0x618736E0,
+    0x3C3D,
+    0x11CF,
+    (ctypes.c_ubyte * 8)(0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71),
+)
+
 # 6 类常见 UIA COM HRESULT 错误码归一化映射（含无符号 32 位表示）
 UIA_ERROR_CODES: dict[int, str] = {
     0x80040201: "UIA_E_ELEMENTNOTAVAILABLE",
@@ -129,6 +162,228 @@ try:
     _user32.GetAncestor.restype = wintypes.HWND
 except Exception:  # pragma: no cover
     _user32 = None
+
+
+def _configure_chromium_win32_prototypes(user32: Any, oleacc: Any) -> None:
+    """为 Chromium 唤醒涉及的 Win32 API 绑定 64 位安全 ctypes 签名。"""
+    if user32 is not None and getattr(user32, "_agyuse_wake_configured", False) is not True:
+        for attr, argtypes, restype in (
+            ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("EnumChildWindows", [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM], wintypes.BOOL),
+            (
+                "SendMessageTimeoutW",
+                [
+                    wintypes.HWND,
+                    wintypes.UINT,
+                    wintypes.WPARAM,
+                    wintypes.LPARAM,
+                    wintypes.UINT,
+                    wintypes.UINT,
+                    ctypes.POINTER(ctypes.c_size_t),
+                ],
+                wintypes.LPARAM,
+            ),
+            ("GetForegroundWindow", [], wintypes.HWND),
+        ):
+            try:
+                fn = getattr(user32, attr, None)
+                if fn is not None:
+                    fn.argtypes = argtypes
+                    fn.restype = restype
+            except Exception:
+                pass
+        try:
+            user32._agyuse_wake_configured = True
+        except Exception:
+            pass
+
+    if oleacc is not None and getattr(oleacc, "_agyuse_wake_configured", False) is not True:
+        try:
+            fn = getattr(oleacc, "AccessibleObjectFromWindow", None)
+            if fn is not None:
+                fn.argtypes = [
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.POINTER(_GUID),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                fn.restype = ctypes.c_long
+            oleacc._agyuse_wake_configured = True
+        except Exception:
+            pass
+
+
+def _get_win32_wake_libs() -> tuple[Any | None, Any | None]:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None, None
+    user32 = getattr(windll, "user32", None)
+    try:
+        oleacc = getattr(windll, "oleacc", None)
+    except Exception:
+        oleacc = None
+    _configure_chromium_win32_prototypes(user32, oleacc)
+    return user32, oleacc
+
+
+def _get_class_name_win32(user32: Any, hwnd: int) -> str:
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        length = user32.GetClassNameW(hwnd, buf, 256)
+        if isinstance(length, int) and length > 0:
+            return buf.value[:length]
+        if isinstance(length, str):
+            return length
+    except Exception:
+        pass
+    return ""
+
+
+def _release_com_ptr(ptr: ctypes.c_void_p) -> None:
+    """安全释放通过 oleacc 获取的原始 COM IUnknown/IAccessible 接口引用（64 位防空解引用）。"""
+    if ptr is None or not ptr.value:
+        return
+    try:
+        vtbl_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))
+        if not bool(vtbl_ptr):
+            return
+        vtbl = vtbl_ptr.contents
+        if not bool(vtbl):
+            return
+        release_addr = vtbl[2]
+        if not release_addr:
+            return
+        release_fn = _WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(release_addr)
+        release_fn(ptr)
+    except Exception:
+        pass
+    finally:
+        # 清空指针值避免悬垂指针重复 Release
+        ptr.value = None
+
+
+def _is_chromium_recently_woken(hwnd: int, ttl_sec: float = _CHROMIUM_WAKE_TTL_SEC) -> bool:
+    now = time.monotonic()
+    with _WOKEN_CHROMIUM_LOCK:
+        ts = _WOKEN_CHROMIUM_HWNDS.get(hwnd)
+        if ts is None:
+            return False
+        if (now - ts) < ttl_sec:
+            return True
+        _WOKEN_CHROMIUM_HWNDS.pop(hwnd, None)
+        return False
+
+
+def _mark_chromium_woken(hwnd: int) -> None:
+    with _WOKEN_CHROMIUM_LOCK:
+        _WOKEN_CHROMIUM_HWNDS[int(hwnd)] = time.monotonic()
+
+
+def _get_foreground_hwnd_win32() -> int:
+    user32, _ = _get_win32_wake_libs()
+    if user32 is None:
+        return 0
+    try:
+        fg = user32.GetForegroundWindow()
+        return int(fg) if isinstance(fg, int) and fg > 0 else 0
+    except Exception:
+        return 0
+
+
+def _needs_chromium_wake(raw_items: list[dict]) -> bool:
+    """判断首次遍历得到的非外框交互节点是否极少（如缺少 Document 且非外框节点数 <= 5）。"""
+    if any(item.get("role") == "Document" for item in raw_items):
+        return False
+    non_frame_count = sum(
+        1
+        for item in raw_items
+        if (item.get("automation_id") or "").strip().lower() not in _FRAME_AUTOMATION_IDS
+    )
+    return non_frame_count <= 5
+
+
+def wake_chromium_accessibility(hwnd: int) -> bool:
+    """向 Chromium/Electron/WebView2 窗口发送 WM_GETOBJECT 并请求 IAccessible 以唤醒惰性 UIA 树。"""
+    if sys.platform != "win32" or not isinstance(hwnd, int) or hwnd <= 0:
+        return False
+    user32, oleacc = _get_win32_wake_libs()
+    if user32 is None:
+        return False
+
+    top_cls = _get_class_name_win32(user32, hwnd).strip().lower()
+    is_chromium = top_cls.startswith("chrome_widgetwin_") or top_cls == "chrome_renderwidgethosthwnd"
+    child_targets: list[int] = []
+
+    def _enum_cb(child_hwnd: int, _lparam: int) -> bool:
+        try:
+            if not child_hwnd:
+                return True
+            cid = int(child_hwnd)
+            if cid <= 0:
+                return True
+            c_cls = _get_class_name_win32(user32, cid).strip().lower()
+            if c_cls == "chrome_renderwidgethosthwnd" or c_cls.startswith("chrome_widgetwin_"):
+                if cid not in child_targets:
+                    child_targets.append(cid)
+                if len(child_targets) >= 16:
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        cb = _WNDENUMPROC(_enum_cb)
+        user32.EnumChildWindows(hwnd, cb, 0)
+    except Exception:
+        pass
+
+    if child_targets:
+        is_chromium = True
+    if not is_chromium:
+        return False
+
+    targets: list[int] = [hwnd]
+    for cid in child_targets:
+        if cid not in targets:
+            targets.append(cid)
+
+    woke = False
+    for target in targets:
+        try:
+            res = ctypes.c_size_t(0)
+            sent = user32.SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                0,
+                OBJID_CLIENT,
+                SMTO_ABORTIFHUNG,
+                60,
+                ctypes.byref(res),
+            )
+            if sent:
+                woke = True
+        except Exception:
+            pass
+
+        if oleacc is not None:
+            try:
+                p_acc = ctypes.c_void_p()
+                hr = oleacc.AccessibleObjectFromWindow(
+                    target,
+                    OBJID_CLIENT_DWORD,
+                    ctypes.byref(_IID_IACCESSIBLE),
+                    ctypes.byref(p_acc),
+                )
+                if hr == 0:
+                    woke = True
+                    if p_acc.value and hasattr(ctypes, "WinDLL") and isinstance(oleacc, ctypes.WinDLL):
+                        _release_com_ptr(p_acc)
+            except Exception:
+                pass
+
+    if woke:
+        _mark_chromium_woken(hwnd)
+    return woke
 
 
 class _UiaStaWorker:
@@ -451,15 +706,64 @@ def capture_uia_tree(
         cancel_event,
         raw_items,
     )
+    timed_out = False
+    failed = False
     try:
         truncated = bool(fut.result(timeout=budget + 0.15))
     except concurrent.futures.TimeoutError:
         cancel_event.set()
         fut.cancel()
         truncated = True
+        timed_out = True
     except Exception:
         cancel_event.set()
         truncated = False
+        failed = True
+
+    wake_hwnd = int(target_hwnd) if target_hwnd else _get_foreground_hwnd_win32()
+    if (
+        not timed_out
+        and not failed
+        and wake_hwnd > 0
+        and _needs_chromium_wake(raw_items)
+        and not _is_chromium_recently_woken(wake_hwnd)
+        and (deadline - time.monotonic()) > 0.10
+    ):
+        if wake_chromium_accessibility(wake_hwnd):
+            _mark_chromium_woken(wake_hwnd)
+            wait_sec = min(_CHROMIUM_WAKE_WAIT_SEC, max(0.0, deadline - time.monotonic() - 0.04))
+            if wait_sec > 0.0:
+                time.sleep(wait_sec)
+            if (deadline - time.monotonic()) > 0.03:
+                retry_items: list[dict] = []
+                retry_cancel = threading.Event()
+                retry_fut = _UIA_WORKER.submit(
+                    _walk_uia_tree_in_sta,
+                    target_hwnd,
+                    target_rect,
+                    max_nodes,
+                    max_depth,
+                    deadline,
+                    retry_cancel,
+                    retry_items,
+                )
+                try:
+                    retry_truncated = bool(
+                        retry_fut.result(timeout=max(0.05, deadline - time.monotonic() + 0.10))
+                    )
+                    if len(retry_items) > len(raw_items) or (
+                        retry_items and any(item.get("role") == "Document" for item in retry_items)
+                    ):
+                        raw_items = retry_items
+                        truncated = retry_truncated
+                except concurrent.futures.TimeoutError:
+                    retry_cancel.set()
+                    retry_fut.cancel()
+                    if len(retry_items) > len(raw_items):
+                        raw_items = retry_items
+                        truncated = True
+                except Exception:
+                    retry_cancel.set()
 
     return _finalize_raw_items(raw_items, max_nodes=max_nodes, truncated=truncated)
 
@@ -680,7 +984,21 @@ def capture_same_pid_popup_nodes(
     max_nodes: int = 80,
     time_budget_sec: float = 0.45,
 ) -> list[UiaNode]:
-    """快速采集同一进程新弹出的顶层菜单/对话框窗口（如 Win32 #32768 菜单）的 UIA 节点。"""
+    """快速采集同一进程新弹出的顶层菜单/对话框窗口（如 Win32 #32768 菜单或 macOS 弹出菜单）的 UIA/AX 节点。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_ax
+
+            if hasattr(macos_ax, "capture_same_pid_popup_nodes_macos"):
+                return macos_ax.capture_same_pid_popup_nodes_macos(
+                    pid=pid,
+                    exclude_hwnd=exclude_hwnd,
+                    max_nodes=max_nodes,
+                    time_budget_sec=time_budget_sec,
+                )
+        except ImportError:
+            return []
+        return []
     if sys.platform != "win32" or auto is None or pid <= 0:
         return []
     enable_dpi_awareness()

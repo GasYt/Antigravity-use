@@ -6,8 +6,8 @@
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-226%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 226 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.7.0-6366F1?style=flat-square" alt="Version v0.7.0" />
+    <img src="https://img.shields.io/badge/Tests-269%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 269 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.8.0-6366F1?style=flat-square" alt="Version v0.8.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -59,11 +59,11 @@
 
 | 能力维度 | 传统截图型 GUI 工具 | AGYUse |
 | :--- | :--- | :--- |
-| **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL + 增量差分（多轮省 94%+）+ WinEvent 热缓存 + 原生离线 OCR 兜底（WinRT / Vision）+ 按需 `crop_box`** |
-| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow` / macOS `Quartz CGWindow` 后台抓屏 + 无焦点操控 + 右下角 PiP 画中画实时预览浮窗** |
+| **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL（含 Chromium/Electron `WM_GETOBJECT` 唤醒与 macOS 菜单穿透）+ 增量差分（多轮省 94%+）+ WinEvent / macOS 窗口栈热缓存 + 热管道离线 OCR（WinRT ~12.5ms / Vision）+ 按需 `crop_box`** |
+| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow`（含 GPU 坏帧自动回退 `PW_DEFAULT`/`mss`）/ macOS `ScreenCaptureKit` & `Quartz CGWindow` 后台抓屏 + 无焦点操控 + 右下角 PiP 画中画实时预览浮窗** |
 | **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Skydive / Codex / Google Computer Use**：原子 `type_text_at`、`long_press`、`swipe`、`go_back`/`go_forward`，以及 **`match_name`/`match_role` 本地动态选择器**实现弹出菜单毫秒级连招 |
 | **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 剪贴板无损恢复** |
-| **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**；**物理鼠标柔性让权**（`yielded_to_user` 不写死锁）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
+| **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**（macOS 独立无 Dock GUI Helper + Retina 2x）；**物理鼠标柔性让权**（`yielded_to_user` 不写死锁）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
 
 ---
 
@@ -116,13 +116,13 @@ flowchart LR
    - **第一段（UIA `ValuePattern`）**：仅在 `clear_before_typing=True` 或目标控件当前为空时直接赋值，避免覆盖已有内容；
    - **第二段（`KEYEVENTF_UNICODE`）**：逐字符发送硬件级 Unicode 扫描码，彻底绕开微软拼音/搜狗输入法候选词截断与漏字问题；
    - **第三段（剪贴板无损回退）**：在长文本或多行文本兜底粘贴后自动恢复用户原剪贴板内容（含非文本格式保护）。
-2. **后台无焦点操控与 RTL 防镜像保护**：
-   - `background_click_uia` 与后台文本赋值统一通过常驻单线程 **UIA STA Worker** 执行并强制 `1.5s` 超时熔断，防止卡死窗口拖垮整个 MCP Server；
-   - `PrintWindow` 后台抓屏自动检测 `WS_EX_LAYOUTRTL` 镜像窗口，命中时自动降级为屏幕截图，避免坐标左右翻转。
+2. **后台无焦点操控、GPU 坏帧回退与 RTL 防镜像保护**：
+   - `background_click_uia` 与后台文本赋值统一通过常驻单线程 **UIA STA Worker** 执行并强制 `1.5s` 超时熔断，自动发送 `WM_GETOBJECT`（60s 缓存）唤醒 Chromium/Electron/WebView2 惰性无障碍树；
+   - `PrintWindow` 后台抓屏自动检测 `WS_EX_LAYOUTRTL` 镜像窗口与 GPU 硬件合成全黑/全透明坏帧，命中时自动多级回退至 `PW_DEFAULT` 或前台 `mss`；Windows WinRT OCR 采用常驻热管道内存流 Worker（零磁盘临时文件，第 2 次起 `~12.5ms`）。
 3. **高 DPI 与 Retina `norm_1000` 统一坐标系**：
    - Windows 进程级启用 `PER_MONITOR_AWARE_V2`，macOS 原生适配 **Retina `norm_1000`** 逻辑/物理像素映射，无论单屏 100% 还是双屏异构 150%/200% 缩放，对外统一使用 `[0..1000]` 归一化坐标；支持 `crop_box` 局部高清原图裁剪，小图标与密集表格也能精准定位。
-4. **macOS 原生后端技术栈**：
-   - 使用 `Quartz CGWindow` 枚举窗口与后台捕获，`AXUIElement` 遍历可访问性控件树并执行无焦点语义操作，结合 `CGEvent` 注入高精度键鼠与 Unicode 文本事件。
+4. **macOS 原生后端与 GUI Helper 技术栈**：
+   - 优先使用 `ScreenCaptureKit`（`SCScreenshotManager`）与 `Quartz CGWindow` 枚举窗口并后台捕获，`AXUIElement` 遍历可访问性控件树（支持 `AXMenu`/`AXPopover`/`AXSheet` 菜单穿透与 `_MacOSWindowStateDriver` 窗口栈热缓存）并执行无焦点语义操作，结合 `CGEvent` 注入高精度键鼠与 Unicode 文本事件；HUD/圈注/PiP 由独立无 Dock 图标常驻 GUI Helper（`macos_hud_helper.py`）以 Retina 2x 高清渲染。
 
 </details>
 

@@ -35,6 +35,13 @@ try:
 except Exception:
     ApplicationServices = None  # type: ignore[assignment]
 
+try:
+    import ScreenCaptureKit  # type: ignore[import-not-found]
+except Exception:
+    ScreenCaptureKit = None  # type: ignore[assignment]
+
+_SCK_IMPORT_ATTEMPTED = False
+
 # 延迟导入策略数据结构，避免循环依赖
 from agyuse.policy import WindowInfo  # noqa: E402
 
@@ -221,6 +228,23 @@ def _app_services() -> Any | None:
 
         ApplicationServices = aps
         return aps
+    except Exception:
+        return None
+
+
+def _screencapturekit() -> Any | None:
+    """获取 ScreenCaptureKit 模块（支持测试 monkeypatch 或零开销惰性探测）。"""
+    global ScreenCaptureKit, _SCK_IMPORT_ATTEMPTED
+    if ScreenCaptureKit is not None:
+        return ScreenCaptureKit
+    if _SCK_IMPORT_ATTEMPTED:
+        return None
+    _SCK_IMPORT_ATTEMPTED = True
+    try:
+        import ScreenCaptureKit as sck  # type: ignore[import-not-found]
+
+        ScreenCaptureKit = sck
+        return sck
     except Exception:
         return None
 
@@ -673,10 +697,174 @@ def get_window_at_point_macos(x: int, y: int) -> WindowInfo | None:
     return None
 
 
+def _cgimage_to_pil(cg_img: Any, q: Any | None = None) -> Image.Image | None:
+    """将 Quartz CGImageRef 安全转换为 PIL RGB Image。"""
+    if cg_img is None:
+        return None
+    if isinstance(cg_img, Image.Image):
+        return cg_img.convert("RGB")
+    q_mod = q if q is not None else _quartz()
+    if q_mod is None:
+        return None
+    try:
+        width = int(q_mod.CGImageGetWidth(cg_img))
+        height = int(q_mod.CGImageGetHeight(cg_img))
+        if width <= 0 or height <= 0:
+            return None
+        bytes_per_row = int(q_mod.CGImageGetBytesPerRow(cg_img))
+        provider = q_mod.CGImageGetDataProvider(cg_img)
+        if provider is None:
+            return None
+        data = q_mod.CGDataProviderCopyData(provider)
+        if data is None:
+            return None
+        raw_bytes = bytes(data)
+        rgba = Image.frombuffer("RGBA", (width, height), raw_bytes, "raw", "BGRA", bytes_per_row, 1)
+        try:
+            return rgba.convert("RGB")
+        finally:
+            try:
+                rgba.close()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+def _try_screencapturekit_window_image(window_id: int) -> Image.Image | None:
+    """优先使用 macOS 14/15+ ScreenCaptureKit (SCScreenshotManager) 无感抓取单窗口图像。"""
+    if not isinstance(window_id, int) or window_id <= 0:
+        return None
+
+    # 无屏幕录制 TCC 权限时 < 1ms 快速短路，避免 SCShareableContent 卡满 1.2s 超时或触发系统弹窗
+    q = _quartz()
+    preflight_fn = getattr(q, "CGPreflightScreenCaptureAccess", None)
+    if callable(preflight_fn):
+        try:
+            if not bool(preflight_fn()):
+                return None
+        except Exception:
+            return None
+
+    sck = _screencapturekit()
+    if sck is None:
+        return None
+
+    screenshot_mgr = getattr(sck, "SCScreenshotManager", None)
+    shareable_cls = getattr(sck, "SCShareableContent", None)
+    filter_cls = getattr(sck, "SCContentFilter", None)
+    config_cls = getattr(sck, "SCStreamConfiguration", None)
+    if screenshot_mgr is None or shareable_cls is None or filter_cls is None or config_cls is None:
+        return None
+
+    get_content_fn = getattr(
+        shareable_cls,
+        "getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_",
+        None,
+    )
+    capture_fn = getattr(
+        screenshot_mgr,
+        "captureImageWithFilter_configuration_completionHandler_",
+        None,
+    )
+    if not callable(get_content_fn) or not callable(capture_fn):
+        return None
+
+    content_box: dict[str, Any] = {"content": None, "error": None}
+    img_box: dict[str, Any] = {"cg_image": None, "error": None}
+    try:
+        content_event = threading.Event()
+
+        def _on_content(content: Any, error: Any) -> None:
+            content_box["content"] = content
+            content_box["error"] = error
+            content_event.set()
+
+        get_content_fn(True, False, _on_content)
+        if not content_event.wait(timeout=1.2):
+            return None
+        if content_box["error"] is not None or content_box["content"] is None:
+            return None
+
+        content = content_box["content"]
+        wins_attr = getattr(content, "windows", None)
+        sc_windows = wins_attr() if callable(wins_attr) else wins_attr
+        if not sc_windows:
+            return None
+
+        target_sc_win = None
+        for sc_win in sc_windows:
+            try:
+                wid_attr = getattr(sc_win, "windowID", None)
+                wid_val = wid_attr() if callable(wid_attr) else wid_attr
+                if int(wid_val or 0) == int(window_id):
+                    target_sc_win = sc_win
+                    break
+            except Exception:
+                continue
+        if target_sc_win is None:
+            return None
+
+        alloc_fn = getattr(filter_cls, "alloc", None)
+        if callable(alloc_fn):
+            content_filter = alloc_fn().initWithDesktopIndependentWindow_(target_sc_win)
+        else:
+            content_filter = filter_cls(target_sc_win)
+        if content_filter is None:
+            return None
+
+        cfg_alloc = getattr(config_cls, "alloc", None)
+        stream_cfg = cfg_alloc().init() if callable(cfg_alloc) else config_cls()
+        if stream_cfg is None:
+            return None
+
+        set_shows_cursor = getattr(stream_cfg, "setShowsCursor_", None)
+        if callable(set_shows_cursor):
+            set_shows_cursor(False)
+        set_captures_audio = getattr(stream_cfg, "setCapturesAudio_", None)
+        if callable(set_captures_audio):
+            set_captures_audio(False)
+
+        frame_attr = getattr(target_sc_win, "frame", None)
+        frame_obj = frame_attr() if callable(frame_attr) else frame_attr
+        _, _, fw, fh = _extract_rect_coords(frame_obj)
+        if fw > 0 and fh > 0:
+            set_w = getattr(stream_cfg, "setWidth_", None)
+            set_h = getattr(stream_cfg, "setHeight_", None)
+            if callable(set_w) and callable(set_h):
+                set_w(int(fw))
+                set_h(int(fh))
+
+        img_event = threading.Event()
+
+        def _on_image(cg_image: Any, error: Any) -> None:
+            img_box["cg_image"] = cg_image
+            img_box["error"] = error
+            img_event.set()
+
+        capture_fn(content_filter, stream_cfg, _on_image)
+        if not img_event.wait(timeout=1.2):
+            return None
+        if img_box["error"] is not None or img_box["cg_image"] is None:
+            return None
+
+        return _cgimage_to_pil(img_box["cg_image"], _quartz())
+    except Exception:
+        return None
+    finally:
+        content_box.clear()
+        img_box.clear()
+
+
 def capture_window_quartz(hwnd: int) -> Image.Image | None:
-    """使用 CGWindowListCreateImage 抓取无遮挡后台单窗口图像并转为 PIL RGB Image。"""
+    """抓取无遮挡后台单窗口图像（macOS 14+ 优先 ScreenCaptureKit，不可用时无缝回退 CGWindowListCreateImage）。"""
     if not isinstance(hwnd, int) or hwnd <= 0:
         return None
+
+    sck_img = _try_screencapturekit_window_image(int(hwnd))
+    if sck_img is not None:
+        return sck_img
+
     q = _quartz()
     if q is None:
         return None
@@ -693,26 +881,10 @@ def capture_window_quartz(hwnd: int) -> Image.Image | None:
         cg_img = create_img(cg_rect_null, opt_incl, int(hwnd), img_opt)
     except Exception:
         return None
-    if cg_img is None:
-        return None
+    return _cgimage_to_pil(cg_img, q)
 
-    try:
-        width = int(q.CGImageGetWidth(cg_img))
-        height = int(q.CGImageGetHeight(cg_img))
-        if width <= 0 or height <= 0:
-            return None
-        bytes_per_row = int(q.CGImageGetBytesPerRow(cg_img))
-        provider = q.CGImageGetDataProvider(cg_img)
-        if provider is None:
-            return None
-        data = q.CGDataProviderCopyData(provider)
-        if data is None:
-            return None
-        raw_bytes = bytes(data)
-        rgba = Image.frombuffer("RGBA", (width, height), raw_bytes, "raw", "BGRA", bytes_per_row, 1)
-        return rgba.convert("RGB")
-    except Exception:
-        return None
+
+capture_window_macos = capture_window_quartz
 
 
 def _check_failsafe(failsafe: Any, action_name: str) -> None:
