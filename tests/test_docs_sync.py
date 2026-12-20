@@ -28,7 +28,7 @@ _TWO_TUPLE_UIA_NODE_RE = re.compile(
 
 
 def _extract_mcp_tools_from_ast() -> set[str]:
-    """从 server.py AST 中提取 @mcp.tool 装饰的工具名（支持 Linux 无 Win32 环境下运行）。"""
+    """从 server.py AST 中提取 @mcp.tool 装饰的工具名（支持跨平台无 GUI 环境下运行）。"""
     server_src = (REPO_ROOT / "src" / "agyuse" / "server.py").read_text(encoding="utf-8")
     tree = ast.parse(server_src, filename="server.py")
     names: set[str] = set()
@@ -109,11 +109,11 @@ def test_docs_uia_dsl_uses_two_tuple_center_coords() -> None:
 
 
 @pytest.mark.contract
-def test_ci_workflow_covers_windows_and_linux() -> None:
+def test_ci_workflow_covers_windows_and_macos() -> None:
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "windows-latest" in ci_text
-    assert "ubuntu-latest" in ci_text
     assert "macos-latest" in ci_text
+    assert "ubuntu-latest" not in ci_text
     assert "ruff check" in ci_text
     assert "tests/test_docs_sync.py" in ci_text
 

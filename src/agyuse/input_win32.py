@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import inspect
+import sys
 import threading
 import time
 from ctypes import wintypes
@@ -181,7 +182,8 @@ def _configure_win32_prototypes() -> None:
     kernel32.GlobalFree.restype = ctypes.c_void_p
 
 
-_configure_win32_prototypes()
+if sys.platform == "win32" and hasattr(ctypes, "windll"):
+    _configure_win32_prototypes()
 
 
 def _call_with_optional_failsafe(
@@ -655,7 +657,8 @@ _ORIG_SET_CLIPBOARD_TEXT = _set_clipboard_text
 def paste_text_with_restore(text: str, failsafe: FailsafeMonitor | None = None) -> bool:
     """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、回读核验、Ctrl+V 并校验序列号后安全恢复。"""
     _check_failsafe(failsafe, "paste")
-    user32 = ctypes.windll.user32
+    windll = getattr(ctypes, "windll", None)
+    user32 = getattr(windll, "user32", None) if windll is not None else None
     with _CLIPBOARD_LOCK:
         # 若测试仅替换了 _set_clipboard_text 而未替换 _clipboard_has_non_text_data，避免受宿主机剪贴板污染
         using_fake_clipboard = (
@@ -671,7 +674,7 @@ def paste_text_with_restore(text: str, failsafe: FailsafeMonitor | None = None) 
         readback = _get_clipboard_text()
         if readback is not None and readback != text:
             return False
-        seq_after_set = int(user32.GetClipboardSequenceNumber())
+        seq_after_set = int(user32.GetClipboardSequenceNumber()) if user32 is not None else 0
         try:
             _check_failsafe(failsafe, "paste")
             release_all_inputs()

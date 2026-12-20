@@ -48,8 +48,8 @@
 </div>
 
 > [!NOTE]
-> - **Platform Support**: Now natively supports both **Windows 10/11** and **macOS (Apple Silicon / Intel)**; **Linux** support is still in development.
-> - **Languages**: Currently available in **Simplified Chinese** and **English**; additional languages are being synced.
+> - **Platform Support**: Natively supports **Windows 10/11** and **macOS 13+ (Apple Silicon / Intel)**.
+> - **Languages**: Available in **Simplified Chinese** and **English**.
 
 ---
 

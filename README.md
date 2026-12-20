@@ -48,8 +48,8 @@
 </div>
 
 > [!NOTE]
-> - **平台支持**：现已原生支持 **Windows 10/11** 与 **macOS (Apple Silicon / Intel)** 双平台；**Linux** 适配版本仍在开发中。
-> - **多语言支持**：当前提供 **简体中文** 与 **English** 文档，更多语言正在同步中。
+> - **平台支持**：原生支持 **Windows 10/11** 与 **macOS 13+ (Apple Silicon / Intel)** 双平台。
+> - **多语言支持**：当前提供 **简体中文** 与 **English** 文档。
 
 ---
 
