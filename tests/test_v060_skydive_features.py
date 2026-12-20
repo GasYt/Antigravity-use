@@ -212,7 +212,8 @@ def test_executor_batch_yields_gracefully_and_soft_interrupts(
         path=cfg_path,
     )
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
 
     class _SpyHUD:
@@ -592,7 +593,8 @@ def test_batch_dynamic_selector_polls_popup_menu_and_aborts_on_timeout(
     cfg_path = tmp_path / "policy.json"
     save_policy_config(PolicyConfig(visual_indicator=False, ambient_hud=False), path=cfg_path)
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
 
     main_win = _win(hwnd=3001, pid=444, process="notepad.exe", title="Untitled - Notepad")
@@ -717,7 +719,8 @@ def test_executor_single_action_annotate_and_type_with_dynamic_selector(
     cfg_path = tmp_path / "policy.json"
     save_policy_config(PolicyConfig(visual_indicator=False, ambient_hud=False), path=cfg_path)
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
 
     win = _win(hwnd=4001, pid=555, process="notepad.exe", title="Note")
@@ -966,7 +969,8 @@ def test_human_yield_no_cross_call_leak_background_safe_and_epoch_race(
         path=cfg_path,
     )
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
 
     fg_win = _win(hwnd=5001, pid=700, process="notepad.exe", title="Note")
@@ -1145,7 +1149,8 @@ def test_dynamic_selector_precheck_blocks_leak_and_routes_popup_to_foreground(
         path=cfg_path,
     )
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
-    monkeypatch.setattr(sys, "platform", "win32")
+    if sys.platform != "win32":
+        monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("agyuse.policy.is_default_input_desktop", lambda: (True, "Default"))
 
     audit_path = tmp_path / "audit.jsonl"
