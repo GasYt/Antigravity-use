@@ -26,7 +26,10 @@ from typing import Any, Literal
 
 from PIL import Image, ImageDraw, ImageFilter
 
-from .background_win32 import capture_window_image
+try:
+    from .background_win32 import capture_window_image
+except Exception:  # pragma: no cover - 非 Windows 平台无 uiautomation 依赖时安全降级
+    capture_window_image = None  # type: ignore[assignment]
 from .dpi import MonitorInfo, Rect, enable_dpi_awareness, get_primary_monitor
 from .overlay_hud import (
     _MSG,
