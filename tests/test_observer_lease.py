@@ -420,8 +420,9 @@ def test_v05_incremental_uia_diff_and_compact_batch_receipt(monkeypatch, tmp_pat
     b2 = len(json.dumps(p2, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     assert b2 < b1 * 0.15
 
-    # Round 3: 1 focus change + 1 added node -> concise +/~ diff
+    # Round 3: 1 focus change + 1 added node -> concise +/~ diff（模拟 WinEvent 脏事件失效热缓存）
     state["nodes"] = _make_nodes(2, True)
+    observer._hot_cache.invalidate(701)
     p3, _ = observer.observe(target="hwnd:701", compact=True, diff=True)
     assert "uia_diff" in p3
     assert "+ e33 Button" in p3["uia_diff"]

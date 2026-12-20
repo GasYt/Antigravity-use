@@ -151,6 +151,13 @@ class PolicyConfig:
     human_yield_grace_ms: int = 280
     failsafe_esc_mode: Literal["single_lock", "double_lock"] = "double_lock"
     esc_double_tap_ms: int = 450
+    # v0.7.0：原生离线 OCR 兜底、WinEvent 热感知缓存、UI 稳态等待与后台 PiP 画中画预览
+    ocr_fallback: Literal["auto", "always", "off"] = "auto"
+    hot_cache_enabled: bool = True
+    hot_cache_max_age_sec: float = 2.0
+    ui_settle_enabled: bool = True
+    ui_settle_max_ms: int = 320
+    pip_preview: bool = True
 
     def normalized(self) -> PolicyConfig:
         """统一小写基名规范化进程名列表与热键名称。"""
@@ -191,6 +198,19 @@ class PolicyConfig:
             self.esc_double_tap_ms = max(150, min(2000, int(self.esc_double_tap_ms)))
         except (TypeError, ValueError):
             self.esc_double_tap_ms = 450
+        if self.ocr_fallback not in ("auto", "always", "off"):
+            self.ocr_fallback = "auto"
+        self.hot_cache_enabled = bool(self.hot_cache_enabled)
+        try:
+            self.hot_cache_max_age_sec = max(0.1, min(30.0, float(self.hot_cache_max_age_sec)))
+        except (TypeError, ValueError):
+            self.hot_cache_max_age_sec = 2.0
+        self.ui_settle_enabled = bool(self.ui_settle_enabled)
+        try:
+            self.ui_settle_max_ms = max(50, min(2000, int(self.ui_settle_max_ms)))
+        except (TypeError, ValueError):
+            self.ui_settle_max_ms = 320
+        self.pip_preview = bool(self.pip_preview)
         return self
 
 
@@ -269,6 +289,12 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
                     human_yield_grace_ms=int(raw.get("human_yield_grace_ms", 280)),
                     failsafe_esc_mode=raw.get("failsafe_esc_mode", "double_lock"),
                     esc_double_tap_ms=int(raw.get("esc_double_tap_ms", 450)),
+                    ocr_fallback=raw.get("ocr_fallback", "auto"),
+                    hot_cache_enabled=bool(raw.get("hot_cache_enabled", True)),
+                    hot_cache_max_age_sec=float(raw.get("hot_cache_max_age_sec", 2.0)),
+                    ui_settle_enabled=bool(raw.get("ui_settle_enabled", True)),
+                    ui_settle_max_ms=int(raw.get("ui_settle_max_ms", 320)),
+                    pip_preview=bool(raw.get("pip_preview", True)),
                 ).normalized()
         except Exception:
             cfg = PolicyConfig().normalized()

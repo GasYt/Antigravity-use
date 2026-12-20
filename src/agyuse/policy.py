@@ -603,6 +603,18 @@ class PolicyEngine:
                 f"宿主保护已启用（protect_host_app=true），禁止直接操控 {window.process}。"
                 "如确需操作，请先向用户说明并关闭 protect_host_app。",
             )
+
+        from agyuse.scope_pin import ScopePinManager
+
+        pin_path = (
+            (self._config_path.parent / "scope_pin.json")
+            if self._config_path is not None
+            else None
+        )
+        pin_ok, pin_reason = ScopePinManager(path=pin_path).check_window_allowed(window)
+        if not pin_ok:
+            return False, "scope_pinned_out", pin_reason
+
         if tier == "unlisted":
             return (
                 False,

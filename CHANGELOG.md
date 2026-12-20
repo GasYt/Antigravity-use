@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v0.7.0] - 2026-12-20
+
+### 零依赖原生感知提速、后台画中画工作台与原生 MCP App 控制台
+- **零重型依赖原生离线 OCR 兜底（`ocr.py`, `observer.py`, `executor.py`, `server.py`）**：
+  - Windows 端基于 WinRT `Windows.Media.Ocr`（经隐藏窗口 PowerShell 5.1 异步调度，零第三方模型体积），macOS 端基于原生 `Vision.VNRecognizeTextRequest`；
+  - `computer_observe` 新增 `ocr_fallback` 参数（`"auto"` | `"always"` | `"off"`，默认读取策略 `"auto"`）：当目标界面无 UIA 节点（`len(nodes) == 0` 纯自绘场景）或显式指定 `"always"` 时自动抓取目标图像提取文本节点并经 IoU + 中心点包含去重融入 UIA 树；
+  - `ActionExecutor._collect_live_nodes_for_selector` 在常规 UIA 树为空且 `ocr_fallback != "off"` 时同步触发离线 OCR 兜底，让 `match_name` 动态选择器可直接命中自绘 Canvas 按钮。
+- **WinEvent 热感知 UIA 缓存 + 自适应画面稳态等待器（`hot_state.py`, `observer.py`, `executor.py`, `config.py`）**：
+  - `HotObservationCache` 在 Windows 活跃租约期（`30s`）按需挂载 `SetWinEventHook` + `MsgWaitForMultipleObjects` 监听脏事件，空闲到期自动 `UnhookWinEvent` 休眠实现 `0% CPU`；`Observer.observe` 在 `hot_cache_enabled=true`（默认 `2.0s` TTL）下直接复用新鲜快照，`ActionExecutor` 执行写操作后立即主动失效关联缓存；
+  - `wait_for_ui_settle` 在真实写操作且 `observe_after=true` 之前执行轻量稳态等待（`ui_settle_enabled=true`，`ui_settle_max_ms=320`，受 `FailsafeMonitor` 毫秒级可中断保护），消除动画未落定导致的残影观测。
+- **后台无焦点工作台画中画（PiP）实时预览浮窗（`pip_overlay.py`, `observer.py`, `executor.py`, `server.py`）**：
+  - 新增点击穿透、默认截屏排除（`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone`）的右下角画中画预览卡（`DesktopPiPOverlay` / `MacOSPiPOverlay` / `_NoopPiPOverlay`）；
+  - 后台无焦点操控（`bg_ax`/`bg_uia`/`bg_msg`）且 `pip_preview=true` 时自动点亮并标记最新落点与动作状态，支持 `computer_policy(op="set_pip_preview")` 开关与 `release_hud` / Failsafe 同步收起，且已接入 `_suspend_overlays_if_needed` 防截屏自污染。
+- **会话级 `@App` 靶向围栏 & 原生 Antigravity MCP App 侧边栏控制台（`scope_pin.py`, `console_app.py`, `policy.py`, `hooks/pre_tool_use.py`, `server.py`）**：
+  - 新增 `ScopePinManager`（持久化于 `scope_pin.json`）：支持按 `target_hwnd` / `pid` / `process_name` / `target_title` 锁定目标应用并自动豁免同进程无标题弹出菜单；`PolicyEngine.check_write_permission` 在 `host_protected` 之后、白名单放行之前硬阻断越界目标（`tier="scope_pinned_out"`），`PreToolUse` Hook 对前台越界操作直接 `deny`；
+  - 严守 5 个顶层 `@mcp.tool` 契约不变，注册 `ui://agyuse/console.html`（`text/html;profile=mcp-app`，零外部 CDN 单文件 HTML）并在 `computer_policy` 上挂载 `CONSOLE_PANE_META`（`op` 默认 `"get"`，扩展至 16 项操作：新增 `pin_target` 免确认、`unpin_target` `force_ask`、`set_pip_preview` `force_ask`），实时聚合策略、Failsafe、围栏状态、可见窗口列表与脱敏审计日志。
+
 ## [v0.6.0] - 2026-12-20
 
 ### 对标 OpenAI Skydive & Codex Computer Use 的三大核心升级

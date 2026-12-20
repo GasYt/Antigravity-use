@@ -10,11 +10,12 @@ import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import mss
 from PIL import Image, ImageDraw
 
+from agyuse.config import load_policy_config
 from agyuse.dpi import (
     MonitorInfo,
     Rect,
@@ -23,8 +24,16 @@ from agyuse.dpi import (
     list_monitors,
 )
 from agyuse.failsafe import FailsafeMonitor
+from agyuse.hot_state import HotObservationCache
+from agyuse.ocr import (
+    is_native_ocr_available,
+    merge_uia_and_ocr_nodes,
+    recognize_image_ocr,
+)
 from agyuse.policy import WindowInfo, get_foreground_window_info, get_window_info, list_top_windows
 from agyuse.uia import UiaNode, capture_uia_tree
+
+_DEFAULT_RECOGNIZE_IMAGE_OCR = recognize_image_ocr
 
 try:
     from agyuse.background_win32 import capture_window_image, capture_window_printwindow
@@ -51,12 +60,14 @@ def _suspend_overlays_if_needed(
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
+    pip_overlay: Any = None,
 ):
-    """在 mss 截屏前检查 HUD/小鼠标/圈注层是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
+    """在 mss 截屏前检查 HUD/小鼠标/圈注层/PiP 浮窗是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
     suspended_hud = False
     suspended_cursor_obj = False
     suspended_cursor_global = False
     suspended_ann = False
+    suspended_pip = False
 
     if hud is not None:
         try:
@@ -99,9 +110,25 @@ def _suspend_overlays_if_needed(
         except Exception:
             pass
 
+    if pip_overlay is not None:
+        try:
+            if (
+                hasattr(pip_overlay, "is_capture_excluded")
+                and not pip_overlay.is_capture_excluded()
+            ):
+                pip_overlay.suspend_for_capture()
+                suspended_pip = True
+        except Exception:
+            pass
+
     try:
         yield
     finally:
+        if suspended_pip and pip_overlay is not None:
+            try:
+                pip_overlay.resume_after_capture()
+            except Exception:
+                pass
         if suspended_ann and annotation_overlay is not None:
             try:
                 annotation_overlay.resume_after_capture()
@@ -465,6 +492,73 @@ def _finalize_jpeg_image(
         img.close()
 
 
+def _capture_pil_for_ocr(
+    rect: Rect,
+    *,
+    target_hwnd: int | None = None,
+    hud: Any = None,
+    cursor_overlay: Any = None,
+    annotation_overlay: Any = None,
+    pip_overlay: Any = None,
+) -> Image.Image | None:
+    """抓取用于原生离线 OCR 兜底的目标区域 RGB PIL 图像（失败安全返回 None）。"""
+    enable_dpi_awareness()
+    if target_hwnd:
+        if sys.platform == "darwin":
+            try:
+                from agyuse import macos_quartz
+
+                img = macos_quartz.capture_window_quartz(int(target_hwnd))
+                if img is not None:
+                    return img
+            except Exception:
+                pass
+
+        if (
+            capture_window_printwindow is not None
+            and capture_window_printwindow is not _DEFAULT_CAPTURE_WINDOW_PRINTWINDOW
+        ):
+            try:
+                pw_res = capture_window_printwindow(int(target_hwnd), max_dim=0, quality=90)
+                if pw_res is not None:
+                    pw_bytes, _ = pw_res
+                    raw_img = Image.open(io.BytesIO(pw_bytes))
+                    try:
+                        return raw_img.convert("RGB")
+                    finally:
+                        raw_img.close()
+            except Exception:
+                pass
+
+        if capture_window_image is not None:
+            try:
+                img = capture_window_image(int(target_hwnd))
+                if img is not None:
+                    return img
+            except Exception:
+                pass
+
+    try:
+        with _suspend_overlays_if_needed(
+            hud=hud,
+            cursor_overlay=cursor_overlay,
+            annotation_overlay=annotation_overlay,
+            pip_overlay=pip_overlay,
+        ):
+            with mss.MSS() as sct:
+                shot = sct.grab(
+                    {
+                        "left": rect.left,
+                        "top": rect.top,
+                        "width": max(1, rect.width),
+                        "height": max(1, rect.height),
+                    }
+                )
+                return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    except Exception:
+        return None
+
+
 def _capture_jpeg(
     rect: Rect,
     max_dim: int,
@@ -476,6 +570,7 @@ def _capture_jpeg(
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
+    pip_overlay: Any = None,
 ) -> tuple[bytes, list[int]]:
     """抓取目标画面：指定 hwnd 时优先 capture_window_image（零二次编解码），支持密码遮罩、先缩放再标注与截屏防污染兜底。"""
     enable_dpi_awareness()
@@ -557,7 +652,10 @@ def _capture_jpeg(
         grab_rect = rect
 
     with _suspend_overlays_if_needed(
-        hud=hud, cursor_overlay=cursor_overlay, annotation_overlay=annotation_overlay
+        hud=hud,
+        cursor_overlay=cursor_overlay,
+        annotation_overlay=annotation_overlay,
+        pip_overlay=pip_overlay,
     ):
         with mss.MSS() as sct:
             shot = sct.grab(
@@ -590,12 +688,16 @@ class Observer:
         hud: Any = None,
         cursor_overlay: Any = None,
         annotation_overlay: Any = None,
+        hot_cache: HotObservationCache | None = None,
+        pip_overlay: Any = None,
     ) -> None:
         self._store = store
         self._failsafe = failsafe
         self._hud = hud
         self._cursor_overlay = cursor_overlay
         self._annotation_overlay = annotation_overlay
+        self._hot_cache = hot_cache if hot_cache is not None else HotObservationCache()
+        self._pip_overlay = pip_overlay
 
     def observe(
         self,
@@ -609,6 +711,7 @@ class Observer:
         compact: bool = True,
         crop_box: list[float] | None = None,
         diff: bool = True,
+        ocr_fallback: Literal["auto", "always", "off"] | None = None,
     ) -> tuple[dict, bytes | None]:
         """执行一次桌面观测，返回 (结构化元数据字典, 可选 JPEG 字节流)。"""
         enable_dpi_awareness()
@@ -625,6 +728,11 @@ class Observer:
         bound_win = target_win or fg
         bound_hwnd = bound_win.hwnd if bound_win else 0
 
+        cfg = load_policy_config()
+        effective_ocr = (
+            ocr_fallback if ocr_fallback in ("auto", "always", "off") else cfg.ocr_fallback
+        )
+
         prev_snap = (
             self._store.get_latest_for_target(bound_hwnd, target)
             if (compact and diff and include_uia and bound_hwnd)
@@ -633,34 +741,107 @@ class Observer:
 
         nodes: list[UiaNode] = []
         uia_truncated = False
-        if include_uia:
-            uia_hwnd = target_hwnd if target_hwnd is not None else (fg.hwnd if fg else None)
-            nodes, uia_truncated = capture_uia_tree(
-                target_hwnd=uia_hwnd,
-                target_rect=target_rect,
-                max_nodes=max(1, min(300, max_uia_nodes)),
-            )
+        ocr_img: Image.Image | None = None
+        try:
+            if include_uia:
+                uia_hwnd = target_hwnd if target_hwnd is not None else (fg.hwnd if fg else None)
+                max_nodes = max(1, min(300, max_uia_nodes))
+                cache_key = f"{target}|{uia_hwnd or 0}|{max_nodes}|{effective_ocr}"
+                cached: tuple[list[UiaNode], bool] | None = None
 
-        norm_crop = _normalize_crop_box(crop_box)
-        need_shot = include_screenshot or (
-            include_uia
-            and (len(nodes) == 0 or (auto_screenshot_on_sparse_uia and len(nodes) < 5))
-        )
-        jpeg_bytes: bytes | None = None
-        image_size: list[int] | None = None
-        if need_shot:
-            jpeg_bytes, image_size = _capture_jpeg(
-                rect=target_rect,
-                max_dim=image_max_dim,
-                nodes=nodes,
-                annotate_uia=annotate_uia,
-                quality=72,
-                target_hwnd=target_hwnd,
-                crop_box=norm_crop,
-                hud=self._hud,
-                cursor_overlay=self._cursor_overlay,
-                annotation_overlay=self._annotation_overlay,
+                if cfg.hot_cache_enabled and self._hot_cache is not None:
+                    self._hot_cache.touch_lease(30.0)
+                    cached = self._hot_cache.get_if_fresh(
+                        cache_key,
+                        hwnd=uia_hwnd,
+                        target_rect=target_rect,
+                        max_age_sec=cfg.hot_cache_max_age_sec,
+                    )
+
+                if cached is not None:
+                    nodes, uia_truncated = cached
+                else:
+                    nodes, uia_truncated = capture_uia_tree(
+                        target_hwnd=uia_hwnd,
+                        target_rect=target_rect,
+                        max_nodes=max_nodes,
+                    )
+                    need_ocr = (effective_ocr == "always") or (
+                        effective_ocr == "auto" and len(nodes) == 0
+                    )
+                    ocr_ready = is_native_ocr_available() or (
+                        recognize_image_ocr is not _DEFAULT_RECOGNIZE_IMAGE_OCR
+                    )
+                    if need_ocr and ocr_ready:
+                        ocr_img = _capture_pil_for_ocr(
+                            target_rect,
+                            target_hwnd=target_hwnd,
+                            hud=self._hud,
+                            cursor_overlay=self._cursor_overlay,
+                            annotation_overlay=self._annotation_overlay,
+                            pip_overlay=self._pip_overlay,
+                        )
+                        if ocr_img is not None:
+                            try:
+                                ocr_nodes = recognize_image_ocr(ocr_img, target_rect)
+                                if ocr_nodes:
+                                    nodes = merge_uia_and_ocr_nodes(nodes, ocr_nodes)
+                            except Exception:
+                                pass
+
+                    if cfg.hot_cache_enabled and self._hot_cache is not None:
+                        self._hot_cache.put(
+                            cache_key,
+                            hwnd=uia_hwnd,
+                            target_rect=target_rect,
+                            nodes=nodes,
+                            truncated=uia_truncated,
+                        )
+
+            norm_crop = _normalize_crop_box(crop_box)
+            need_shot = include_screenshot or (
+                include_uia
+                and (len(nodes) == 0 or (auto_screenshot_on_sparse_uia and len(nodes) < 5))
             )
+            jpeg_bytes: bytes | None = None
+            image_size: list[int] | None = None
+            if need_shot:
+                if (
+                    ocr_img is not None
+                    and capture_window_printwindow is _DEFAULT_CAPTURE_WINDOW_PRINTWINDOW
+                ):
+                    reused_img = ocr_img
+                    ocr_img = None
+                    if norm_crop is not None:
+                        reused_img = _crop_pil_image_norm(reused_img, norm_crop)
+                    jpeg_bytes, image_size = _finalize_jpeg_image(
+                        reused_img,
+                        max_dim=image_max_dim,
+                        nodes=nodes,
+                        annotate_uia=annotate_uia,
+                        quality=72,
+                        norm_crop=norm_crop,
+                    )
+                else:
+                    jpeg_bytes, image_size = _capture_jpeg(
+                        rect=target_rect,
+                        max_dim=image_max_dim,
+                        nodes=nodes,
+                        annotate_uia=annotate_uia,
+                        quality=72,
+                        target_hwnd=target_hwnd,
+                        crop_box=norm_crop,
+                        hud=self._hud,
+                        cursor_overlay=self._cursor_overlay,
+                        annotation_overlay=self._annotation_overlay,
+                        pip_overlay=self._pip_overlay,
+                    )
+        finally:
+            if ocr_img is not None:
+                try:
+                    ocr_img.close()
+                except Exception:
+                    pass
 
         snap = self._store.create(
             target=target,

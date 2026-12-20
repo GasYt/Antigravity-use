@@ -17,7 +17,14 @@ from agyuse.annotation_overlay import (
 )
 from agyuse.dpi import Rect, get_cursor_pos, get_monitor_for_hwnd, norm_to_physical
 from agyuse.failsafe import FailsafeMonitor
-from agyuse.observer import ObservationSnapshot, ObservationStore, Observer
+from agyuse.hot_state import HotObservationCache, wait_for_ui_settle
+from agyuse.observer import (
+    ObservationSnapshot,
+    ObservationStore,
+    Observer,
+    _capture_pil_for_ocr,
+)
+from agyuse.ocr import is_native_ocr_available, recognize_image_ocr
 from agyuse.policy import (
     PolicyEngine,
     WindowInfo,
@@ -86,6 +93,8 @@ else:
 
 MAX_BATCH_STEPS = 12
 MAX_WAIT_MS = 10000
+_DEFAULT_RECOGNIZE_IMAGE_OCR = recognize_image_ocr
+_VISUAL_ONLY_STEP_ACTIONS = frozenset({"wait", "annotate", "clear_annotations"})
 
 BackgroundMode = Literal["auto", "background", "foreground"]
 Direction = Literal["up", "down", "left", "right"]
@@ -273,6 +282,8 @@ class ActionExecutor:
         hud: DesktopOverlayHUD | None = None,
         cursor_overlay: AgentCursorOverlay | None = None,
         annotation_overlay: AnnotationOverlay | None = None,
+        hot_cache: HotObservationCache | None = None,
+        pip_overlay: Any = None,
     ) -> None:
         self._store = store
         self._observer = observer
@@ -281,6 +292,10 @@ class ActionExecutor:
         self._hud = hud
         self._cursor = cursor_overlay
         self._annotation = annotation_overlay
+        self._hot_cache = (
+            hot_cache if hot_cache is not None else getattr(observer, "_hot_cache", None)
+        )
+        self._pip = pip_overlay if pip_overlay is not None else getattr(observer, "_pip_overlay", None)
         self._last_cursor_pos: tuple[int, int] | None = None
         # 写操作串行互斥锁，防止并发 execute_action / execute_batch 争抢鼠标与焦点
         self._exec_lock = threading.RLock()
@@ -462,11 +477,134 @@ class ActionExecutor:
                 self._annotation.release()
             elif hasattr(self._annotation, "clear"):
                 self._annotation.clear()
+        if self._pip is not None:
+            try:
+                if hasattr(self._pip, "release"):
+                    self._pip.release()
+                elif hasattr(self._pip, "hide"):
+                    self._pip.hide()
+            except Exception:
+                pass
         if self._hud is not None:
             if hasattr(self._hud, "release"):
                 self._hud.release()
             else:
                 self._hud.hide()
+
+    def _invalidate_hot_cache(self, *hwnds: int | None) -> None:
+        """写入或切窗后立即失效受影响的 UIA 热缓存条目。"""
+        if self._hot_cache is None:
+            return
+        valid = {int(h) for h in hwnds if h}
+        if not valid:
+            self._hot_cache.invalidate(None)
+            return
+        for h in valid:
+            self._hot_cache.invalidate(h)
+
+    def _update_pip_preview(
+        self,
+        bound_win: WindowInfo | None,
+        *,
+        action_status: str,
+        point_px: tuple[int, int] | None = None,
+    ) -> None:
+        """后台无焦点操控期间在右下角点亮 PiP 画中画实时预览。"""
+        if self._pip is None or bound_win is None:
+            return
+        if not bool(getattr(self._policy.config, "pip_preview", True)):
+            return
+        pt_norm: tuple[float, float] | None = None
+        if point_px is not None and bound_win.rect.width > 0 and bound_win.rect.height > 0:
+            nx = max(
+                0.0,
+                min(
+                    1000.0,
+                    round((point_px[0] - bound_win.rect.left) / float(bound_win.rect.width) * 1000.0, 1),
+                ),
+            )
+            ny = max(
+                0.0,
+                min(
+                    1000.0,
+                    round((point_px[1] - bound_win.rect.top) / float(bound_win.rect.height) * 1000.0, 1),
+                ),
+            )
+            pt_norm = (nx, ny)
+        try:
+            self._pip.update_preview(
+                bound_win.hwnd,
+                process_name=bound_win.process,
+                action_status=action_status,
+                last_point_norm=pt_norm,
+            )
+        except Exception:
+            pass
+
+    def _settle_before_observe(self, snap: ObservationSnapshot, had_write: bool) -> None:
+        """在真实写操作后的 observe_after 之前执行轻量 UI 稳态等待。"""
+        if not had_write:
+            return
+        cfg = self._policy.config
+        if not bool(getattr(cfg, "ui_settle_enabled", True)):
+            return
+        max_ms = max(25, min(int(getattr(cfg, "ui_settle_max_ms", 320)), 260))
+
+        def _probe() -> str:
+            fg = get_foreground_window_info()
+            bound = get_window_info(snap.target_hwnd) if snap.target_hwnd else None
+            win = bound or fg
+            dirty_gen = self._hot_cache.dirty_generation if self._hot_cache is not None else 0
+            hwnd_gen = (
+                self._hot_cache.get_hwnd_generation(win.hwnd)
+                if (self._hot_cache is not None and win is not None and win.hwnd)
+                else 0
+            )
+            if win is None:
+                return f"none:{dirty_gen}"
+            return (
+                f"{win.hwnd}:{win.title}:{win.rect.left},{win.rect.top},"
+                f"{win.rect.right},{win.rect.bottom}:{fg.hwnd if fg else 0}:"
+                f"{dirty_gen}:{hwnd_gen}"
+            )
+
+        try:
+            wait_for_ui_settle(
+                probe_fn=_probe,
+                failsafe=self._failsafe,
+                min_wait_ms=25,
+                max_wait_ms=max_ms,
+                poll_interval_ms=45,
+                stable_streak=2,
+            )
+        except Exception:
+            pass
+
+    def _capture_ocr_nodes_for_selector(
+        self, target_hwnd: int | None, target_rect: Rect
+    ) -> list[UiaNode]:
+        """当常规 UIA 树为空时，抓取目标窗口图像执行一次原生离线 OCR 供动态选择器匹配。"""
+        if not is_native_ocr_available() and recognize_image_ocr is _DEFAULT_RECOGNIZE_IMAGE_OCR:
+            return []
+        ocr_img = _capture_pil_for_ocr(
+            target_rect,
+            target_hwnd=target_hwnd,
+            hud=self._hud,
+            cursor_overlay=self._cursor,
+            annotation_overlay=self._annotation,
+            pip_overlay=self._pip,
+        )
+        if ocr_img is None:
+            return []
+        try:
+            return recognize_image_ocr(ocr_img, target_rect)
+        except Exception:
+            return []
+        finally:
+            try:
+                ocr_img.close()
+            except Exception:
+                pass
 
     def _validate_lease(
         self, observation_id: str, allow_focus_change: bool
@@ -501,11 +639,18 @@ class ActionExecutor:
         return name_ok or aid_ok
 
     def _is_window_safe_to_inspect(self, win: WindowInfo | None) -> bool:
-        """判断候选窗口是否允许进行动态选择器 UIA 节点采集（阻断硬边界/提权/宿主保护窗口）。"""
+        """判断候选窗口是否允许进行动态选择器 UIA 节点采集（阻断硬边界/提权/宿主保护与 @App 围栏外窗口）。"""
         if win is None:
             return False
         tier = self._policy.classify_process(win.process, win.is_elevated)
-        return tier not in {"hard_block", "hard_block_elevated", "host_protected"}
+        if tier in {"hard_block", "hard_block_elevated", "host_protected"}:
+            return False
+        from agyuse.scope_pin import ScopePinManager
+
+        cfg_path = getattr(self._policy, "_config_path", None)
+        pin_path = (cfg_path.parent / "scope_pin.json") if cfg_path is not None else None
+        pin_ok, _ = ScopePinManager(path=pin_path).check_window_allowed(win)
+        return pin_ok
 
     def _precheck_selector_target(
         self,
@@ -624,6 +769,10 @@ class ActionExecutor:
             time_budget_sec=0.45,
         )
         collected.extend(main_nodes)
+        if not collected and getattr(self._policy.config, "ocr_fallback", "auto") != "off":
+            ocr_nodes = self._capture_ocr_nodes_for_selector(q_hwnd, q_rect)
+            if ocr_nodes:
+                collected.extend(ocr_nodes)
         return collected
 
     def _resolve_dynamic_selector(self, req: ActionRequest, snap: ObservationSnapshot) -> UiaNode:
@@ -898,6 +1047,29 @@ class ActionExecutor:
         background_mode: BackgroundMode = "auto",
         safety_acknowledgement: bool = False,
     ) -> dict:
+        res = self._execute_single_step_core(
+            req,
+            snap,
+            tool_name=tool_name,
+            background_mode=background_mode,
+            safety_acknowledgement=safety_acknowledgement,
+        )
+        act_name = str(res.get("action") or req.action).strip().lower()
+        if act_name not in _VISUAL_ONLY_STEP_ACTIONS and self._hot_cache is not None:
+            if act_name == "focus_window":
+                self._hot_cache.invalidate(None)
+            else:
+                self._invalidate_hot_cache(snap.target_hwnd, snap.foreground_hwnd)
+        return res
+
+    def _execute_single_step_core(
+        self,
+        req: ActionRequest,
+        snap: ObservationSnapshot,
+        tool_name: str,
+        background_mode: BackgroundMode = "auto",
+        safety_acknowledgement: bool = False,
+    ) -> dict:
         act = req.action.strip().lower()
         if act == "type_text_at":
             act = "type"
@@ -1082,6 +1254,11 @@ class ActionExecutor:
                                 from agyuse import macos_ax
 
                                 if macos_ax.background_click_ax(bound_win.hwnd, node):
+                                    self._update_pip_preview(
+                                        bound_win,
+                                        action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
+                                        point_px=(px, py),
+                                    )
                                     res_ax: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_ax"}
                                     if matched_meta is not None:
                                         res_ax["matched_node"] = matched_meta
@@ -1089,6 +1266,11 @@ class ActionExecutor:
                             except ImportError:
                                 pass
                         elif background_click_uia is not None and background_click_uia(bound_win.hwnd, node):
+                            self._update_pip_preview(
+                                bound_win,
+                                action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
+                                point_px=(px, py),
+                            )
                             res_uia: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_uia"}
                             if matched_meta is not None:
                                 res_uia["matched_node"] = matched_meta
@@ -1105,6 +1287,11 @@ class ActionExecutor:
                             and background_click_postmessage is not None
                             and background_click_postmessage(bound_win.hwnd, px, py, button=btn)
                         ):
+                            self._update_pip_preview(
+                                bound_win,
+                                action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
+                                point_px=(px, py),
+                            )
                             res_msg: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_msg"}
                             if matched_meta is not None:
                                 res_msg["matched_node"] = matched_meta
@@ -1390,6 +1577,11 @@ class ActionExecutor:
                     else:
                         ok_bg, used_bg = False, "unsupported_platform"
                     if ok_bg:
+                        self._update_pip_preview(
+                            bound_win,
+                            action_status=type_label,
+                            point_px=click_pt,
+                        )
                         res_tbg: dict[str, Any] = {"ok": True, "action": "type", "method": used_bg, "mode": "bg"}
                         if matched_meta is not None:
                             res_tbg["matched_node"] = matched_meta
@@ -1520,6 +1712,7 @@ class ActionExecutor:
                     and background_key is not None
                     and background_key(bound_win.hwnd, nav_vk)
                 ):
+                    self._update_pip_preview(bound_win, action_status=nav_label)
                     return {"ok": True, "action": act, "mode": "bg_msg"}
                 if background_mode == "background":
                     raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
@@ -1582,6 +1775,7 @@ class ActionExecutor:
                     except ValueError:
                         vk = 0
                     if vk and background_key(bound_win.hwnd, vk):
+                        self._update_pip_preview(bound_win, action_status=key_label)
                         return {"ok": True, "action": act, "keys": keys, "mode": "bg_msg"}
                 if background_mode == "background":
                     raise RuntimeError(f"按键 {keys} 不支持后台无焦点模式。")
@@ -1717,6 +1911,10 @@ class ActionExecutor:
 
             jpeg_bytes: bytes | None = None
             if observe_after:
+                had_write = (
+                    str(res.get("action", req.action)).strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS
+                )
+                self._settle_before_observe(snap, had_write)
                 obs_payload, jpeg_bytes = self._observer.observe(
                     target=snap.target,
                     include_screenshot=include_screenshot,
@@ -1760,6 +1958,7 @@ class ActionExecutor:
             soft_interrupt_result: dict | None = None
             selector_error_msg: str | None = None
             matched_nodes_by_step: list[dict[str, Any]] = []
+            had_write = False
             n_steps = len(steps)
 
             try:
@@ -1798,6 +1997,11 @@ class ActionExecutor:
                             safety_acknowledgement=safety_acknowledgement,
                         )
                         completed += 1
+                        if (
+                            str(step_res.get("action", step.action)).strip().lower()
+                            not in _VISUAL_ONLY_STEP_ACTIONS
+                        ):
+                            had_write = True
                         if "matched_node" in step_res:
                             matched_nodes_by_step.append(
                                 {"i": idx, "action": step.action, "matched_node": step_res["matched_node"]}
@@ -1944,6 +2148,7 @@ class ActionExecutor:
 
             jpeg_bytes: bytes | None = None
             if observe_after:
+                self._settle_before_observe(snap, had_write)
                 obs_payload, jpeg_bytes = self._observer.observe(
                     target=snap.target,
                     include_screenshot=include_screenshot,

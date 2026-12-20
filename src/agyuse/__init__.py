@@ -1,3 +1,3 @@
 """AGYUse: 原生 Google Antigravity Windows 桌面 Computer Use 插件包。"""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

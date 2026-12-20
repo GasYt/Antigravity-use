@@ -2,12 +2,12 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
   <p><strong>Native Windows &amp; macOS Computer Use Plugin for Google Antigravity</strong></p>
-  <p>Incremental UIA Diff (94%+ Smaller Multi-Turn Context) · Dynamic Selector Combos · Soft Human Yield · Aurora Annotations · Antigravity Aurora HUD</p>
+  <p>Incremental UIA Diff (94%+ Smaller Context) · Native Offline OCR Fallback · WinEvent Hot Cache · Background PiP Workbench · @App Scope Pinning · MCP App Console</p>
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-169%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 169 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.6.0-6366F1?style=flat-square" alt="Version v0.6.0" />
+    <img src="https://img.shields.io/badge/Tests-226%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 226 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.7.0-6366F1?style=flat-square" alt="Version v0.7.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -59,8 +59,8 @@
 
 | Dimension | Traditional Screenshot GUI Agents | AGYUse |
 | :--- | :--- | :--- |
-| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL + Incremental Diff (94%+ smaller multi-turn context) + on-demand HD `crop_box`** |
-| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` / macOS `Quartz CGWindow` background capture + focus-free UIA Pattern / `PostMessageW` / `AXUIElement`**, smooth-focusing allowlisted windows only when needed |
+| **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL + Incremental Diff (94%+ smaller) + WinEvent Hot Cache + Native Offline OCR Fallback (WinRT / Vision) + HD `crop_box`** |
+| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` / macOS `Quartz CGWindow` capture + focus-free control + bottom-right PiP live preview workbench** |
 | **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, plus **local dynamic semantic selectors** (`match_name`/`match_role`) for millisecond popup-menu combos |
 | **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → non-text-safe clipboard restore** |
 | **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor**; **Soft Yield** on physical mouse move (no deadlock) + **Single/Double `Esc` graded control** + `safety_decision` |
@@ -193,14 +193,14 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
-| **`computer_observe`** | Capture incremental-diff (`diff=true`) compact UIA DSL + optional `PrintWindow` / `crop_box` HD JPEG screenshot, issuing an `observation_id` | `target`, `compact`, `diff`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
+| **`computer_observe`** | Capture incremental-diff (`diff=true`) compact UIA DSL (with WinEvent hot cache & native offline OCR fallback) + optional `PrintWindow` / `crop_box` HD JPEG screenshot | `target`, `compact`, `diff`, `ocr_fallback`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
 | **`computer_act`** | Execute atomic `type_text_at`, `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, On-Screen Aurora Annotations (`annotate`/`clear_annotations`), dynamic selectors, & `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
-| **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms`), soft yield, & unified post-batch diff observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms` + OCR fallback), soft yield, UI settle wait, & post-batch diff observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | Read-only enumeration of monitors (resolution, DPI scale, refresh rate) and visible top-level windows | `include_minimized`, `process_filter` |
-| **`computer_policy`** | Manage 13 policy & overlay ops: allowlist (`allow_process`/`remove_process`), host protection, confirm mode/title keywords, virtual cursor, annotations & Aurora HUD (`release_hud`), auto-focus, and Failsafe hotkey/reset | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | Manage 16 policy, `@App` Scope Pinning & MCP App sidebar console (`ui://agyuse/console.html`) ops: allowlist, host protection, confirm mode/keywords, HUD/cursor/PiP preview (`release_hud`, `pin_target`, `unpin_target`), auto-focus, & Failsafe | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
-<summary>Click to expand all 21 <code>computer_act</code> actions &amp; 13 <code>computer_policy</code> operations</summary>
+<summary>Click to expand all 21 <code>computer_act</code> actions &amp; 16 <code>computer_policy</code> operations</summary>
 
 - **`computer_act` Actions (`action`)**:
   - **Mouse**: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`
@@ -209,9 +209,9 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
   - **On-Screen Aurora Annotations**: `annotate` (`aurora` / `step` / `confirm` / `laser_ring` with `annotate_box`), `clear_annotations`
   - **Window & Flow**: `focus_window`, `wait` (interruptible in milliseconds via soft yield or single/double `Esc`)
 - **`computer_policy` Operations (`op`)**:
-  - **Query & Allowlist**: `get`, `allow_process`, `remove_process`
+  - **Query, Scope Pin & Allowlist**: `get`, `pin_target`, `unpin_target`, `allow_process`, `remove_process`
   - **Safety Gating**: `set_confirm_mode` (`balanced` / `strict`), `set_protect_host_app`, `set_auto_approve_confirm_tier`, `set_confirm_title_keywords`
-  - **HUD & UX**: `set_visual_indicator`, `set_ambient_hud`, `set_auto_focus_target`, `release_hud`
+  - **HUD & UX**: `set_visual_indicator`, `set_ambient_hud`, `set_pip_preview`, `set_auto_focus_target`, `release_hud`
   - **Failsafe**: `set_failsafe_hotkey`, `reset_failsafe`
 
 </details>
@@ -274,7 +274,13 @@ Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json`
   "human_yield_threshold_px": 32,
   "human_yield_grace_ms": 280,
   "failsafe_esc_mode": "double_lock",
-  "esc_double_tap_ms": 450
+  "esc_double_tap_ms": 450,
+  "ocr_fallback": "auto",
+  "hot_cache_enabled": true,
+  "hot_cache_max_age_sec": 2.0,
+  "ui_settle_enabled": true,
+  "ui_settle_max_ms": 320,
+  "pip_preview": true
 }
 ```
 

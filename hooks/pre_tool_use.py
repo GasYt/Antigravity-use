@@ -125,6 +125,19 @@ def _load_policy() -> dict:
     return {}
 
 
+def _load_scope_pin() -> dict:
+    """读取会话级 @App 靶向围栏持久化状态（纯标准库实现，供 Hook 快速校验）。"""
+    pin_path = _get_data_dir() / "scope_pin.json"
+    if pin_path.exists():
+        try:
+            data = json.loads(pin_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
 def _normalize_process_name(name: str) -> str:
     """归一化进程名为纯基名小写（兼容完整路径、正反斜杠与 macOS .app 后缀）。"""
     raw = (name or "").strip().replace("\\", "/").rstrip("/")
@@ -348,6 +361,14 @@ def evaluate(
         op = str(args.get("op") or "get").lower()
         if op == "get":
             return {"decision": "allow"}
+        if op == "pin_target":
+            # 未锁定时直接放行收紧作用域；已锁定时禁止 Agent 静默覆盖/切换围栏目标逃逸
+            if bool(_load_scope_pin().get("pinned", False)):
+                return {
+                    "decision": "force_ask",
+                    "reason": "当前已锁定 @App 靶向围栏，变更或覆盖锁定目标需要人工显式确认。",
+                }
+            return {"decision": "allow"}
         if op == "release_hud":
             extra_keys = sorted(
                 k for k, v in args.items() if k not in _RELEASE_HUD_ALLOWED_KEYS and v is not None
@@ -429,6 +450,17 @@ def evaluate(
             return {
                 "decision": "deny",
                 "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
+            }
+
+    # 会话级 @App 靶向围栏：若已锁定目标且处于显式前台模式且当前前台进程明显违背锁定进程，直接拦截；
+    # auto/background 模式交由进程内 PolicyEngine 针对实际绑定 hwnd 精确校验。
+    pin_data = _load_scope_pin()
+    if bool(pin_data.get("pinned", False)) and bg_mode == "foreground":
+        pin_proc = _normalize_process_name(str(pin_data.get("target_process") or ""))
+        if pin_proc and proc and proc != pin_proc:
+            return {
+                "decision": "deny",
+                "reason": f"@App 靶向围栏已锁定应用 {pin_proc}，前台模式拒绝跨应用操作 {proc}。",
             }
 
     # 纯视觉圈注导览不注入任何键鼠输入（安全等级对齐只读观测）：

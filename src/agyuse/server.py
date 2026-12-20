@@ -24,11 +24,25 @@ from agyuse.config import (  # noqa: E402,I001
     normalize_process_name,
     save_policy_config,
 )
+from agyuse.console_app import (  # noqa: E402,I001
+    CONSOLE_APP_URI,
+    CONSOLE_MIME_TYPE,
+    CONSOLE_PANE_META,
+    build_console_state,
+    get_console_app_html,
+)
 from agyuse.dpi import get_monitor_for_hwnd, list_monitors, rect_to_norm  # noqa: E402,I001
 from agyuse.executor import ActionExecutor, ActionRequest  # noqa: E402,I001
 from agyuse.failsafe import FailsafeMonitor  # noqa: E402,I001
+from agyuse.hot_state import HotObservationCache  # noqa: E402,I001
 from agyuse.observer import ObservationStore, Observer  # noqa: E402,I001
-from agyuse.policy import PolicyEngine, list_top_windows  # noqa: E402,I001
+from agyuse.pip_overlay import create_platform_pip_overlay  # noqa: E402,I001
+from agyuse.policy import (  # noqa: E402,I001
+    PolicyEngine,
+    get_window_info,
+    list_top_windows,
+)
+from agyuse.scope_pin import ScopePinManager  # noqa: E402,I001
 
 
 class _NoopOverlay:
@@ -180,19 +194,21 @@ class BatchStepModel(BaseModel):
 _hud = _PlatformOverlayHUD(idle_hide_sec=12.0)
 _cursor_overlay = _PlatformCursorOverlay()
 _annotation_overlay = _PlatformAnnotationOverlay()
+try:
+    _pip_overlay: Any = create_platform_pip_overlay()
+except Exception:
+    _pip_overlay = _NoopOverlay()
+_hot_cache = HotObservationCache()
 
 
 def _cleanup_overlays() -> None:
+    for overlay in (_pip_overlay, _annotation_overlay, _cursor_overlay, _hud):
+        try:
+            overlay.close()
+        except Exception:
+            pass
     try:
-        _annotation_overlay.close()
-    except Exception:
-        pass
-    try:
-        _cursor_overlay.close()
-    except Exception:
-        pass
-    try:
-        _hud.close()
+        _hot_cache.close()
     except Exception:
         pass
 
@@ -202,8 +218,11 @@ atexit.register(_cleanup_overlays)
 
 def _on_failsafe_trip() -> None:
     release_all_inputs()
-    _annotation_overlay.hide()
-    _cursor_overlay.hide()
+    for overlay in (_pip_overlay, _annotation_overlay, _cursor_overlay):
+        try:
+            overlay.hide()
+        except Exception:
+            pass
     hide_agent_cursor()
     _hud.hide()
 
@@ -217,6 +236,8 @@ _observer = Observer(
     hud=_hud,
     cursor_overlay=_cursor_overlay,
     annotation_overlay=_annotation_overlay,
+    hot_cache=_hot_cache,
+    pip_overlay=_pip_overlay,
 )
 _executor = ActionExecutor(
     store=_store,
@@ -226,6 +247,8 @@ _executor = ActionExecutor(
     hud=_hud,
     cursor_overlay=_cursor_overlay,
     annotation_overlay=_annotation_overlay,
+    hot_cache=_hot_cache,
+    pip_overlay=_pip_overlay,
 )
 
 
@@ -258,6 +281,38 @@ def _format_result(payload: dict[str, Any], jpeg_bytes: bytes | None) -> Any:
     return text
 
 
+@mcp.resource(
+    CONSOLE_APP_URI,
+    name="agyuse_console",
+    title="AGYUse 控制台",
+    description="原生 Antigravity MCP App 侧边栏安全策略、靶向围栏与实时审计控制台。",
+    mime_type=CONSOLE_MIME_TYPE,
+)
+def agyuse_console_resource() -> str:
+    """提供零外部 CDN、严格符合 MCP Apps CSP 的侧边栏控制台单文件 HTML。"""
+    return get_console_app_html()
+
+
+PolicyOp = Literal[
+    "get",
+    "allow_process",
+    "remove_process",
+    "set_confirm_mode",
+    "set_protect_host_app",
+    "set_auto_approve_confirm_tier",
+    "set_visual_indicator",
+    "set_ambient_hud",
+    "set_pip_preview",
+    "set_auto_focus_target",
+    "release_hud",
+    "set_confirm_title_keywords",
+    "set_failsafe_hotkey",
+    "reset_failsafe",
+    "pin_target",
+    "unpin_target",
+]
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="观测桌面与窗口",
@@ -284,6 +339,13 @@ def computer_observe(
         ),
     ] = None,
     diff: bool = True,
+    ocr_fallback: Annotated[
+        Literal["auto", "always", "off"] | None,
+        Field(
+            default=None,
+            description="原生离线 OCR 兜底策略：auto(UIA 稀疏时自动启用)/always/off。",
+        ),
+    ] = None,
 ) -> Any:
     """观测桌面/窗口（支持 hwnd:N/process:app、crop_box 局部原图与 diff 增量差分），返回紧凑 UIA 与 observation_id。"""
     clamped_dim = max(240, min(1920, int(image_max_dim)))
@@ -298,6 +360,7 @@ def computer_observe(
         compact=compact,
         crop_box=crop_box,
         diff=diff,
+        ocr_fallback=ocr_fallback,
     )
     return _format_result(payload, jpeg_bytes)
 
@@ -494,6 +557,101 @@ def computer_windows(
     )
 
 
+def _build_policy_console_payload(
+    cfg: Any,
+    *,
+    op_name: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构建兼容历史字段与 MCP App 侧边栏控制台全量状态的结构化返回载荷。"""
+    policy_path = getattr(_policy, "_config_path", None)
+    audit_path = getattr(_policy, "_audit_path", None) or get_audit_log_path()
+    pin_path = (policy_path.parent / "scope_pin.json") if policy_path is not None else None
+    pin_status = ScopePinManager(path=pin_path).status()
+
+    fs_raw = _failsafe.status()
+    fs_for_console = {
+        **fs_raw,
+        "human_yield_active": bool(
+            fs_raw.get("human_yield_active") or fs_raw.get("human_yielded")
+        ),
+        "human_yield_reason": fs_raw.get("human_yield_reason") or fs_raw.get("yield_reason", ""),
+    }
+
+    win_dicts: list[dict[str, Any]] = []
+    try:
+        for w in list_top_windows(include_minimized=False):
+            tier = _policy.classify_process(w.process, w.is_elevated)
+            win_dicts.append(w.to_dict(policy_tier=tier))
+    except Exception:
+        win_dicts = []
+
+    raw_policy_dict: dict[str, Any] = {
+        "platform": sys.platform,
+        "allowlist": cfg.allowlist,
+        "confirm_required": cfg.confirm_required,
+        "host_processes": cfg.host_processes,
+        "protect_host_app": cfg.protect_host_app,
+        "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
+        "confirm_mode": cfg.confirm_mode,
+        "confirm_hotkeys": cfg.confirm_hotkeys,
+        "confirm_title_keywords": cfg.confirm_title_keywords,
+        "visual_indicator": cfg.visual_indicator,
+        "ambient_hud": cfg.ambient_hud,
+        "pip_preview": cfg.pip_preview,
+        "ocr_fallback": cfg.ocr_fallback,
+        "hot_cache_enabled": cfg.hot_cache_enabled,
+        "hot_cache_max_age_sec": cfg.hot_cache_max_age_sec,
+        "ui_settle_enabled": cfg.ui_settle_enabled,
+        "ui_settle_max_ms": cfg.ui_settle_max_ms,
+        "auto_focus_target": cfg.auto_focus_target,
+        "failsafe_hotkey": cfg.failsafe_hotkey,
+        "failsafe_corner": cfg.failsafe_corner,
+        "human_yield_enabled": cfg.human_yield_enabled,
+        "human_yield_threshold_px": cfg.human_yield_threshold_px,
+        "human_yield_grace_ms": cfg.human_yield_grace_ms,
+        "failsafe_esc_mode": cfg.failsafe_esc_mode,
+        "esc_double_tap_ms": cfg.esc_double_tap_ms,
+    }
+    console_state = build_console_state(
+        policy_data=raw_policy_dict,
+        failsafe_status=fs_for_console,
+        pin_status=pin_status,
+        windows=win_dicts,
+        audit_log_path=audit_path,
+    )
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        **raw_policy_dict,
+        "version": console_state["version"],
+        "generated_at": console_state["generated_at"],
+        "policy": console_state["policy"],
+        "failsafe": {**fs_raw, **console_state["failsafe"]},
+        "pin": console_state["pin"],
+        "windows": console_state["windows"],
+        "audit_entries": console_state["audit_entries"],
+        "audit_count": console_state["audit_count"],
+        "recent_audit": console_state["audit_entries"],
+        "audit_log_path": str(audit_path),
+    }
+    if op_name is not None:
+        payload["op"] = op_name
+    if extra:
+        payload.update(extra)
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            payload["macos_permissions"] = macos_quartz.check_macos_permissions()
+        except ImportError:
+            payload["macos_permissions"] = {
+                "accessibility": False,
+                "screen_recording": False,
+            }
+    return payload
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="管理安全策略与 HUD",
@@ -501,23 +659,13 @@ def computer_windows(
         destructive_hint=True,
         idempotent_hint=False,
         open_world_hint=False,
-    )
+    ),
+    meta=CONSOLE_PANE_META,
 )
 def computer_policy(
-    op: Literal[
-        "get",
-        "allow_process",
-        "remove_process",
-        "set_confirm_mode",
-        "set_protect_host_app",
-        "set_auto_approve_confirm_tier",
-        "set_visual_indicator",
-        "set_ambient_hud",
-        "set_auto_focus_target",
-        "release_hud",
-        "set_confirm_title_keywords",
-        "set_failsafe_hotkey",
-        "reset_failsafe",
+    op: Annotated[
+        PolicyOp,
+        Field(description="策略操作类型（默认 get 返回控制台全量状态）。"),
     ] = "get",
     process_name: str | None = None,
     confirm_mode: Literal["balanced", "strict"] | None = None,
@@ -525,46 +673,17 @@ def computer_policy(
     keywords: list[str] | None = None,
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] | None = None,
     reason: str | None = None,
+    target_hwnd: int | None = None,
+    target_title: str | None = None,
 ) -> str:
-    """查询或管理策略（白名单/宿主保护/HUD/自动聚焦/Failsafe）。"""
-    cfg = load_policy_config()
+    """查询或管理策略（白名单/宿主保护/HUD/PiP 预览/@App 靶向围栏/自动聚焦/Failsafe）。"""
+    policy_path = getattr(_policy, "_config_path", None)
+    pin_path = (policy_path.parent / "scope_pin.json") if policy_path is not None else None
+    pin_mgr = ScopePinManager(path=pin_path)
+    cfg = load_policy_config(policy_path)
 
     if op == "get":
-        payload: dict[str, Any] = {
-            "ok": True,
-            "platform": sys.platform,
-            "allowlist": cfg.allowlist,
-            "confirm_required": cfg.confirm_required,
-            "host_processes": cfg.host_processes,
-            "protect_host_app": cfg.protect_host_app,
-            "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
-            "confirm_mode": cfg.confirm_mode,
-            "confirm_hotkeys": cfg.confirm_hotkeys,
-            "confirm_title_keywords": cfg.confirm_title_keywords,
-            "visual_indicator": cfg.visual_indicator,
-            "ambient_hud": cfg.ambient_hud,
-            "auto_focus_target": cfg.auto_focus_target,
-            "failsafe_hotkey": cfg.failsafe_hotkey,
-            "failsafe_corner": cfg.failsafe_corner,
-            "human_yield_enabled": cfg.human_yield_enabled,
-            "human_yield_threshold_px": cfg.human_yield_threshold_px,
-            "human_yield_grace_ms": cfg.human_yield_grace_ms,
-            "failsafe_esc_mode": cfg.failsafe_esc_mode,
-            "esc_double_tap_ms": cfg.esc_double_tap_ms,
-            "failsafe": _failsafe.status(),
-            "audit_log_path": str(get_audit_log_path()),
-        }
-        if sys.platform == "darwin":
-            try:
-                from agyuse import macos_quartz
-
-                payload["macos_permissions"] = macos_quartz.check_macos_permissions()
-            except ImportError:
-                payload["macos_permissions"] = {
-                    "accessibility": False,
-                    "screen_recording": False,
-                }
-        return _dumps(payload)
+        return _dumps(_build_policy_console_payload(cfg))
 
     def _invalid_policy_arg(error_msg: str, target_hint: str = "") -> str:
         """记录策略参数校验失败审计日志并返回统一错误 JSON。"""
@@ -583,33 +702,33 @@ def computer_policy(
             cfg.allowlist.append(proc)
         if proc in cfg.confirm_required:
             cfg.confirm_required = [p for p in cfg.confirm_required if p != proc]
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "remove_process":
         proc = normalize_process_name(process_name or "")
         if not proc:
             return _invalid_policy_arg("缺少 process_name")
         cfg.allowlist = [p for p in cfg.allowlist if p != proc]
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "set_confirm_mode":
         if confirm_mode not in ("balanced", "strict"):
             return _invalid_policy_arg("confirm_mode 必须为 balanced 或 strict")
         cfg.confirm_mode = confirm_mode
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "set_protect_host_app":
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.protect_host_app = bool(enabled)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "set_auto_approve_confirm_tier":
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.auto_approve_confirm_tier = bool(enabled)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "set_visual_indicator":
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.visual_indicator = bool(enabled)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
         if not cfg.visual_indicator:
             _cursor_overlay.hide()
             hide_agent_cursor()
@@ -617,15 +736,23 @@ def computer_policy(
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.ambient_hud = bool(enabled)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
         if not cfg.ambient_hud:
             _hud.hide()
+    elif op == "set_pip_preview":
+        if enabled is None:
+            return _invalid_policy_arg("缺少 enabled 布尔值")
+        cfg.pip_preview = bool(enabled)
+        save_policy_config(cfg, path=policy_path)
+        if not cfg.pip_preview:
+            _pip_overlay.hide()
     elif op == "set_auto_focus_target":
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.auto_focus_target = bool(enabled)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "release_hud":
+        _pip_overlay.release()
         _annotation_overlay.release()
         _cursor_overlay.release()
         hide_agent_cursor()
@@ -638,39 +765,54 @@ def computer_policy(
                 "hud_visible": _hud.is_visible(),
                 "cursor_visible": _cursor_overlay.is_visible(),
                 "annotation_visible": _annotation_overlay.is_visible(),
+                "pip_visible": _pip_overlay.is_visible(),
             }
         )
     elif op == "set_confirm_title_keywords":
         if keywords is None:
             return _invalid_policy_arg("缺少 keywords 列表")
         cfg.confirm_title_keywords = list(keywords)
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "set_failsafe_hotkey":
         if failsafe_hotkey not in ("esc", "ctrl+alt+esc", "none"):
             return _invalid_policy_arg("failsafe_hotkey 无效")
         cfg.failsafe_hotkey = failsafe_hotkey
-        save_policy_config(cfg)
+        save_policy_config(cfg, path=policy_path)
     elif op == "reset_failsafe":
         res = _failsafe.reset(reason or "manual reset via computer_policy")
         _policy.write_audit_log("computer_policy", "reset_failsafe", None, True, "policy", reason or "")
-        return _dumps({"ok": True, **res, "failsafe": _failsafe.status()})
+        return _dumps(_build_policy_console_payload(cfg, op_name="reset_failsafe", extra=res))
+    elif op == "pin_target":
+        resolved_win = None
+        if target_hwnd is not None and int(target_hwnd) > 0:
+            try:
+                resolved_win = get_window_info(int(target_hwnd))
+            except Exception:
+                resolved_win = None
+        pin_proc = process_name or (resolved_win.process if resolved_win else "")
+        pin_pid = resolved_win.pid if resolved_win else 0
+        pin_title = target_title if target_title is not None else (resolved_win.title if resolved_win else "")
+        try:
+            pin_mgr.pin(
+                hwnd=int(target_hwnd or 0),
+                pid=pin_pid,
+                process=pin_proc,
+                title=pin_title,
+            )
+        except ValueError as exc:
+            return _invalid_policy_arg(str(exc), str(target_hwnd or process_name or target_title or ""))
+    elif op == "unpin_target":
+        pin_mgr.unpin()
 
-    _policy.write_audit_log("computer_policy", op, None, True, "policy", reason or (process_name or ""))
-    return _dumps(
-        {
-            "ok": True,
-            "op": op,
-            "allowlist": cfg.allowlist,
-            "protect_host_app": cfg.protect_host_app,
-            "auto_approve_confirm_tier": cfg.auto_approve_confirm_tier,
-            "visual_indicator": cfg.visual_indicator,
-            "ambient_hud": cfg.ambient_hud,
-            "auto_focus_target": cfg.auto_focus_target,
-            "confirm_title_keywords": cfg.confirm_title_keywords,
-            "confirm_mode": cfg.confirm_mode,
-            "failsafe_hotkey": cfg.failsafe_hotkey,
-        }
+    _policy.write_audit_log(
+        "computer_policy",
+        op,
+        None,
+        True,
+        "policy",
+        reason or (process_name or (f"hwnd:{target_hwnd}" if target_hwnd else (target_title or ""))),
     )
+    return _dumps(_build_policy_console_payload(cfg, op_name=op))
 
 
 def main() -> None:
