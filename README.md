@@ -6,8 +6,8 @@
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-269%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 269 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.8.0-6366F1?style=flat-square" alt="Version v0.8.0" />
+    <img src="https://img.shields.io/badge/Tests-314%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 314 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.8.1-6366F1?style=flat-square" alt="Version v0.8.1" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />

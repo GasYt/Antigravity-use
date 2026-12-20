@@ -55,11 +55,13 @@ _HOTKEY_ALIASES: dict[str, str] = {
     "rwin": "win",
     "meta": "win",
     "super": "win",
+    "command": "cmd",
+    "cmd": "cmd",
     "escape": "esc",
     "return": "enter",
     "delete": "del",
 }
-_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+_MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3, "cmd": 4}
 
 if sys.platform == "win32":
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -331,14 +333,26 @@ def get_window_info(hwnd: int, fg_hwnd: int | None = None) -> WindowInfo | None:
     if fg_hwnd is None:
         fg_hwnd = int(user32.GetForegroundWindow())
 
+    is_min = bool(user32.IsIconic(hwnd))
+    rect_val = Rect(rect_c.left, rect_c.top, rect_c.right, rect_c.bottom)
+    if not is_min:
+        try:
+            from agyuse.dpi import get_extended_frame_bounds
+
+            ext_rect = get_extended_frame_bounds(int(hwnd))
+            if ext_rect is not None and ext_rect.width > 0 and ext_rect.height > 0:
+                rect_val = ext_rect
+        except Exception:
+            pass
+
     return WindowInfo(
         hwnd=int(hwnd),
         pid=int(pid.value),
         process=get_process_name_by_pid(int(pid.value)),
         title=title,
-        rect=Rect(rect_c.left, rect_c.top, rect_c.right, rect_c.bottom),
+        rect=rect_val,
         is_foreground=(int(hwnd) == int(fg_hwnd)),
-        is_minimized=bool(user32.IsIconic(hwnd)),
+        is_minimized=is_min,
         is_elevated=is_process_elevated(int(pid.value)),
     )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import dataclasses
 import difflib
 import importlib
 import importlib.util
@@ -35,6 +36,10 @@ _ORIG_SUBPROCESS_POPEN = subprocess.Popen
 
 # 疑似密码掩码字符集（全由圆点/星号等遮罩符号组成时进行清洗保护）
 _PASSWORD_MASK_RE = re.compile(r"^[•●○·∗*]{2,}$|^[•●]$")
+_KV_PASSWORD_MASK_RE = re.compile(
+    r"((?:password|passwd|pass|pwd|secret|token|pin|密码|口令)(?:\s*[:：=]\s*|\s+))([•●○·∗*]{2,})",
+    re.IGNORECASE,
+)
 
 # Windows PowerShell 5.1 常驻热管道 WinRT OCR 循环脚本（零磁盘临时文件、内存流解码）
 _WINRT_OCR_WARM_PS_SCRIPT = r"""
@@ -285,13 +290,15 @@ if ($items.Count -eq 0) {
 
 
 def _sanitize_ocr_text(raw_text: str) -> str:
-    """清洗 OCR 识别文本并对疑似密码掩码字符（如全 •/*）做脱敏过滤。"""
+    """清洗 OCR 识别文本并对纯掩码及键值型密码掩码（如 密码: ••••••）做脱敏处理。"""
     text = (raw_text or "").strip()
     if not text:
         return ""
     compact = "".join(text.split())
     if _PASSWORD_MASK_RE.match(compact):
         return ""
+    if _KV_PASSWORD_MASK_RE.search(text):
+        return _KV_PASSWORD_MASK_RE.sub(r"\1[REDACTED_PASSWORD]", text)
     return text
 
 
@@ -459,6 +466,13 @@ class _PersistentWinRtOcrWorker:
             except Exception:
                 pass
 
+        if not graceful and proc.poll() is None:
+            # 非优雅强杀：先终止子进程解除管道阻塞，再关闭流避免 BufferedWriter 内部锁死锁
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
         for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
             if pipe is not None:
                 try:
@@ -475,6 +489,11 @@ class _PersistentWinRtOcrWorker:
         if proc.poll() is None:
             try:
                 proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+        elif not graceful:
+            try:
                 proc.wait(timeout=0.5)
             except Exception:
                 pass
@@ -580,11 +599,30 @@ class _PersistentWinRtOcrWorker:
                 enc_img.close()
 
     def recognize(self, img: Image.Image, *, timeout_sec: float = 2.0) -> list[dict[str, Any]]:
-        """通过常驻热管道执行内存流 WinRT OCR 识别，超时或崩溃时自动强杀并等待下次重建。"""
+        """通过常驻热管道执行内存流 WinRT OCR 识别，支持大图等比缩放、管道防死锁与超时强杀自愈。"""
         if img is None or img.width <= 0 or img.height <= 0:
             return []
 
-        png_b64 = self._encode_image_png_b64(img)
+        orig_w, orig_h = int(img.width), int(img.height)
+        max_side = max(orig_w, orig_h)
+        scale_x = 1.0
+        scale_y = 1.0
+        work_img = img
+        if max_side > 2200:
+            ratio = 2200.0 / float(max_side)
+            scaled_w = max(1, int(round(orig_w * ratio)))
+            scaled_h = max(1, int(round(orig_h * ratio)))
+            resampling = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+            work_img = img.resize((scaled_w, scaled_h), resample=resampling)
+            scale_x = orig_w / float(scaled_w)
+            scale_y = orig_h / float(scaled_h)
+
+        try:
+            png_b64 = self._encode_image_png_b64(work_img)
+        finally:
+            if work_img is not img:
+                work_img.close()
+
         timeout = max(0.1, float(timeout_sec))
 
         with self._call_lock:
@@ -608,12 +646,40 @@ class _PersistentWinRtOcrWorker:
 
             try:
                 req_line = json.dumps({"id": req_id, "png_b64": png_b64}, separators=(",", ":")) + "\n"
-                if proc.stdin is None:
+                stdin_pipe = getattr(proc, "stdin", None)
+                if stdin_pipe is None:
                     raise OSError("worker stdin unavailable")
-                proc.stdin.write(req_line)
-                proc.stdin.flush()
 
-                resp = resp_q.get(timeout=timeout)
+                deadline = time.monotonic() + timeout
+                write_err: list[BaseException] = []
+                write_done = threading.Event()
+
+                def _write_task() -> None:
+                    try:
+                        stdin_pipe.write(req_line)
+                        stdin_pipe.flush()
+                    except BaseException as exc:
+                        write_err.append(exc)
+                    finally:
+                        write_done.set()
+
+                writer = threading.Thread(
+                    target=_write_task,
+                    name="agyuse-winrt-ocr-writer",
+                    daemon=True,
+                )
+                writer.start()
+                if not write_done.wait(timeout=timeout):
+                    with self._state_lock:
+                        if self._proc is proc:
+                            self._shutdown_proc_locked(graceful=False)
+                    writer.join(timeout=0.2)
+                    return []
+                if write_err:
+                    raise write_err[0]
+
+                remaining = max(0.05, deadline - time.monotonic())
+                resp = resp_q.get(timeout=remaining)
                 if resp is None:
                     with self._state_lock:
                         if self._proc is proc:
@@ -623,10 +689,19 @@ class _PersistentWinRtOcrWorker:
                     return []
                 raw_items = resp.get("items")
                 if isinstance(raw_items, dict):
-                    return _normalize_ocr_items([raw_items])
-                if isinstance(raw_items, list):
-                    return _normalize_ocr_items(raw_items)
-                return []
+                    items = _normalize_ocr_items([raw_items])
+                elif isinstance(raw_items, list):
+                    items = _normalize_ocr_items(raw_items)
+                else:
+                    return []
+
+                if scale_x != 1.0 or scale_y != 1.0:
+                    for item in items:
+                        item["x"] = round(item["x"] * scale_x, 2)
+                        item["y"] = round(item["y"] * scale_y, 2)
+                        item["w"] = round(item["w"] * scale_x, 2)
+                        item["h"] = round(item["h"] * scale_y, 2)
+                return items
             except queue.Empty:
                 with self._state_lock:
                     if self._proc is proc:
@@ -1019,44 +1094,54 @@ def merge_uia_and_ocr_nodes(
     *,
     iou_threshold: float = 0.45,
     center_inside_skip: bool = True,
+    max_nodes: int | None = None,
 ) -> list[UiaNode]:
     """合并原生 UIA 节点与 OCR 补充节点，剔除重复识别文本并保持 UIA 在前、OCR 在后。"""
     if not uia_nodes:
-        return list(ocr_nodes)
-    if not ocr_nodes:
-        return list(uia_nodes)
+        merged = list(ocr_nodes)
+    elif not ocr_nodes:
+        merged = list(uia_nodes)
+    else:
+        kept_ocr: list[UiaNode] = []
+        for ocr_node in ocr_nodes:
+            ocr_rect = ocr_node.physical_rect
+            ocr_cx = (ocr_rect.left + ocr_rect.right) / 2.0
+            ocr_cy = (ocr_rect.top + ocr_rect.bottom) / 2.0
 
-    kept_ocr: list[UiaNode] = []
-    for ocr_node in ocr_nodes:
-        ocr_rect = ocr_node.physical_rect
-        ocr_cx = (ocr_rect.left + ocr_rect.right) / 2.0
-        ocr_cy = (ocr_rect.top + ocr_rect.bottom) / 2.0
+            is_duplicate = False
+            for uia_node in uia_nodes:
+                uia_rect = uia_node.physical_rect
+                if uia_rect.width <= 0 or uia_rect.height <= 0:
+                    continue
 
-        is_duplicate = False
-        for uia_node in uia_nodes:
-            uia_rect = uia_node.physical_rect
-            if uia_rect.width <= 0 or uia_rect.height <= 0:
-                continue
+                has_text = bool((uia_node.name or "").strip() or (uia_node.value or "").strip())
+                if has_text and _rect_iou(uia_rect, ocr_rect) >= iou_threshold:
+                    is_duplicate = True
+                    break
 
-            has_text = bool((uia_node.name or "").strip() or (uia_node.value or "").strip())
-            if has_text and _rect_iou(uia_rect, ocr_rect) >= iou_threshold:
-                is_duplicate = True
-                break
+                is_non_container = (
+                    uia_node.role in INTERACTIVE_ROLES or uia_node.role not in CONTAINER_ROLES
+                )
+                if (
+                    center_inside_skip
+                    and has_text
+                    and is_non_container
+                    and _point_inside_rect(ocr_cx, ocr_cy, uia_rect)
+                    and _texts_highly_overlap(uia_node.name, uia_node.value, ocr_node.name)
+                ):
+                    is_duplicate = True
+                    break
 
-            is_non_container = (
-                uia_node.role in INTERACTIVE_ROLES or uia_node.role not in CONTAINER_ROLES
-            )
-            if (
-                center_inside_skip
-                and has_text
-                and is_non_container
-                and _point_inside_rect(ocr_cx, ocr_cy, uia_rect)
-                and _texts_highly_overlap(uia_node.name, uia_node.value, ocr_node.name)
-            ):
-                is_duplicate = True
-                break
+            if not is_duplicate:
+                kept_ocr.append(ocr_node)
 
-        if not is_duplicate:
-            kept_ocr.append(ocr_node)
+        merged = list(uia_nodes) + kept_ocr
 
-    return list(uia_nodes) + kept_ocr
+    if max_nodes is not None and int(max_nodes) > 0:
+        limit = int(max_nodes)
+        truncated = merged[:limit]
+        return [
+            dataclasses.replace(node, ref_id=f"e{idx}")
+            for idx, node in enumerate(truncated, start=1)
+        ]
+    return merged

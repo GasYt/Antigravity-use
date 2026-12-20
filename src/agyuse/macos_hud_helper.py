@@ -22,6 +22,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -243,14 +244,24 @@ class HelperRuntime:
         # --- Cursor ---
         elif cmd == "cursor_move":
             cursor = self._ensure_cursor(payload)
+            raw_lbl = (
+                payload.get("action_label")
+                if payload.get("action_label") is not None
+                else payload.get("label")
+            )
+            cursor_kwargs: dict[str, Any] = {
+                "smooth": bool(payload.get("smooth", True)),
+                "idle_sec": float(payload.get("idle_sec", 2.0)),
+                "label": str(raw_lbl or ""),
+                "action_kind": str(payload.get("action_kind") or "move"),
+                "pulse": payload.get("pulse"),
+            }
+            if payload.get("idle_ms") is not None:
+                cursor_kwargs["idle_ms"] = int(payload["idle_ms"])
             cursor.move_to(
                 int(payload.get("x", 0)),
                 int(payload.get("y", 0)),
-                smooth=bool(payload.get("smooth", True)),
-                idle_sec=float(payload.get("idle_sec", 2.0)),
-                label=str(payload.get("label") or ""),
-                action_kind=str(payload.get("action_kind") or "move"),
-                pulse=payload.get("pulse"),
+                **cursor_kwargs,
             )
         elif cmd == "cursor_hide":
             if self.cursor is not None:
@@ -348,6 +359,19 @@ class HelperRuntime:
                 except Exception:
                     continue
         return False
+
+    def check_idle_timeouts(self, now: float | None = None) -> None:
+        """在主线程检查所有活跃覆盖层的空闲超时并安全触发自动隐藏。"""
+        cur = time.monotonic() if now is None else float(now)
+        for overlay in (self.hud, self.cursor, self.ann, self.pip):
+            if overlay is None:
+                continue
+            check_fn = getattr(overlay, "check_idle_timeout", None)
+            if callable(check_fn):
+                try:
+                    check_fn(cur)
+                except Exception:
+                    pass
 
     def close_all(self) -> None:
         """关闭并清理全部已创建的覆盖层窗口资源。"""
@@ -479,6 +503,40 @@ def _pump_cocoa_events(app: Any, appkit: Any, wait_sec: float = DEFAULT_ACTIVE_P
         until_date = appkit.NSDate.distantPast()
 
 
+_COALESCIBLE_CMDS = frozenset({"cursor_move", "pip_update"})
+
+
+def _coalesce_commands(
+    batch: list[dict[str, Any] | None],
+) -> list[dict[str, Any] | None]:
+    """合并批量队列中连续的同类高频指令，避免积压阻塞。
+
+    - 连续多条 ``cursor_move`` 仅保留最后一条；
+    - 连续多条 ``pip_update`` 仅保留最后一条（若新指令未携带 ``frame_b64`` 则继承上一条的有效帧）。
+    """
+    coalesced: list[dict[str, Any] | None] = []
+    for item in batch:
+        if item is None:
+            coalesced.append(None)
+            continue
+        cmd = str(item.get("cmd") or "").strip()
+        if (
+            coalesced
+            and coalesced[-1] is not None
+            and cmd in _COALESCIBLE_CMDS
+            and str(coalesced[-1].get("cmd") or "").strip() == cmd
+        ):
+            if cmd == "pip_update" and not item.get("frame_b64") and coalesced[-1].get("frame_b64"):
+                merged = dict(item)
+                merged["frame_b64"] = coalesced[-1]["frame_b64"]
+                coalesced[-1] = merged
+            else:
+                coalesced[-1] = item
+            continue
+        coalesced.append(item)
+    return coalesced
+
+
 def run_helper(
     *,
     stdin_stream: Any = None,
@@ -528,11 +586,17 @@ def run_helper(
         while True:
             with _autorelease_pool():
                 should_exit = False
+                batch: list[dict[str, Any] | None] = []
                 while True:
                     try:
                         item = cmd_queue.get_nowait()
                     except queue.Empty:
                         break
+                    batch.append(item)
+                    if item is None:
+                        break
+
+                for item in _coalesce_commands(batch):
                     if item is None:
                         should_exit = True
                         break
@@ -546,12 +610,15 @@ def run_helper(
                 if should_exit or stop_event.is_set():
                     break
 
+                rt.check_idle_timeouts()
+
                 # 队列空闲且全部覆盖层均隐藏时拉长等待超时，保证空闲时近似 0% CPU
                 wait_sec = active_wait if rt.has_visible_overlays() else idle_wait
                 try:
                     _pump_cocoa_events(app, appkit, wait_sec=wait_sec)
                 except Exception:
                     stop_event.wait(timeout=wait_sec)
+                rt.check_idle_timeouts()
     finally:
         stop_event.set()
         rt.close_all()

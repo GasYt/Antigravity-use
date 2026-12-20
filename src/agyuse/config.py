@@ -14,7 +14,17 @@ from typing import Any, Literal
 
 # 不可通过配置覆盖的绝对系统级高危进程（Windows UAC/锁屏、macOS 系统鉴权弹窗）
 HARD_BLOCK_PROCESSES: frozenset[str] = frozenset(
-    {"consent.exe", "logonui.exe", "securityagent", "coreautha"}
+    {
+        "consent.exe",
+        "logonui.exe",
+        "securityagent",
+        "coreautha",
+        "loginwindow",
+        "universalaccessauthwarn",
+        "authorizationhost",
+        "coreauthui",
+        "coreauthd",
+    }
 )
 
 DEFAULT_ALLOWLIST: list[str] = [
@@ -39,6 +49,17 @@ DEFAULT_ALLOWLIST: list[str] = [
     "google chrome",
     "firefox",
     "microsoft edge",
+    "访达",
+    "文本编辑",
+    "预览",
+    "计算器",
+    "备忘录",
+    "microsoft word",
+    "microsoft excel",
+    "microsoft powerpoint",
+    "pages",
+    "numbers",
+    "keynote",
 ]
 
 DEFAULT_CONFIRM_REQUIRED: list[str] = [
@@ -65,6 +86,11 @@ DEFAULT_CONFIRM_REQUIRED: list[str] = [
     "system preferences",
     "activity monitor",
     "keychain access",
+    "终端",
+    "系统设置",
+    "活动监视器",
+    "钥匙串访问",
+    "visual studio code",
 ]
 
 DEFAULT_HOST_PROCESSES: list[str] = ["antigravity.exe", "antigravity"]
@@ -122,6 +148,11 @@ def get_failsafe_lock_path(ensure_exists: bool = False) -> Path:
 def get_audit_log_path(ensure_exists: bool = False) -> Path:
     """返回 JSONL 安全审计日志文件路径。"""
     return get_data_dir(ensure_exists=ensure_exists) / "audit.jsonl"
+
+
+def get_recent_observations_path(ensure_exists: bool = False) -> Path:
+    """返回最近观测窗口绑定缓存文件路径（recent_observations.json）。"""
+    return get_data_dir(ensure_exists=ensure_exists) / "recent_observations.json"
 
 
 @dataclass

@@ -1,5 +1,22 @@
 # 更新日志 (Changelog)
 
+## [v0.8.1] - 2026-12-20
+
+### 安全护栏纵深加固、macOS 跨模块契约全面对齐与核心感知/执行引擎稳定性修复
+- **安全护栏与 `@App` 围栏纵深加固（`hooks/pre_tool_use.py`, `policy.py`, `scope_pin.py`, `config.py`, `console_app.py`, `install.ps1`）**：
+  - `PreToolUse` Hook 强制拦截非自动放行策略下携带 `safety_acknowledgement=true` 的调用并要求人工确认，结合 `recent_observations.json` 实时解析 `observation_id` 绑定窗口，堵死前台停留在宿主应用时通过 `background_mode="auto"` 绕过终端/支付敏感页审批与 `@App` 围栏的路径；
+  - 强化 `focus_window` 宿主标题/高危目标预检与 `type` 隐式清屏热键校验，对齐 `policy.py` 与 Hook 的 `cmd`/`command` 修饰键归一化，增补 macOS 简体中文系统应用本地化名称及 `loginwindow`/`CoreAuthUI` 等硬拦截黑名单；
+  - `ScopePinManager` 锁定标题或单窗口时豁免 Owner 模态子框与同 PID 文件保存/打开对话框，同时阻断跨无关主窗口越界；`install.ps1` 部署时自动重写目标目录 `hooks.json` 为绝对路径；侧边栏控制台升级至 `v0.8.1` 并新增 macOS 权限告警条与白名单一键移除胶囊。
+- **macOS 跨模块签名全链路对齐、性能优化与覆盖层修复（`macos_ax.py`, `macos_quartz.py`, `macos_overlay.py`, `macos_hud_helper.py`, `pip_overlay.py`, `overlay_hud.py`, `pyproject.toml`）**：
+  - 修复 `darwin` 平台跨模块调用链路的 9 处接口签名/解包失配（`list_top_windows_macos(process_filter=...)`、`capture_ax_tree` 二元组截断状态、`background_click_ax` 返回元组真值解析、`try_ax_set_value` 关键字对齐、光标 `action_label`/`idle_ms`/`move_immediate`、点击 `clicks`/`double`、拖拽 `on_step`、`send_hotkey_macos(failsafe=...)` 等）；
+  - 为 `_is_pid_root` 增加线程安全 TTL 缓存消除窗口枚举 `ps` 子进程风暴，在 `pyproject.toml` 补齐 `pyobjc-framework-ScreenCaptureKit` 并启用 Retina 物理分辨率抓图，支持 `ctrl+alt+esc` 组合热键与最小化窗口自动恢复；
+  - 补齐 `_load_ui_font` macOS 系统原生中文字体（`PingFang.ttc` / `Hiragino Sans GB.ttc`）解决覆盖层中文方框问题，修正多屏 Y 轴翻转主屏基准（`NSScreen.screens()[0]`）与光标微标签边缘四象限翻转，为 `MacOSPiPOverlay` 接入实时后台窗口抓图缩放，并在 `macos_hud_helper` 中引入命令队列最新帧合并（Frame Coalescing）与主线程空闲隐藏。
+- **核心感知、UIA STA 隔离、OCR 热管道与输入安全修复（`observer.py`, `executor.py`, `uia.py`, `background_win32.py`, `input_win32.py`, `ocr.py`, `hot_state.py`, `dpi.py`, `failsafe.py`）**：
+  - 修复 `crop_box` 局部截图与快照 `target_rect` 坐标系分裂脱靶问题，重映射裁剪区内 UIA 节点坐标并支持局部标注；禁止后台目标窗口 `PrintWindow` 失败时静默退回 `mss` 误拍前台遮挡窗口；合并同进程弹出菜单节点至 `computer_observe`；
+  - 修复 `compute_uia_diff` 因行首 `ref_id` 顺延导致全量退化失效问题与 `ObservationStore` 序号定格 `obs_0021` 问题；`execute_batch` 切窗后自动清空旧窗口残留节点，放开 `ui_settle_max_ms` 配置上限；
+  - `_UiaStaWorker` 新增超时卡死线程自动摘除与备用 STA 线程接管机制，加锁隔离 `raw_items` 超时并发读写，修复 `_configure_uia2_timeouts` `IUIAutomation2` 接口查询；`focus_window_smooth` 预检 `IsHungAppWindow` 防执行器挂死，新增 `background_scroll_postmessage` 后台无焦点滚轮；
+  - 修复前台 `type(..., clear_before_typing=True)` 先尝试无损 `UIA ValuePattern` 再发清屏热键防误删文档，显式 `paste` 自动保护非文本剪贴板（图片/文件），修复 `send_unicode_text` UTF-16 代理对跨批拆分与急停响应；WinRT OCR 对超大图自动缩放防管道写阻塞死锁；修复 `FailsafeMonitor` 快速双击 `Esc` 吞键与阶梯多屏左上角热区死区问题。
+
 ## [v0.8.0] - 2026-12-20
 
 ### 双平台真机深度优化：macOS Helper 渲染、ScreenCaptureKit/Menu 穿透与 Windows 热管道 OCR/Chromium/GPU 抓屏兜底

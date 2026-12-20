@@ -639,6 +639,14 @@ class HotObservationCache:
         with self._lock:
             return self._hwnd_generations.get(int(hwnd), 0)
 
+    def _prune_hwnd_generations_locked(self) -> None:
+        if len(self._hwnd_generations) <= 512:
+            return
+        active_hwnds = {entry.hwnd for entry in self._entries.values() if entry.hwnd is not None}
+        self._hwnd_generations = {
+            k: v for k, v in self._hwnd_generations.items() if k in active_hwnds
+        }
+
     def record_dirty_event(
         self,
         event: int,
@@ -661,6 +669,7 @@ class HotObservationCache:
                 self._hwnd_generations[hwnd_int] = self._hwnd_generations.get(hwnd_int, 0) + 1
             if root_int and root_int != hwnd_int:
                 self._hwnd_generations[root_int] = self._hwnd_generations.get(root_int, 0) + 1
+            self._prune_hwnd_generations_locked()
 
     def touch_lease(self, lease_sec: float = 30.0) -> None:
         """刷新活跃租约期，并在支持 WinEvent 的平台上按需启动后台监听线程。"""
@@ -806,6 +815,7 @@ class HotObservationCache:
             self._dirty_generation += 1
             if norm_hwnd is None:
                 self._entries.clear()
+                self._prune_hwnd_generations_locked()
                 return
             self._hwnd_generations[norm_hwnd] = self._hwnd_generations.get(norm_hwnd, 0) + 1
             stale_keys = [
@@ -813,6 +823,7 @@ class HotObservationCache:
             ]
             for key in stale_keys:
                 del self._entries[key]
+            self._prune_hwnd_generations_locked()
 
     def close(self) -> None:
         """安全停止 WinEvent 后台监听线程并释放缓存资源（幂等）。"""
@@ -845,8 +856,15 @@ def compute_frame_luma_grid(
     if width <= 0 or height <= 0:
         raise ValueError(f"grid_size 必须为正整数二元组，收到: {grid_size}")
     gray = img.convert("L")
-    resized = gray.resize((width, height), resample=_RESAMPLING_BILINEAR)
-    return [float(px) for px in resized.tobytes()]
+    resized: Image.Image | None = None
+    try:
+        resized = gray.resize((width, height), resample=_RESAMPLING_BILINEAR)
+        return [float(px) for px in resized.tobytes()]
+    finally:
+        if resized is not None and resized is not gray:
+            resized.close()
+        if gray is not img:
+            gray.close()
 
 
 def mean_grid_diff(g1: list[float], g2: list[float]) -> float:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +19,55 @@ from agyuse.config import normalize_process_name
 from agyuse.policy import WindowInfo
 
 _PIN_WRITE_LOCK = threading.Lock()
+_GW_OWNER = 4
+_MODAL_DIALOG_TITLE_KEYWORDS: tuple[str, ...] = (
+    "另存为",
+    "打开",
+    "保存",
+    "导出",
+    "打印",
+    "查找",
+    "替换",
+    "确认",
+    "save as",
+    "open",
+    "export",
+    "print",
+    "find",
+    "replace",
+    "confirm",
+)
+
+
+def _is_owned_by_target_hwnd(win_hwnd: int, target_hwnd: int) -> bool:
+    """在 Windows 下检查候选窗口是否以 target_hwnd 作为直接或间接 Owner（如模态文件框/属性框）。"""
+    if sys.platform != "win32" or win_hwnd <= 0 or target_hwnd <= 0:
+        return False
+    try:
+        user32 = getattr(ctypes, "windll", None)
+        u32 = getattr(user32, "user32", None) if user32 is not None else None
+        get_win = getattr(u32, "GetWindow", None)
+        if not callable(get_win):
+            return False
+        cur = int(win_hwnd)
+        for _ in range(6):
+            owner = int(get_win(cur, _GW_OWNER) or 0)
+            if owner <= 0 or owner == cur:
+                return False
+            if owner == target_hwnd:
+                return True
+            cur = owner
+    except Exception:
+        return False
+    return False
+
+
+def _is_common_modal_dialog_title(title: str) -> bool:
+    """判断非空窗口标题是否为同进程弹出的常见文件/系统模态子对话框标题。"""
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    return any(t == kw or t.startswith(f"{kw} ") or t.endswith(f" {kw}") for kw in _MODAL_DIALOG_TITLE_KEYWORDS)
 
 
 def _resolve_plugin_data_dir(ensure_exists: bool = False) -> Path:
@@ -231,7 +282,8 @@ class ScopePinManager:
             hwnd_match = win.hwnd == st.target_hwnd
             same_pid = st.target_pid > 0 and win.pid == st.target_pid
             same_proc = bool(st.target_process and win_proc == st.target_process)
-            if not (hwnd_match or same_pid or same_proc):
+            is_owned_modal = _is_owned_by_target_hwnd(win.hwnd, st.target_hwnd)
+            if not (hwnd_match or same_pid or same_proc or is_owned_modal):
                 proc_hint = f" ({st.target_process})" if st.target_process else ""
                 return (
                     False,
@@ -255,6 +307,9 @@ class ScopePinManager:
         if st.target_title:
             win_title = (win.title or "").strip()
             has_anchor = st.target_hwnd > 0 or st.target_pid > 0 or bool(st.target_process)
+            same_app = (st.target_pid > 0 and win.pid == st.target_pid) or bool(
+                st.target_process and win_proc == st.target_process
+            )
             if not win_title:
                 # 同进程无标题 #32768 弹出菜单标题为空时豁免标题子串检查
                 if not has_anchor:
@@ -263,10 +318,15 @@ class ScopePinManager:
                         f"@App 靶向围栏已锁定标题包含 '{st.target_title}' 的窗口，当前目标窗口标题为空",
                     )
             elif st.target_title.lower() not in win_title.lower():
-                return (
-                    False,
-                    f"@App 靶向围栏已锁定标题包含 '{st.target_title}' 的窗口，"
-                    f"当前窗口标题 '{win.title}' 不匹配",
-                )
+                # 豁免目标窗口直接拥有的模态框或同 PID 常见文件保存/打开子对话框
+                if not (
+                    (st.target_hwnd > 0 and _is_owned_by_target_hwnd(win.hwnd, st.target_hwnd))
+                    or (same_app and st.target_pid > 0 and win.pid == st.target_pid and _is_common_modal_dialog_title(win_title))
+                ):
+                    return (
+                        False,
+                        f"@App 靶向围栏已锁定标题包含 '{st.target_title}' 的窗口，"
+                        f"当前窗口标题 '{win.title}' 不匹配",
+                    )
 
         return True, "scope_pinned_match"

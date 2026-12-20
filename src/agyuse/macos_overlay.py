@@ -47,9 +47,12 @@ from .overlay_hud import (
     compute_pill_rect,
 )
 from .visual_indicator import (
+    _CLICK_LIKE_KINDS,
+    DEFAULT_CURSOR_IDLE_MS,
     DEFAULT_CURSOR_IDLE_SEC,
     _composite_ripple_frame,
     build_agent_cursor_image,
+    compute_badge_quadrant,
 )
 
 
@@ -477,17 +480,29 @@ def _resolve_rect(target_rect: Any, backend: _MacOSBackend | None = None) -> tup
 
     if backend is not None:
         try:
-            main_screen = backend.appkit.NSScreen.mainScreen()
-            if main_screen is not None:
-                frame = main_screen.frame()
+            ns_screen = getattr(backend.appkit, "NSScreen", None)
+            target_screen = None
+            if ns_screen is not None:
+                screens_fn = getattr(ns_screen, "screens", None)
+                if callable(screens_fn):
+                    screens = screens_fn()
+                    if screens and len(screens) > 0:
+                        target_screen = screens[0]
+                if target_screen is None and callable(getattr(ns_screen, "mainScreen", None)):
+                    target_screen = ns_screen.mainScreen()
+            if target_screen is not None:
+                frame = target_screen.frame()
                 scale = 1.0
-                if hasattr(main_screen, "backingScaleFactor"):
-                    scale = max(1.0, float(main_screen.backingScaleFactor()))
+                if hasattr(target_screen, "backingScaleFactor"):
+                    scale = max(1.0, float(target_screen.backingScaleFactor()))
                 w = max(1, int(round(frame.size.width)))
                 h = max(1, int(round(frame.size.height)))
                 x = int(round(frame.origin.x))
-                y = int(round(frame.origin.y))
-                return Rect(left=x, top=y, right=x + w, bottom=y + h), scale
+                primary_h = _screen_height_for_flip(
+                    backend.appkit, Rect(left=x, top=0, right=x + w, bottom=h)
+                )
+                top = int(round(primary_h - (float(frame.origin.y) + float(frame.size.height))))
+                return Rect(left=x, top=top, right=x + w, bottom=top + h), scale
         except Exception:
             pass
 
@@ -495,14 +510,67 @@ def _resolve_rect(target_rect: Any, backend: _MacOSBackend | None = None) -> tup
 
 
 def _screen_height_for_flip(appkit: Any, fallback_rect: Rect) -> float:
-    """获取主屏高度，用于将左上角原点坐标转换为 macOS Cocoa 左下角原点坐标。"""
+    """获取主屏（NSScreen.screens()[0]）高度，用于将左上角原点坐标转换为 macOS Cocoa 左下角原点坐标。"""
     try:
-        main_screen = appkit.NSScreen.mainScreen()
-        if main_screen is not None:
-            return float(main_screen.frame().size.height)
+        ns_screen = getattr(appkit, "NSScreen", None)
+        if ns_screen is not None:
+            screens_fn = getattr(ns_screen, "screens", None)
+            if callable(screens_fn):
+                screens = screens_fn()
+                if screens and len(screens) > 0:
+                    return float(screens[0].frame().size.height)
+            main_fn = getattr(ns_screen, "mainScreen", None)
+            if callable(main_fn):
+                main_screen = main_fn()
+                if main_screen is not None:
+                    return float(main_screen.frame().size.height)
     except Exception:
         pass
     return float(max(1, fallback_rect.height))
+
+
+def _resolve_screen_for_point(appkit: Any, x: int, y: int) -> tuple[Rect, float]:
+    """根据全局左上角逻辑坐标 (x, y) 匹配所在 macOS 屏幕的 Rect 与 backingScaleFactor。"""
+    try:
+        ns_screen = getattr(appkit, "NSScreen", None)
+        screens: list[Any] = []
+        if ns_screen is not None:
+            screens_fn = getattr(ns_screen, "screens", None)
+            if callable(screens_fn):
+                screens = list(screens_fn() or [])
+            if not screens and callable(getattr(ns_screen, "mainScreen", None)):
+                ms = ns_screen.mainScreen()
+                if ms is not None:
+                    screens = [ms]
+        if screens:
+            primary_h = float(screens[0].frame().size.height)
+            parsed: list[tuple[Rect, float]] = []
+            for scr in screens:
+                fr = scr.frame()
+                sw = max(1, int(round(fr.size.width)))
+                sh = max(1, int(round(fr.size.height)))
+                sx = int(round(fr.origin.x))
+                sy = int(round(primary_h - (float(fr.origin.y) + float(fr.size.height))))
+                sc = (
+                    max(1.0, float(scr.backingScaleFactor()))
+                    if hasattr(scr, "backingScaleFactor")
+                    else 1.0
+                )
+                r = Rect(left=sx, top=sy, right=sx + sw, bottom=sy + sh)
+                if r.left <= x < r.right and r.top <= y < r.bottom:
+                    return r, sc
+                parsed.append((r, sc))
+            if parsed:
+                return min(
+                    parsed,
+                    key=lambda item: (
+                        max(0, item[0].left - x, x - (item[0].right - 1)) ** 2
+                        + max(0, item[0].top - y, y - (item[0].bottom - 1)) ** 2
+                    ),
+                )
+    except Exception:
+        pass
+    return Rect(left=0, top=0, right=1440, bottom=900), _get_backing_scale(appkit)
 
 
 def _to_cocoa_y(top_y: float, height: float, screen_h: float) -> float:
@@ -555,6 +623,7 @@ class MacOSOverlayHUD:
         self._capture_excluded: bool = False
         self._target_rect: Any = None
         self._idle_timer: threading.Timer | None = None
+        self._idle_deadline: float | None = None
 
         # macOS 原生窗口句柄（仅在主线程创建/操作）
         self._border_windows: dict[str, tuple[Any, Any]] = {}
@@ -580,6 +649,7 @@ class MacOSOverlayHUD:
             return bool(self._capture_excluded)
 
     def _cancel_idle_timer_locked(self) -> None:
+        self._idle_deadline = None
         if self._idle_timer is not None:
             try:
                 self._idle_timer.cancel()
@@ -591,10 +661,29 @@ class MacOSOverlayHUD:
         self._cancel_idle_timer_locked()
         if self._idle_hide_sec <= 0 or self._closed:
             return
+        self._idle_deadline = time.monotonic() + self._idle_hide_sec
+        # Helper 模式下由主线程事件循环轮询 _idle_deadline，禁止跨线程 Timer 直调 NSWindow
+        if self._in_helper:
+            return
         timer = threading.Timer(self._idle_hide_sec, self.hide)
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
+
+    def check_idle_timeout(self, now: float | None = None) -> bool:
+        """在主线程检查空闲超时并自动隐藏 HUD（用于 Helper 主循环安全调度）。"""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if (
+                self._closed
+                or not self._visible
+                or self._suspended
+                or self._idle_deadline is None
+                or cur < self._idle_deadline
+            ):
+                return False
+        self.hide()
+        return True
 
     def show(
         self,
@@ -956,6 +1045,7 @@ class MacOSAgentCursorOverlay:
         self._closed: bool = False
         self._capture_excluded: bool = False
         self._idle_timer: threading.Timer | None = None
+        self._idle_deadline: float | None = None
 
         self._cursor_window: tuple[Any, Any] | None = None
 
@@ -979,6 +1069,7 @@ class MacOSAgentCursorOverlay:
             return bool(self._capture_excluded)
 
     def _cancel_idle_timer_locked(self) -> None:
+        self._idle_deadline = None
         if self._idle_timer is not None:
             try:
                 self._idle_timer.cancel()
@@ -991,10 +1082,29 @@ class MacOSAgentCursorOverlay:
         sec = max(0.05, float(idle_sec))
         if self._closed:
             return
+        self._idle_deadline = time.monotonic() + sec
+        # Helper 模式下由主线程事件循环轮询 _idle_deadline，禁止跨线程 Timer 直调 NSWindow
+        if self._in_helper:
+            return
         timer = threading.Timer(sec, self.hide)
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
+
+    def check_idle_timeout(self, now: float | None = None) -> bool:
+        """在主线程检查空闲超时并自动隐藏虚拟小鼠标（用于 Helper 主循环安全调度）。"""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if (
+                self._closed
+                or not self._visible
+                or self._suspended
+                or self._idle_deadline is None
+                or cur < self._idle_deadline
+            ):
+                return False
+        self.hide()
+        return True
 
     def move_to(
         self,
@@ -1004,14 +1114,23 @@ class MacOSAgentCursorOverlay:
         idle_sec: float = 2.0,
         label: str = "",
         *,
+        action_label: str | None = None,
         action_kind: str = "move",
         pulse: bool | None = None,
+        idle_ms: int | None = None,
     ) -> None:
         """非阻塞移动虚拟小鼠标至 (x, y) 并更新动作微标签。"""
         _ = smooth  # 保留参数签名与 Windows 版对称
-        clean_label = str(label or "").strip()
-        effective_pulse = bool(pulse) if pulse is not None else False
-        resolved_idle = max(0.05, float(idle_sec)) if idle_sec is not None else self._default_idle_sec
+        raw_label = action_label if action_label is not None else label
+        clean_label = str(raw_label or "").strip()
+        kind = str(action_kind or "move").strip().lower()
+        effective_pulse = bool(pulse) if pulse is not None else (kind in _CLICK_LIKE_KINDS)
+        if idle_ms is not None:
+            resolved_idle = max(0.1, float(idle_ms) / 1000.0)
+        elif idle_sec is not None:
+            resolved_idle = max(0.05, float(idle_sec))
+        else:
+            resolved_idle = self._default_idle_sec
 
         with self._lock:
             self._closed = False
@@ -1044,7 +1163,8 @@ class MacOSAgentCursorOverlay:
                     "smooth": bool(smooth),
                     "idle_sec": resolved_idle,
                     "label": clean_label,
-                    "action_kind": str(action_kind or "move"),
+                    "action_label": clean_label,
+                    "action_kind": kind,
                     "pulse": effective_pulse,
                     "exclude_from_capture": self._exclude_from_capture,
                 }
@@ -1059,7 +1179,31 @@ class MacOSAgentCursorOverlay:
             int(y),
             clean_label,
             effective_pulse,
-            action_kind,
+            kind,
+        )
+
+    def move_immediate(
+        self,
+        x: int,
+        y: int,
+        *,
+        action_label: str | None = None,
+        label: str = "",
+        action_kind: str = "drag",
+        idle_ms: int | None = None,
+        idle_sec: float = 2.0,
+    ) -> None:
+        """非阻塞即时定位虚拟小鼠标（无平滑插值，适用于拖拽/滑屏实时跟随）。"""
+        self.move_to(
+            x,
+            y,
+            smooth=False,
+            idle_sec=idle_sec,
+            label=label,
+            action_label=action_label,
+            action_kind=action_kind,
+            pulse=False,
+            idle_ms=idle_ms,
         )
 
     def click_pulse(
@@ -1194,12 +1338,12 @@ class MacOSAgentCursorOverlay:
                     return
 
             appkit = backend.appkit
-            rect, _ = _resolve_rect(None, backend)
-            backing_scale = _get_backing_scale(appkit)
-            screen_h = _screen_height_for_flip(appkit, rect)
+            mon_rect, backing_scale = _resolve_screen_for_point(appkit, int(x), int(y))
+            screen_h = _screen_height_for_flip(appkit, mon_rect)
+            quadrant = compute_badge_quadrant(int(x), int(y), mon_rect, scale=1.0)
 
             base_img, (tip_x_px, tip_y_px) = build_agent_cursor_image(
-                label, scale=backing_scale, pulse=pulse, quadrant="br"
+                label, scale=backing_scale, pulse=pulse, quadrant=quadrant
             )
             frame_img = base_img
             try:
@@ -1284,6 +1428,82 @@ def _get_default_macos_cursor_overlay() -> MacOSAgentCursorOverlay:
     return _DEFAULT_MACOS_CURSOR_OVERLAY
 
 
+def show_agent_cursor_macos(
+    px: int,
+    py: int,
+    action_label: str = "",
+    duration_ms: int | None = None,
+    *,
+    action_kind: str = "move",
+    pulse: bool | None = None,
+    smooth: bool = True,
+    idle_ms: int | None = None,
+) -> None:
+    """便捷接口：将全局复用的 macOS 虚拟小鼠标移动至 (px, py) 并显示动作微标签与波纹。"""
+    resolved_idle_ms = (
+        idle_ms
+        if idle_ms is not None
+        else (duration_ms if duration_ms is not None else DEFAULT_CURSOR_IDLE_MS)
+    )
+    resolved_kind = str(action_kind or "move").strip().lower()
+    if pulse is None and resolved_kind == "move" and action_label:
+        lbl = str(action_label)
+        if any(k in lbl for k in ("点击", "双击", "右键", "中键", "长按")):
+            pulse = True
+            if "双击" in lbl:
+                resolved_kind = "double_click"
+            elif "右键" in lbl:
+                resolved_kind = "right_click"
+            elif "中键" in lbl:
+                resolved_kind = "middle_click"
+            elif "长按" in lbl:
+                resolved_kind = "long_press"
+            else:
+                resolved_kind = "click"
+
+    _get_default_macos_cursor_overlay().move_to(
+        px,
+        py,
+        smooth=smooth,
+        action_label=action_label,
+        action_kind=resolved_kind,
+        pulse=pulse,
+        idle_ms=resolved_idle_ms,
+    )
+
+
+def move_agent_cursor_immediate_macos(
+    px: int,
+    py: int,
+    action_label: str = "",
+    *,
+    action_kind: str = "drag",
+    pulse: bool | None = None,
+    idle_ms: int | None = None,
+) -> None:
+    """便捷接口：即时定位全局复用的 macOS 虚拟小鼠标（适用于拖拽/滑屏实时跟随）。"""
+    resolved_idle_ms = idle_ms if idle_ms is not None else DEFAULT_CURSOR_IDLE_MS
+    overlay = _get_default_macos_cursor_overlay()
+    if pulse:
+        overlay.move_to(
+            px,
+            py,
+            smooth=False,
+            action_label=action_label,
+            action_kind=action_kind,
+            pulse=True,
+            idle_ms=resolved_idle_ms,
+        )
+    else:
+        overlay.move_immediate(
+            px,
+            py,
+            action_label=action_label,
+            action_kind=action_kind,
+            idle_ms=resolved_idle_ms,
+        )
+
+
 def hide_agent_cursor_macos() -> None:
     """便捷接口：立即隐藏全局复用的 macOS 虚拟小鼠标。"""
     with _DEFAULT_MACOS_CURSOR_LOCK:
@@ -1359,6 +1579,7 @@ class MacOSAnnotationOverlay:
         self._closed: bool = False
         self._capture_excluded: bool = False
         self._idle_timer: threading.Timer | None = None
+        self._idle_deadline: float | None = None
         self._ann_window: tuple[Any, Any] | None = None
 
     def _resolve_backend(self) -> _MacOSBackend | None:
@@ -1380,6 +1601,7 @@ class MacOSAnnotationOverlay:
             return bool(self._capture_excluded)
 
     def _cancel_idle_timer_locked(self) -> None:
+        self._idle_deadline = None
         if self._idle_timer is not None:
             try:
                 self._idle_timer.cancel()
@@ -1392,10 +1614,29 @@ class MacOSAnnotationOverlay:
         sec = max(0.2, duration_ms / 1000.0)
         if self._closed:
             return
+        self._idle_deadline = time.monotonic() + sec
+        # Helper 模式下由主线程事件循环轮询 _idle_deadline，禁止跨线程 Timer 直调 NSWindow
+        if self._in_helper:
+            return
         timer = threading.Timer(sec, self.clear)
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
+
+    def check_idle_timeout(self, now: float | None = None) -> bool:
+        """在主线程检查展示超时并自动清空圈注（用于 Helper 主循环安全调度）。"""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if (
+                self._closed
+                or not self._visible
+                or self._suspended
+                or self._idle_deadline is None
+                or cur < self._idle_deadline
+            ):
+                return False
+        self.clear()
+        return True
 
     def show(
         self,

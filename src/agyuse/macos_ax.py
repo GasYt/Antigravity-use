@@ -505,6 +505,7 @@ def _walk_ax_tree(
     clip_rect: Rect | None = None,
     screen_rect: Rect | None = None,
     seen_sigs: set[tuple[str, str, str, int, int, int, int]] | None = None,
+    truncated_flag: list[bool] | None = None,
 ) -> None:
     role_attr = _ax_const(aps, "kAXRoleAttribute", "AXRole")
     title_attr = _ax_const(aps, "kAXTitleAttribute", "AXTitle")
@@ -532,6 +533,8 @@ def _walk_ax_tree(
             or len(raw_items) >= max_nodes * 2
             or time.monotonic() >= deadline
         ):
+            if truncated_flag is not None:
+                truncated_flag[0] = True
             break
         elem, depth = queue_nodes.popleft()
         if _mark_ax_visited(elem, visited_ids, visited_hashable, visited_keepalive):
@@ -664,7 +667,7 @@ def _finalize_ax_nodes(raw_items: list[dict[str, Any]], max_nodes: int) -> list[
     return nodes
 
 
-def capture_ax_tree(
+def capture_ax_tree_with_truncation(
     target_rect: Rect,
     root_hwnd: int | None = None,
     max_nodes: int = 50,
@@ -672,11 +675,11 @@ def capture_ax_tree(
     *,
     target_hwnd: int | None = None,
     time_budget_sec: float | None = None,
-) -> list[UiaNode]:
-    """采集并剪枝 macOS AXUIElement 无障碍树（含菜单栏与弹出层穿透，带超时熔断）。"""
+) -> tuple[list[UiaNode], bool]:
+    """采集并剪枝 macOS AXUIElement 无障碍树，返回 ``(nodes, truncated)``。"""
     aps = _app_services()
     if aps is None:
-        return []
+        return [], False
 
     from agyuse import macos_quartz
 
@@ -696,10 +699,11 @@ def capture_ax_tree(
             win_rect = win.rect
 
     if pid <= 0:
-        return []
+        return [], False
 
     budget = max(0.05, float(time_budget_sec)) if time_budget_sec is not None else float(_AX_TIMEOUT_SEC)
     raw_items: list[dict[str, Any]] = []
+    truncated_flag = [False]
     cancel_event = threading.Event()
     deadline = time.monotonic() + budget
     screen_rect = _get_virtual_screen_rect_safe()
@@ -721,6 +725,7 @@ def capture_ax_tree(
             clip_rect=target_rect,
             screen_rect=screen_rect,
             seen_sigs=seen_sigs,
+            truncated_flag=truncated_flag,
         )
         if app_elem is not None and not cancel_event.is_set() and time.monotonic() < deadline:
             popup_roots = _collect_open_popup_roots(
@@ -732,6 +737,7 @@ def capture_ax_tree(
             )
             for p_elem, p_rect in popup_roots:
                 if cancel_event.is_set() or time.monotonic() >= deadline or len(raw_items) >= max_nodes * 2:
+                    truncated_flag[0] = True
                     break
                 norm_rect = target_rect if (target_rect.width > 0 and target_rect.height > 0) else p_rect
                 _walk_ax_tree(
@@ -746,29 +752,58 @@ def capture_ax_tree(
                     clip_rect=None,
                     screen_rect=screen_rect,
                     seen_sigs=seen_sigs,
+                    truncated_flag=truncated_flag,
                 )
+        elif app_elem is not None and (cancel_event.is_set() or time.monotonic() >= deadline):
+            truncated_flag[0] = True
 
     t = threading.Thread(target=_worker, name="AGYUseMacOSAxWorker", daemon=True)
     t.start()
     t.join(timeout=budget)
     if t.is_alive():
         cancel_event.set()
-        return []
+        return [], True
 
-    return _finalize_ax_nodes(raw_items, max_nodes=max_nodes)
+    was_truncated = bool(truncated_flag[0] or len(raw_items) > max_nodes)
+    return _finalize_ax_nodes(raw_items, max_nodes=max_nodes), was_truncated
+
+
+def capture_ax_tree(
+    target_rect: Rect,
+    root_hwnd: int | None = None,
+    max_nodes: int = 50,
+    max_depth: int = 8,
+    *,
+    target_hwnd: int | None = None,
+    time_budget_sec: float | None = None,
+) -> list[UiaNode]:
+    """采集并剪枝 macOS AXUIElement 无障碍树（含菜单栏与弹出层穿透，带超时熔断）。"""
+    nodes, _ = capture_ax_tree_with_truncation(
+        target_rect,
+        root_hwnd=root_hwnd,
+        max_nodes=max_nodes,
+        max_depth=max_depth,
+        target_hwnd=target_hwnd,
+        time_budget_sec=time_budget_sec,
+    )
+    return nodes
 
 
 capture_ax_tree_macos = capture_ax_tree
 
 
 def capture_same_pid_popup_nodes_macos(
-    target_pid: int,
+    target_pid: int = 0,
     exclude_hwnd: int = 0,
     max_nodes: int = 80,
     time_budget_sec: float = 0.35,
     target_rect: Rect | None = None,
+    *,
+    pid: int | None = None,
 ) -> list[UiaNode]:
     """快速采集同一 PID 下已展开的菜单项（AXMenuBar/右键菜单）及新弹出窗口/Sheet/浮动面板节点。"""
+    if pid is not None and not target_pid:
+        target_pid = int(pid)
     if not isinstance(target_pid, int) or target_pid <= 0:
         return []
     try:
@@ -950,15 +985,30 @@ def _find_ax_element_in_window(
 
 
 def try_ax_set_value(
-    text: str,
+    text: str | int = "",
     ref_node: UiaNode | None = None,
-    target_hwnd: int | None = None,
+    target_hwnd: int | str | None = None,
     clear_before_typing: bool = False,
 ) -> bool:
     """无焦点通过 AXUIElementSetAttributeValue 写入 kAXValueAttribute。
 
+    同时兼容位置传参 ``(text, ref_node, target_hwnd, clear_before_typing)``
+    与上层位置传参 ``(target_hwnd, ref_node, text, clear_before_typing)``；
     当 clear_before_typing=False 且当前输入框非空时禁止直接覆盖，返回 False。
     """
+    if isinstance(text, int) and not isinstance(text, bool) and isinstance(target_hwnd, str):
+        real_hwnd: int | None = int(text)
+        real_text: str = target_hwnd
+    else:
+        if not isinstance(text, str):
+            return False
+        real_text = text
+        real_hwnd = (
+            int(target_hwnd)
+            if isinstance(target_hwnd, int) and not isinstance(target_hwnd, bool)
+            else None
+        )
+
     if ref_node is not None and (ref_node.is_password or ref_node.readonly):
         return False
     if ref_node is not None and not clear_before_typing and ref_node.value:
@@ -973,14 +1023,14 @@ def try_ax_set_value(
         return False
 
     pid = 0
-    if target_hwnd is not None and target_hwnd > 0:
+    if real_hwnd is not None and real_hwnd > 0:
         from agyuse import macos_quartz
 
-        win = macos_quartz.get_window_info_macos(target_hwnd)
+        win = macos_quartz.get_window_info_macos(real_hwnd)
         if win is not None:
             pid = win.pid
 
-    elem = _find_ax_element_in_window(aps, pid, target_hwnd, ref_node)
+    elem = _find_ax_element_in_window(aps, pid, real_hwnd, ref_node)
     if elem is None:
         return False
 
@@ -995,7 +1045,7 @@ def try_ax_set_value(
             return False
 
     try:
-        err = set_fn(elem, val_attr, text)
+        err = set_fn(elem, val_attr, real_text)
         return err in (0, None, True)
     except Exception:
         return False
@@ -1004,8 +1054,8 @@ def try_ax_set_value(
 def background_click_ax(
     hwnd: int,
     ref_node: UiaNode | None,
-    phys_x: int,
-    phys_y: int,
+    phys_x: int | None = None,
+    phys_y: int | None = None,
 ) -> tuple[bool, str]:
     """优先在目标窗口 AX 树或坐标位置执行 kAXPressAction 无焦点点击。"""
     aps = _app_services()
@@ -1015,6 +1065,14 @@ def background_click_ax(
     perform_fn = getattr(aps, "AXUIElementPerformAction", None)
     if not callable(perform_fn):
         return False, "ax_perform_unavailable"
+
+    if (phys_x is None or phys_y is None) and ref_node is not None:
+        pr = getattr(ref_node, "physical_rect", None)
+        if pr is not None:
+            if phys_x is None:
+                phys_x = (pr.left + pr.right) // 2
+            if phys_y is None:
+                phys_y = (pr.top + pr.bottom) // 2
 
     pid = 0
     if hwnd > 0:
@@ -1039,7 +1097,7 @@ def background_click_ax(
 
 
 def raise_ax_window(pid: int, hwnd: int, target_rect: Rect | None = None) -> bool:
-    """通过 kAXRaiseAction 置顶目标窗口。"""
+    """通过 kAXRaiseAction 置顶目标窗口（若窗口已最小化则先取消最小化）。"""
     aps = _app_services()
     if aps is None or pid <= 0:
         return False
@@ -1049,6 +1107,17 @@ def raise_ax_window(pid: int, hwnd: int, target_rect: Rect | None = None) -> boo
     win_elem = _find_ax_window_for_pid(aps, pid, hwnd, target_rect)
     if win_elem is None:
         return False
+
+    min_attr = _ax_const(aps, "kAXMinimizedAttribute", "AXMinimized")
+    is_minimized = _ax_copy_attr(aps, win_elem, min_attr)
+    if bool(is_minimized):
+        set_fn = getattr(aps, "AXUIElementSetAttributeValue", None)
+        if callable(set_fn):
+            try:
+                set_fn(win_elem, min_attr, False)
+            except Exception:
+                pass
+
     raise_action = _ax_const(aps, "kAXRaiseAction", "AXRaise")
     try:
         err = perform_fn(win_elem, raise_action)

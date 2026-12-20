@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import subprocess
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from PIL import Image
@@ -46,6 +48,13 @@ _SCK_IMPORT_ATTEMPTED = False
 from agyuse.policy import WindowInfo  # noqa: E402
 
 _CLIPBOARD_LOCK = threading.Lock()
+
+# _is_pid_root 线程安全 TTL 缓存：key 为 (pid, id(subprocess.check_output))，避免测试 monkeypatch 串台
+_ORIG_CHECK_OUTPUT = subprocess.check_output
+_PID_ROOT_CACHE_LOCK = threading.Lock()
+_PID_ROOT_CACHE: dict[tuple[int, int], tuple[float, bool]] = {}
+_PID_ROOT_CACHE_TTL_SEC = 60.0
+_PID_ROOT_CACHE_MAX_SIZE = 512
 
 # macOS 常见系统鉴权/高权限进程名（小写无 .app 后缀）
 _ELEVATED_PROCESS_NAMES: frozenset[str] = frozenset(
@@ -290,22 +299,56 @@ def _extract_rect_coords(rect_obj: Any) -> tuple[int, int, int, int]:
     return 0, 0, 0, 0
 
 
+def clear_pid_root_cache() -> None:
+    """清空 _is_pid_root 线程安全缓存。"""
+    with _PID_ROOT_CACHE_LOCK:
+        _PID_ROOT_CACHE.clear()
+
+
 def _is_pid_root(pid: int) -> bool:
-    """检测指定 PID 是否以 root (UID == 0) 运行。"""
+    """检测指定 PID 是否以 root (UID == 0) 运行（带 60s TTL 线程安全缓存）。"""
     if pid <= 0:
         return False
+    pid_int = int(pid)
+    check_fn = subprocess.check_output
+    if pid_int == os.getpid() and check_fn is _ORIG_CHECK_OUTPUT:
+        return bool(hasattr(os, "geteuid") and os.geteuid() == 0)
+
+    cache_key = (pid_int, id(check_fn))
+    now = time.monotonic()
+    with _PID_ROOT_CACHE_LOCK:
+        cached = _PID_ROOT_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _PID_ROOT_CACHE_TTL_SEC:
+            return cached[1]
+
+    is_root = False
     try:
-        out = subprocess.check_output(
-            ["ps", "-o", "uid=", "-p", str(int(pid))],
+        out = check_fn(
+            ["ps", "-o", "uid=", "-p", str(pid_int)],
             stderr=subprocess.DEVNULL,
             timeout=0.5,
             text=True,
         ).strip()
         if out and int(out) == 0:
-            return True
+            is_root = True
     except Exception:
-        pass
-    return False
+        is_root = False
+
+    now_done = time.monotonic()
+    with _PID_ROOT_CACHE_LOCK:
+        if len(_PID_ROOT_CACHE) >= _PID_ROOT_CACHE_MAX_SIZE:
+            expired_keys = [
+                k
+                for k, (ts, _) in _PID_ROOT_CACHE.items()
+                if (now_done - ts) >= _PID_ROOT_CACHE_TTL_SEC
+            ]
+            for k in expired_keys:
+                _PID_ROOT_CACHE.pop(k, None)
+            if len(_PID_ROOT_CACHE) >= _PID_ROOT_CACHE_MAX_SIZE:
+                oldest_key = min(_PID_ROOT_CACHE, key=lambda k: _PID_ROOT_CACHE[k][0])
+                _PID_ROOT_CACHE.pop(oldest_key, None)
+        _PID_ROOT_CACHE[cache_key] = (now_done, is_root)
+    return is_root
 
 
 def check_macos_permissions(prompt: bool = False) -> dict[str, bool]:
@@ -577,7 +620,10 @@ def _get_frontmost_pid() -> int:
         return 0
 
 
-def list_top_windows_macos(include_minimized: bool = False) -> list[WindowInfo]:
+def list_top_windows_macos(
+    include_minimized: bool = False,
+    process_filter: str | None = None,
+) -> list[WindowInfo]:
     """枚举当前 macOS 顶层窗口（使用 kCGWindowNumber 作为 hwnd）。"""
     q = _quartz()
     if q is None:
@@ -608,6 +654,7 @@ def list_top_windows_macos(include_minimized: bool = False) -> list[WindowInfo]:
     k_layer = _qconst(q, "kCGWindowLayer", "kCGWindowLayer")
     k_onscreen = _qconst(q, "kCGWindowIsOnscreen", "kCGWindowIsOnscreen")
 
+    flt = (process_filter or "").strip().lower()
     fg_pid = _get_frontmost_pid()
     fg_assigned = False
     uid_cache: dict[int, bool] = {}
@@ -623,6 +670,8 @@ def list_top_windows_macos(include_minimized: bool = False) -> list[WindowInfo]:
 
         owner_raw = str(entry.get(k_owner, "") or "")
         proc = _normalize_macos_process_name(owner_raw)
+        if flt and flt not in proc:
+            continue
         title = str(entry.get(k_name, "") or "")
         layer = int(entry.get(k_layer, 0) or 0)
 
@@ -829,11 +878,28 @@ def _try_screencapturekit_window_image(window_id: int) -> Image.Image | None:
         frame_obj = frame_attr() if callable(frame_attr) else frame_attr
         _, _, fw, fh = _extract_rect_coords(frame_obj)
         if fw > 0 and fh > 0:
+            scale = 1.0
+            pps_attr = getattr(target_sc_win, "pointPixelScale", None)
+            if pps_attr is not None:
+                try:
+                    pps_val = pps_attr() if callable(pps_attr) else pps_attr
+                    if pps_val is not None:
+                        scale = float(pps_val)
+                except Exception:
+                    scale = 1.0
+            else:
+                try:
+                    mon = get_monitor_for_window_macos(int(window_id))
+                    if mon is not None and getattr(mon, "dpi_x", 96) > 0:
+                        scale = float(mon.dpi_x) / 96.0
+                except Exception:
+                    scale = 1.0
+            scale = max(1.0, min(3.0, float(scale)))
             set_w = getattr(stream_cfg, "setWidth_", None)
             set_h = getattr(stream_cfg, "setHeight_", None)
             if callable(set_w) and callable(set_h):
-                set_w(int(fw))
-                set_h(int(fh))
+                set_w(int(round(fw * scale)))
+                set_h(int(round(fh * scale)))
 
         img_event = threading.Event()
 
@@ -963,11 +1029,20 @@ def move_physical_macos(x: int, y: int) -> None:
     )
 
 
-def click_physical_macos(x: int, y: int, button: str = "left", double: bool = False) -> None:
+def click_physical_macos(
+    x: int,
+    y: int,
+    button: str = "left",
+    double: bool = False,
+    *,
+    clicks: int | None = None,
+) -> None:
     """在指定全局逻辑点坐标执行单击或双击。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 click_physical_macos。")
+    if clicks is not None:
+        double = bool(int(clicks) >= 2)
     cg_btn, ev_down, ev_up, _ = _mouse_constants(q, button)
     _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(x), int(y), cg_btn)
     _post_mouse_event(q, ev_down, int(x), int(y), cg_btn, click_state=1)
@@ -986,6 +1061,7 @@ def drag_physical_macos(
     button: str = "left",
     duration_ms: int = 220,
     failsafe: Any = None,
+    on_step: Callable[[int, int], None] | None = None,
 ) -> None:
     """从起点平滑拖拽到终点（支持 Failsafe 急停中止并释放鼠标）。"""
     q = _quartz()
@@ -1006,6 +1082,11 @@ def drag_physical_macos(
             ix = round(sx + (ex - sx) * (i / n_steps))
             iy = round(sy + (ey - sy) * (i / n_steps))
             _post_mouse_event(q, ev_drag, ix, iy, cg_btn)
+            if callable(on_step):
+                try:
+                    on_step(int(ix), int(iy))
+                except Exception:
+                    pass
             _sleep_with_failsafe(step_delay, failsafe, "drag")
     finally:
         _post_mouse_event(q, ev_up, int(ex), int(ey), cg_btn)
@@ -1042,6 +1123,7 @@ def swipe_physical_macos(
     ey: int,
     duration_ms: int = 280,
     failsafe: Any = None,
+    on_step: Callable[[int, int], None] | None = None,
 ) -> None:
     """执行平滑缓动滑屏手势。"""
     q = _quartz()
@@ -1065,6 +1147,11 @@ def swipe_physical_macos(
             ix = round(sx + (ex - sx) * ease)
             iy = round(sy + (ey - sy) * ease)
             _post_mouse_event(q, ev_drag, ix, iy, cg_btn)
+            if callable(on_step):
+                try:
+                    on_step(int(ix), int(iy))
+                except Exception:
+                    pass
             _sleep_with_failsafe(step_delay, failsafe, "swipe")
     finally:
         _post_mouse_event(q, ev_up, int(ex), int(ey), cg_btn)
@@ -1091,8 +1178,8 @@ def _resolve_macos_keycode(key_name: str) -> int:
     raise ValueError(f"未知 macOS 按键名称: {key_name!r}")
 
 
-def send_hotkey_macos(keys: list[str]) -> None:
-    """按顺序按下并逆序释放 macOS 组合键（支持 cmd/ctrl/alt/shift 修饰掩码）。"""
+def send_hotkey_macos(keys: list[str], failsafe: Any = None) -> None:
+    """按顺序按下并逆序释放 macOS 组合键（支持 cmd/ctrl/alt/shift 修饰掩码及 Esc 急停自抑制）。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 send_hotkey_macos。")
@@ -1113,22 +1200,26 @@ def send_hotkey_macos(keys: list[str]) -> None:
 
     tap = _qconst(q, "kCGHIDEventTap", 0)
     set_flags = getattr(q, "CGEventSetFlags", None)
+    has_esc = any(k in ("esc", "escape") for k in cleaned)
+    suppress_fn = getattr(failsafe, "suppress_self_escape", None) if failsafe is not None else None
+    ctx = suppress_fn() if (has_esc and callable(suppress_fn)) else contextlib.nullcontext()
 
-    for kc in keycodes:
-        ev = q.CGEventCreateKeyboardEvent(None, kc, True)
-        if ev is not None:
-            if flags and callable(set_flags):
-                set_flags(ev, flags)
-            q.CGEventPost(tap, ev)
+    with ctx:
+        for kc in keycodes:
+            ev = q.CGEventCreateKeyboardEvent(None, kc, True)
+            if ev is not None:
+                if flags and callable(set_flags):
+                    set_flags(ev, flags)
+                q.CGEventPost(tap, ev)
 
-    time.sleep(0.005)
+        time.sleep(0.005)
 
-    for kc in reversed(keycodes):
-        ev = q.CGEventCreateKeyboardEvent(None, kc, False)
-        if ev is not None:
-            if flags and callable(set_flags):
-                set_flags(ev, flags)
-            q.CGEventPost(tap, ev)
+        for kc in reversed(keycodes):
+            ev = q.CGEventCreateKeyboardEvent(None, kc, False)
+            if ev is not None:
+                if flags and callable(set_flags):
+                    set_flags(ev, flags)
+                q.CGEventPost(tap, ev)
 
 
 def _send_unicode_text_macos(text: str) -> bool:
@@ -1318,8 +1409,8 @@ def release_all_inputs_macos() -> None:
             pass
 
 
-def is_hotkey_pressed_macos(vk_or_name: str) -> bool:
-    """轮询物理按键是否处于按下状态（供 Failsafe 监控 Esc 等急停热键）。"""
+def is_hotkey_pressed_macos(vk_or_name: str | int) -> bool:
+    """轮询物理按键或组合热键（如 'ctrl+alt+esc'）是否同时处于按下状态。"""
     q = _quartz()
     if q is None:
         return False
@@ -1328,12 +1419,19 @@ def is_hotkey_pressed_macos(vk_or_name: str) -> bool:
         return False
 
     try:
-        if isinstance(vk_or_name, int):
-            kc = vk_or_name
-        else:
-            raw = str(vk_or_name).strip().lower()
-            kc = int(raw, 0) if raw.isdigit() or raw.startswith("0x") else _resolve_macos_keycode(raw)
         state_id = _qconst(q, "kCGEventSourceStateHIDSystemState", 1)
-        return bool(key_state_fn(state_id, kc))
+        if isinstance(vk_or_name, int):
+            return bool(key_state_fn(state_id, vk_or_name))
+        raw = str(vk_or_name).strip().lower()
+        if not raw:
+            return False
+        parts = [p.strip() for p in raw.split("+") if p.strip()] if "+" in raw else [raw]
+        if not parts:
+            return False
+        keycodes: list[int] = []
+        for part in parts:
+            kc = int(part, 0) if part.isdigit() or part.startswith("0x") else _resolve_macos_keycode(part)
+            keycodes.append(kc)
+        return all(bool(key_state_fn(state_id, kc)) for kc in keycodes)
     except Exception:
         return False

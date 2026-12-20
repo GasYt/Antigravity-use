@@ -537,15 +537,29 @@ def build_glow_strip_image(
 
 @functools.lru_cache(maxsize=32)
 def _load_ui_font(pixel_size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """加载并缓存 Windows 清晰中文字体（Microsoft YaHei UI 优先，回退 Segoe UI / 默认字体）。"""
-    windir = os.environ.get("WINDIR", r"C:\Windows")
-    fonts_dir = os.path.join(windir, "Fonts")
-    candidates: list[tuple[str, int]] = [
-        (os.path.join(fonts_dir, "msyh.ttc"), 1),     # Microsoft YaHei UI Regular
-        (os.path.join(fonts_dir, "msyh.ttc"), 0),     # Microsoft YaHei Regular
-        (os.path.join(fonts_dir, "segoeui.ttf"), 0),  # Segoe UI
-        (os.path.join(fonts_dir, "simhei.ttf"), 0),
-    ]
+    """加载并缓存清晰中文字体（按平台优先加载 macOS PingFang / Windows YaHei UI，回退默认字体）。"""
+    candidates: list[tuple[str, int]] = []
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                ("/System/Library/Fonts/PingFang.ttc", 0),
+                ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
+                ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+                ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+                ("/Library/Fonts/Arial Unicode.ttf", 0),
+            ]
+        )
+    else:
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        fonts_dir = os.path.join(windir, "Fonts")
+        candidates.extend(
+            [
+                (os.path.join(fonts_dir, "msyh.ttc"), 1),     # Microsoft YaHei UI Regular
+                (os.path.join(fonts_dir, "msyh.ttc"), 0),     # Microsoft YaHei Regular
+                (os.path.join(fonts_dir, "segoeui.ttf"), 0),  # Segoe UI
+                (os.path.join(fonts_dir, "simhei.ttf"), 0),
+            ]
+        )
     for path, idx in candidates:
         if os.path.exists(path):
             try:
@@ -575,7 +589,8 @@ def build_pill_image(
     dots_gap = round(10 * s)
 
     font = _load_ui_font(round(12.8 * s * ss))
-    probe = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
+    probe_img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    probe = ImageDraw.Draw(probe_img)
 
     display_text = str(text or DEFAULT_STATUS_TEXT)
     bbox = probe.textbbox((0, 0), display_text, font=font)
@@ -594,6 +609,10 @@ def build_pill_image(
                 bbox = cb
                 text_w_2x = max(0, cb[2] - cb[0])
                 break
+    try:
+        probe_img.close()
+    except Exception:
+        pass
 
     text_w_1x = math.ceil(text_w_2x / ss)
     box_w = min(max_box_w, max(round(200 * s), pad_x * 2 + dots_w + dots_gap + text_w_1x + 4))
@@ -676,7 +695,20 @@ def premultiply_rgba_to_bgra(img: Image.Image) -> bytes:
     r_p = ImageChops.multiply(r, a)
     g_p = ImageChops.multiply(g, a)
     b_p = ImageChops.multiply(b, a)
-    return Image.merge("RGBA", (r_p, g_p, b_p, a)).tobytes("raw", "BGRA")
+    merged = Image.merge("RGBA", (r_p, g_p, b_p, a))
+    try:
+        return merged.tobytes("raw", "BGRA")
+    finally:
+        for tmp in (merged, r_p, g_p, b_p, r, g, b, a):
+            try:
+                tmp.close()
+            except Exception:
+                pass
+        if rgba is not img:
+            try:
+                rgba.close()
+            except Exception:
+                pass
 
 
 def _push_layered_bgra(
@@ -917,7 +949,13 @@ def _sync_borders_surface(api: _Win32API, session: _HudSession, target_rect: Rec
         glow_img = build_glow_strip_image(
             edge_name, ew, eh, max_alpha=session.hud._max_glow_alpha
         )
-        _push_layered_image(api, ihwnd, ex, ey, glow_img, show=False)
+        try:
+            _push_layered_image(api, ihwnd, ex, ey, glow_img, show=False)
+        finally:
+            try:
+                glow_img.close()
+            except Exception:
+                pass
 
     session.monitor_rect = target_rect
     session.scale = scale
@@ -935,16 +973,22 @@ def _update_pill_surface(api: _Win32API, hwnd: int, session: _HudSession, text: 
         return
     max_w = max(220, session.monitor_rect.width - round(48 * session.scale))
     pill_img = build_pill_image(text, scale=session.scale, max_width=max_w)
-    halo_pad = max(9, round(10 * session.scale))
-    top_margin = round(14 * session.scale)
-    px, py, _, _ = compute_pill_rect(
-        session.monitor_rect,
-        pill_img.width,
-        pill_img.height,
-        top_margin=top_margin,
-        halo_pad=halo_pad,
-    )
-    _push_layered_image(api, hwnd, px, py, pill_img, show=False)
+    try:
+        halo_pad = max(9, round(10 * session.scale))
+        top_margin = round(14 * session.scale)
+        px, py, _, _ = compute_pill_rect(
+            session.monitor_rect,
+            pill_img.width,
+            pill_img.height,
+            top_margin=top_margin,
+            halo_pad=halo_pad,
+        )
+        _push_layered_image(api, hwnd, px, py, pill_img, show=False)
+    finally:
+        try:
+            pill_img.close()
+        except Exception:
+            pass
     session.rendered_text = text
 
 

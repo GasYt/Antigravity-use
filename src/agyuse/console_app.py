@@ -148,7 +148,7 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
     if confirm_mode not in ("balanced", "strict"):
         confirm_mode = "balanced"
 
-    return {
+    result = {
         "platform": str(raw.get("platform", ""))[:32],
         "allowlist": allowlist,
         "confirm_required": confirm_required,
@@ -167,6 +167,12 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
         "human_yield_grace_ms": _safe_int(raw.get("human_yield_grace_ms", 280), 280),
         "failsafe_esc_mode": str(raw.get("failsafe_esc_mode", "double_lock"))[:32],
     }
+    macos_perms = raw.get("macos_permissions")
+    if isinstance(macos_perms, dict):
+        result["macos_permissions"] = {
+            str(k)[:32]: bool(v) for k, v in macos_perms.items()
+        }
+    return result
 
 
 def _sanitize_failsafe(failsafe_status: dict[str, Any]) -> dict[str, Any]:
@@ -176,6 +182,7 @@ def _sanitize_failsafe(failsafe_status: dict[str, Any]) -> dict[str, Any]:
         "tripped": bool(raw.get("tripped", False)),
         "reason": redact_sensitive_text(str(raw.get("reason", "")))[:120],
         "tripped_at": str(raw.get("tripped_at", ""))[:48],
+        "soft_interrupted": bool(raw.get("soft_interrupted", False)),
         "human_yield_active": bool(raw.get("human_yield_active", False)),
         "human_yield_reason": redact_sensitive_text(str(raw.get("human_yield_reason", "")))[:120],
     }
@@ -211,7 +218,7 @@ def build_console_state(
     )
     clean_windows = _sanitize_windows(windows if isinstance(windows, list) else [])
     return {
-        "version": "0.7.0",
+        "version": "0.8.1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "policy": _sanitize_policy(policy_data),
         "failsafe": _sanitize_failsafe(failsafe_status),
@@ -647,6 +654,42 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     color: var(--color-text-secondary);
     min-height: 16px;
   }
+
+  .chips-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    border: 1px solid var(--color-border-primary);
+    background: var(--color-background-tertiary);
+    color: var(--color-text-primary);
+  }
+
+  .chip-remove {
+    border: none;
+    background: transparent;
+    color: var(--color-text-tertiary);
+    padding: 0 2px;
+    border-radius: 999px;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .chip-remove:hover:not(:disabled) {
+    color: var(--color-text-danger);
+    border-color: transparent;
+  }
 </style>
 </head>
 <body>
@@ -667,6 +710,19 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
         <button id="btnResetFailsafe" class="danger" type="button" style="display:none;">🔓 一键解除急停</button>
         <button id="btnReleaseHud" type="button">✨ 释放极光 HUD</button>
         <button id="btnRefresh" class="primary" type="button">↻ 刷新状态</button>
+      </div>
+    </div>
+
+    <div id="macosPermBanner" class="banner tripped" style="display:none;">
+      <div class="banner-left">
+        <span class="status-dot tripped"></span>
+        <div>
+          <div class="banner-title">
+            <span>⚠️ macOS 系统权限缺失</span>
+            <span class="badge danger">需授权</span>
+          </div>
+          <div id="macosPermDesc" class="banner-sub">请前往系统设置 -> 隐私与安全性开启所需权限。</div>
+        </div>
       </div>
     </div>
 
@@ -736,6 +792,16 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-header">
+        <div class="card-title">✅ 进程白名单管理</div>
+        <span id="allowlistCountBadge" class="badge">0 个</span>
+      </div>
+      <div id="allowlistChips" class="chips-wrap">
+        <div class="empty-hint">白名单暂无进程</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <div class="card-title">📜 实时脱敏审计轨迹流</div>
         <span id="auditCountBadge" class="badge">0 条</span>
       </div>
@@ -753,6 +819,8 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
   var pendingCalls = {};
   var state = {
     policy: {
+      platform: "",
+      macos_permissions: null,
       allowlist: [],
       confirm_required: [],
       host_processes: [],
@@ -766,6 +834,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     failsafe: {
       tripped: false,
       reason: "",
+      soft_interrupted: false,
       human_yield_active: false,
       human_yield_reason: ""
     },
@@ -857,9 +926,9 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       state.policy = Object.assign({}, state.policy, payload.policy);
     } else {
       var directPolicyKeys = [
-        "allowlist", "confirm_required", "host_processes", "protect_host_app",
-        "confirm_mode", "visual_indicator", "ambient_hud", "pip_preview",
-        "human_yield_enabled"
+        "platform", "macos_permissions", "allowlist", "confirm_required", "host_processes",
+        "protect_host_app", "confirm_mode", "visual_indicator", "ambient_hud",
+        "pip_preview", "human_yield_enabled"
       ];
       directPolicyKeys.forEach(function (k) {
         if (Object.prototype.hasOwnProperty.call(payload, k)) {
@@ -1193,10 +1262,82 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     });
   }
 
+  function renderMacosPermBanner() {
+    var banner = el("macosPermBanner");
+    var desc = el("macosPermDesc");
+    if (!banner || !desc) return;
+    var p = state.policy || {};
+    var perms = p.macos_permissions;
+    if (p.platform !== "darwin" || !perms || typeof perms !== "object") {
+      banner.style.display = "none";
+      return;
+    }
+    var labels = {
+      accessibility: "辅助功能 (Accessibility)",
+      screen_recording: "屏幕录制 (Screen Recording)"
+    };
+    var missing = [];
+    Object.keys(perms).forEach(function (k) {
+      if (perms[k] === false) {
+        missing.push(labels[k] || k);
+      }
+    });
+    if (missing.length === 0) {
+      banner.style.display = "none";
+      return;
+    }
+    desc.textContent = "缺失权限: " + missing.join("、") + "。请在系统设置 -> 隐私与安全性中授权后刷新状态。";
+    banner.style.display = "flex";
+  }
+
+  function renderAllowlist() {
+    var p = state.policy || {};
+    var items = Array.isArray(p.allowlist) ? p.allowlist : [];
+    var badge = el("allowlistCountBadge");
+    var box = el("allowlistChips");
+    if (badge) badge.textContent = items.length + " 个";
+    if (!box) return;
+    box.textContent = "";
+    if (items.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "empty-hint";
+      empty.textContent = "白名单暂无进程";
+      box.appendChild(empty);
+      return;
+    }
+    items.forEach(function (proc) {
+      var procName = String(proc || "");
+      if (!procName) return;
+      var chip = document.createElement("span");
+      chip.className = "chip";
+      var nameSpan = document.createElement("span");
+      nameSpan.textContent = procName;
+      chip.appendChild(nameSpan);
+
+      var rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "chip-remove";
+      rmBtn.title = "从白名单移除 " + procName;
+      rmBtn.textContent = "×";
+      rmBtn.addEventListener("click", function () {
+        rmBtn.disabled = true;
+        setToast("正在将 " + procName + " 移出白名单...");
+        callServerTool("computer_policy", {
+          op: "remove_process",
+          process_name: procName
+        });
+      });
+      chip.appendChild(rmBtn);
+      box.appendChild(chip);
+    });
+  }
+
   function render() {
     renderBanner();
+    renderMacosPermBanner();
     renderPinAndWindows();
     renderToggles();
+    renderAllowlist();
     renderAudit();
   }
 
@@ -1328,7 +1469,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     method: "ui/initialize",
     params: {
       protocolVersion: "2025-06-18",
-      appInfo: { name: "AGYUse Console", version: "0.7.0" },
+      appInfo: { name: "AGYUse Console", version: "0.8.1" },
       appCapabilities: {}
     }
   });

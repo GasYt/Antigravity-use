@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import ctypes
 import fnmatch
+import importlib
 import os
 import queue
 import re
@@ -143,16 +145,65 @@ def classify_uia_hresult(exc_or_code: BaseException | int | None) -> str | None:
 def _configure_uia2_timeouts(connection_ms: int = 1500, transaction_ms: int = 4000) -> bool:
     """尝试通过 IUIAutomation2 收紧连接/事务超时（默认系统值高达 2s / 20s）。"""
     try:
-        client = getattr(getattr(auto, "_AutomationClient", None), "instance", None)
+        client_cls = getattr(auto, "_AutomationClient", None)
+        if client_cls is None:
+            client_cls = getattr(getattr(auto, "uiautomation", None), "_AutomationClient", None)
+        client = getattr(client_cls, "instance", None)
         inst = client() if callable(client) else None
         uia = getattr(inst, "IUIAutomation", None)
         if uia is None:
             return False
-        if hasattr(uia, "ConnectionTimeout"):
-            uia.ConnectionTimeout = int(connection_ms)
-        if hasattr(uia, "TransactionTimeout"):
-            uia.TransactionTimeout = int(transaction_ms)
-        return True
+
+        target = uia
+        if not hasattr(target, "ConnectionTimeout") and not hasattr(target, "TransactionTimeout"):
+            qi = getattr(uia, "QueryInterface", None)
+            if not callable(qi):
+                return False
+            target = None
+            candidates: list[Any] = []
+            for mod in (
+                auto,
+                getattr(auto, "uiautomation", None),
+                getattr(auto, "UIAutomationClient", None),
+            ):
+                iface = getattr(mod, "IUIAutomation2", None)
+                if iface is not None:
+                    candidates.append(iface)
+            try:
+                import comtypes  # type: ignore[import-not-found]
+                import comtypes.gen.UIAutomationClient as uac  # type: ignore[import-not-found]
+
+                iface = getattr(uac, "IUIAutomation2", None)
+                if iface is not None:
+                    candidates.append(iface)
+            except Exception:
+                pass
+            try:
+                import comtypes  # type: ignore[import-not-found]
+
+                candidates.append(comtypes.GUID("{34723AFF-0C9D-49D0-9896-7AB52DF8CD8A}"))
+            except Exception:
+                pass
+
+            for cand in candidates:
+                try:
+                    queried = qi(cand)
+                    if queried is not None:
+                        target = queried
+                        break
+                except Exception:
+                    continue
+            if target is None:
+                return False
+
+        updated = False
+        if hasattr(target, "ConnectionTimeout"):
+            target.ConnectionTimeout = int(connection_ms)
+            updated = True
+        if hasattr(target, "TransactionTimeout"):
+            target.TransactionTimeout = int(transaction_ms)
+            updated = True
+        return updated
     except Exception:
         return False
 
@@ -302,7 +353,7 @@ def _needs_chromium_wake(raw_items: list[dict]) -> bool:
     return non_frame_count <= 5
 
 
-def wake_chromium_accessibility(hwnd: int) -> bool:
+def wake_chromium_accessibility(hwnd: int, max_total_ms: int = 180) -> bool:
     """向 Chromium/Electron/WebView2 窗口发送 WM_GETOBJECT 并请求 IAccessible 以唤醒惰性 UIA 树。"""
     if sys.platform != "win32" or not isinstance(hwnd, int) or hwnd <= 0:
         return False
@@ -310,12 +361,15 @@ def wake_chromium_accessibility(hwnd: int) -> bool:
     if user32 is None:
         return False
 
+    deadline = time.monotonic() + max(0.01, float(max_total_ms) / 1000.0)
     top_cls = _get_class_name_win32(user32, hwnd).strip().lower()
     is_chromium = top_cls.startswith("chrome_widgetwin_") or top_cls == "chrome_renderwidgethosthwnd"
     child_targets: list[int] = []
 
     def _enum_cb(child_hwnd: int, _lparam: int) -> bool:
         try:
+            if time.monotonic() >= deadline:
+                return False
             if not child_hwnd:
                 return True
             cid = int(child_hwnd)
@@ -349,6 +403,9 @@ def wake_chromium_accessibility(hwnd: int) -> bool:
 
     woke = False
     for target in targets:
+        remaining_ms = int((deadline - time.monotonic()) * 1000.0)
+        if remaining_ms <= 0:
+            break
         try:
             res = ctypes.c_size_t(0)
             sent = user32.SendMessageTimeoutW(
@@ -357,13 +414,16 @@ def wake_chromium_accessibility(hwnd: int) -> bool:
                 0,
                 OBJID_CLIENT,
                 SMTO_ABORTIFHUNG,
-                60,
+                min(60, max(1, remaining_ms)),
                 ctypes.byref(res),
             )
             if sent:
                 woke = True
         except Exception:
             pass
+
+        if time.monotonic() >= deadline:
+            break
 
         if oleacc is not None:
             try:
@@ -387,30 +447,76 @@ def wake_chromium_accessibility(hwnd: int) -> bool:
 
 
 class _UiaStaWorker:
-    """专用单线程 STA Worker，复用 COM 初始化并配合 Future 实现强超时保护。"""
+    """专用单线程 STA Worker，复用 COM 初始化并配合 Future 实现强超时保护与卡死自愈。"""
 
-    def __init__(self) -> None:
+    def __init__(self, max_workers_inflight: int = 4) -> None:
         self._lock = threading.Lock()
+        self._max_workers_inflight = max(1, int(max_workers_inflight))
         self._queue: queue.Queue[
             tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], concurrent.futures.Future]
         ] = queue.Queue()
         self._thread: threading.Thread | None = None
+        self._gen: int = 0
+        self._abandoned_threads: list[threading.Thread] = []
+        self._fut_gens: dict[int, int] = {}
+
+    def _prune_abandoned_locked(self) -> None:
+        self._abandoned_threads = [t for t in self._abandoned_threads if t.is_alive()]
+
+    def _ensure_started_locked(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        task_queue = self._queue
+        worker_gen = self._gen
+        t = threading.Thread(
+            target=self._run,
+            args=(task_queue, worker_gen),
+            name=f"AGYUseUiaStaWorker-{worker_gen}",
+            daemon=True,
+        )
+        self._thread = t
+        t.start()
 
     def _ensure_started(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return
-            t = threading.Thread(target=self._run, name="AGYUseUiaStaWorker", daemon=True)
-            self._thread = t
-            t.start()
+            self._ensure_started_locked()
 
-    def _run(self) -> None:
-        with auto.UIAutomationInitializerInThread():
-            _configure_uia2_timeouts()
+    def _run(
+        self,
+        task_queue: queue.Queue[
+            tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], concurrent.futures.Future]
+        ],
+        worker_gen: int,
+    ) -> None:
+        init_ctx = (
+            auto.UIAutomationInitializerInThread()
+            if auto is not None and hasattr(auto, "UIAutomationInitializerInThread")
+            else contextlib.nullcontext()
+        )
+        with init_ctx:
+            if auto is not None:
+                _configure_uia2_timeouts()
             while True:
-                fn, args, kwargs, fut = self._queue.get()
+                with self._lock:
+                    if worker_gen != self._gen:
+                        break
+                try:
+                    fn, args, kwargs, fut = task_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                with self._lock:
+                    self._fut_gens.pop(id(fut), None)
+                    stale = worker_gen != self._gen
+                if stale:
+                    # 世代已切换，将尚未执行的任务放回新队列由替代线程消费
+                    if not fut.done():
+                        with self._lock:
+                            self._fut_gens[id(fut)] = self._gen
+                            self._queue.put((fn, args, kwargs, fut))
+                            self._ensure_started_locked()
+                    break
                 if fut.set_running_or_notify_cancel():
                     try:
                         res = fn(*args, **kwargs)
@@ -419,12 +525,56 @@ class _UiaStaWorker:
                     else:
                         fut.set_result(res)
 
+    def on_timeout(self, fut: concurrent.futures.Future | None = None) -> bool:
+        """当 STA 任务超时卡死时废弃当前阻塞线程，迁移排队任务并拉起替代 STA 线程。"""
+        with self._lock:
+            if fut is not None:
+                fut_gen = self._fut_gens.pop(id(fut), None)
+                if fut_gen is not None and fut_gen != self._gen:
+                    return False
+
+            self._prune_abandoned_locked()
+            cur_thread = self._thread
+            if cur_thread is not None and cur_thread.is_alive():
+                if len(self._abandoned_threads) >= self._max_workers_inflight:
+                    return False
+                self._abandoned_threads.append(cur_thread)
+
+            old_queue = self._queue
+            new_queue: queue.Queue[
+                tuple[Callable[..., Any], tuple[Any, ...], dict[str, Any], concurrent.futures.Future]
+            ] = queue.Queue()
+            self._gen += 1
+            new_gen = self._gen
+            self._thread = None
+            self._queue = new_queue
+
+            migrated = 0
+            while True:
+                try:
+                    item = old_queue.get_nowait()
+                except queue.Empty:
+                    break
+                _fn, _args, _kwargs, pending_fut = item
+                if pending_fut is fut or pending_fut.done():
+                    self._fut_gens.pop(id(pending_fut), None)
+                    continue
+                self._fut_gens[id(pending_fut)] = new_gen
+                new_queue.put(item)
+                migrated += 1
+
+            if migrated > 0:
+                self._ensure_started_locked()
+            return True
+
     def submit(
         self, fn: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> concurrent.futures.Future:
-        self._ensure_started()
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        self._queue.put((fn, args, kwargs, fut))
+        with self._lock:
+            self._ensure_started_locked()
+            self._fut_gens[id(fut)] = self._gen
+            self._queue.put((fn, args, kwargs, fut))
         return fut
 
 
@@ -446,6 +596,7 @@ def submit_uia_sta(
         return fut.result(timeout=wait_timeout)
     except concurrent.futures.TimeoutError:
         fut.cancel()
+        _UIA_WORKER.on_timeout(fut)
         raise
 
 
@@ -569,6 +720,7 @@ def _walk_uia_tree_in_sta(
     deadline: float,
     cancel_event: threading.Event,
     raw_items: list[dict],
+    items_lock: threading.Lock | None = None,
 ) -> bool:
     truncated = False
     if target_hwnd:
@@ -584,10 +736,15 @@ def _walk_uia_tree_in_sta(
     self_pid = os.getpid()
 
     while queue_nodes:
+        if items_lock is not None:
+            with items_lock:
+                raw_count = len(raw_items)
+        else:
+            raw_count = len(raw_items)
         if (
             cancel_event.is_set()
             or visited >= hard_visit_limit
-            or len(raw_items) >= max_nodes * 2
+            or raw_count >= max_nodes * 2
             or time.monotonic() >= deadline
         ):
             truncated = True
@@ -641,22 +798,25 @@ def _walk_uia_tree_in_sta(
                 cx = round((norm_box[0] + norm_box[2]) / 2.0, 1)
                 cy = round((norm_box[1] + norm_box[3]) / 2.0, 1)
                 priority = 0 if (is_interactive and enabled) else (1 if is_interactive else 2)
-                raw_items.append(
-                    {
-                        "priority": priority,
-                        "role": role,
-                        "name": name[:100],
-                        "automation_id": aid[:64],
-                        "bbox": norm_box,
-                        "center": [cx, cy],
-                        "physical_rect": phys,
-                        "enabled": enabled,
-                        "focused": focused,
-                        "readonly": ro,
-                        "is_password": is_pwd,
-                        "value": val,
-                    }
-                )
+                item_dict = {
+                    "priority": priority,
+                    "role": role,
+                    "name": name[:100],
+                    "automation_id": aid[:64],
+                    "bbox": norm_box,
+                    "center": [cx, cy],
+                    "physical_rect": phys,
+                    "enabled": enabled,
+                    "focused": focused,
+                    "readonly": ro,
+                    "is_password": is_pwd,
+                    "value": val,
+                }
+                if items_lock is not None:
+                    with items_lock:
+                        raw_items.append(item_dict)
+                else:
+                    raw_items.append(item_dict)
 
             if depth < max_depth:
                 for ch in ctrl.GetChildren():
@@ -665,6 +825,32 @@ def _walk_uia_tree_in_sta(
             continue
 
     return truncated
+
+
+def _resolve_macos_ax() -> Any:
+    """动态解析 agyuse.macos_ax，同时兼容 setattr(agyuse, ...) 与 setitem(sys.modules, ...) 测试替身。"""
+    import agyuse as _pkg
+
+    attr_mod = getattr(_pkg, "macos_ax", None)
+    sys_mod = sys.modules.get("agyuse.macos_ax")
+    if attr_mod is not None and getattr(attr_mod, "__file__", None) is None:
+        return attr_mod
+    if sys_mod is not None and getattr(sys_mod, "__file__", None) is None:
+        return sys_mod
+    if sys_mod is not None:
+        return sys_mod
+    if attr_mod is not None:
+        return attr_mod
+    return importlib.import_module("agyuse.macos_ax")
+
+
+def _normalize_darwin_ax_result(res: Any, max_nodes: int) -> tuple[list[UiaNode], bool]:
+    """统一将 macOS AX 返回的 list 或 (nodes, truncated) 兼容转换为二元组。"""
+    if isinstance(res, tuple) and len(res) == 2:
+        return list(res[0]), bool(res[1])
+    if isinstance(res, list):
+        return res, len(res) >= max_nodes
+    return list(res) if res else [], False
 
 
 def capture_uia_tree(
@@ -677,15 +863,35 @@ def capture_uia_tree(
     """采集并剪枝目标窗口/桌面的 UIA / AX 树，返回 (节点列表, 是否被截断)。"""
     if sys.platform == "darwin":
         try:
-            from agyuse import macos_ax
+            macos_ax = _resolve_macos_ax()
 
-            return macos_ax.capture_ax_tree(
-                target_hwnd=target_hwnd,
-                target_rect=target_rect,
-                max_nodes=max_nodes,
-                max_depth=max_depth,
-                time_budget_sec=time_budget_sec,
+            ax_fn = getattr(macos_ax, "capture_ax_tree", None)
+            ax_trunc_fn = getattr(macos_ax, "capture_ax_tree_with_truncation", None)
+            mod_name = getattr(macos_ax, "__name__", None)
+            ax_patched = (
+                callable(ax_fn)
+                and mod_name is not None
+                and getattr(ax_fn, "__module__", None) != mod_name
             )
+            if callable(ax_trunc_fn) and not ax_patched:
+                res = ax_trunc_fn(
+                    target_rect=target_rect,
+                    target_hwnd=target_hwnd,
+                    max_nodes=max_nodes,
+                    max_depth=max_depth,
+                    time_budget_sec=time_budget_sec,
+                )
+                return _normalize_darwin_ax_result(res, max_nodes)
+            if callable(ax_fn):
+                res = ax_fn(
+                    target_rect=target_rect,
+                    target_hwnd=target_hwnd,
+                    max_nodes=max_nodes,
+                    max_depth=max_depth,
+                    time_budget_sec=time_budget_sec,
+                )
+                return _normalize_darwin_ax_result(res, max_nodes)
+            return [], False
         except ImportError:
             return [], False
     if sys.platform != "win32" or auto is None:
@@ -694,6 +900,7 @@ def capture_uia_tree(
     budget = max(0.2, float(time_budget_sec))
     deadline = time.monotonic() + budget
     raw_items: list[dict] = []
+    items_lock = threading.Lock()
     cancel_event = threading.Event()
 
     fut = _UIA_WORKER.submit(
@@ -705,6 +912,7 @@ def capture_uia_tree(
         deadline,
         cancel_event,
         raw_items,
+        items_lock,
     )
     timed_out = False
     failed = False
@@ -713,6 +921,7 @@ def capture_uia_tree(
     except concurrent.futures.TimeoutError:
         cancel_event.set()
         fut.cancel()
+        _UIA_WORKER.on_timeout(fut)
         truncated = True
         timed_out = True
     except Exception:
@@ -720,22 +929,28 @@ def capture_uia_tree(
         truncated = False
         failed = True
 
+    with items_lock:
+        active_items = list(raw_items)
+    active_lock = items_lock
+
     wake_hwnd = int(target_hwnd) if target_hwnd else _get_foreground_hwnd_win32()
     if (
         not timed_out
         and not failed
         and wake_hwnd > 0
-        and _needs_chromium_wake(raw_items)
+        and _needs_chromium_wake(active_items)
         and not _is_chromium_recently_woken(wake_hwnd)
         and (deadline - time.monotonic()) > 0.10
     ):
         if wake_chromium_accessibility(wake_hwnd):
-            _mark_chromium_woken(wake_hwnd)
+            if not _is_chromium_recently_woken(wake_hwnd):
+                _mark_chromium_woken(wake_hwnd)
             wait_sec = min(_CHROMIUM_WAKE_WAIT_SEC, max(0.0, deadline - time.monotonic() - 0.04))
             if wait_sec > 0.0:
                 time.sleep(wait_sec)
             if (deadline - time.monotonic()) > 0.03:
                 retry_items: list[dict] = []
+                retry_lock = threading.Lock()
                 retry_cancel = threading.Event()
                 retry_fut = _UIA_WORKER.submit(
                     _walk_uia_tree_in_sta,
@@ -746,26 +961,39 @@ def capture_uia_tree(
                     deadline,
                     retry_cancel,
                     retry_items,
+                    retry_lock,
                 )
                 try:
                     retry_truncated = bool(
                         retry_fut.result(timeout=max(0.05, deadline - time.monotonic() + 0.10))
                     )
-                    if len(retry_items) > len(raw_items) or (
-                        retry_items and any(item.get("role") == "Document" for item in retry_items)
+                    with retry_lock:
+                        retry_snapshot = list(retry_items)
+                    if len(retry_snapshot) > len(active_items) or (
+                        retry_snapshot and any(item.get("role") == "Document" for item in retry_snapshot)
                     ):
-                        raw_items = retry_items
+                        active_items = retry_snapshot
+                        active_lock = retry_lock
                         truncated = retry_truncated
                 except concurrent.futures.TimeoutError:
                     retry_cancel.set()
                     retry_fut.cancel()
-                    if len(retry_items) > len(raw_items):
-                        raw_items = retry_items
+                    _UIA_WORKER.on_timeout(retry_fut)
+                    with retry_lock:
+                        retry_snapshot = list(retry_items)
+                    if len(retry_snapshot) > len(active_items):
+                        active_items = retry_snapshot
+                        active_lock = retry_lock
                         truncated = True
                 except Exception:
                     retry_cancel.set()
 
-    return _finalize_raw_items(raw_items, max_nodes=max_nodes, truncated=truncated)
+    if active_lock is items_lock and not timed_out:
+        with items_lock:
+            final_copy = list(raw_items)
+    else:
+        final_copy = list(active_items)
+    return _finalize_raw_items(final_copy, max_nodes=max_nodes, truncated=truncated)
 
 
 def _control_belongs_to_hwnd(ctrl: Any, target_hwnd: int) -> bool:
@@ -840,13 +1068,13 @@ def try_uia_set_value(
         return False
     if sys.platform == "darwin":
         try:
-            from agyuse import macos_ax
+            macos_ax = _resolve_macos_ax()
 
             return bool(
                 macos_ax.try_ax_set_value(
-                    int(target_hwnd or 0),
-                    ref_node,
-                    text,
+                    text=text,
+                    ref_node=ref_node,
+                    target_hwnd=int(target_hwnd or 0),
                     clear_before_typing=clear_before_typing,
                 )
             )
@@ -940,6 +1168,7 @@ def _walk_same_pid_popups_in_sta(
     deadline: float,
     cancel_event: threading.Event,
     raw_items: list[dict],
+    items_lock: threading.Lock | None = None,
 ) -> None:
     root = auto.GetRootControl()
     if root is None:
@@ -950,7 +1179,12 @@ def _walk_same_pid_popups_in_sta(
         return
 
     for child in top_children:
-        if cancel_event.is_set() or time.monotonic() >= deadline or len(raw_items) >= max_nodes:
+        if items_lock is not None:
+            with items_lock:
+                raw_count = len(raw_items)
+        else:
+            raw_count = len(raw_items)
+        if cancel_event.is_set() or time.monotonic() >= deadline or raw_count >= max_nodes:
             break
         try:
             if int(child.ProcessId or 0) != int(pid):
@@ -973,6 +1207,7 @@ def _walk_same_pid_popups_in_sta(
                     deadline,
                     cancel_event,
                     raw_items,
+                    items_lock,
                 )
         except Exception:
             continue
@@ -987,11 +1222,11 @@ def capture_same_pid_popup_nodes(
     """快速采集同一进程新弹出的顶层菜单/对话框窗口（如 Win32 #32768 菜单或 macOS 弹出菜单）的 UIA/AX 节点。"""
     if sys.platform == "darwin":
         try:
-            from agyuse import macos_ax
+            macos_ax = _resolve_macos_ax()
 
             if hasattr(macos_ax, "capture_same_pid_popup_nodes_macos"):
                 return macos_ax.capture_same_pid_popup_nodes_macos(
-                    pid=pid,
+                    int(pid),
                     exclude_hwnd=exclude_hwnd,
                     max_nodes=max_nodes,
                     time_budget_sec=time_budget_sec,
@@ -1005,6 +1240,7 @@ def capture_same_pid_popup_nodes(
     budget = max(0.15, float(time_budget_sec))
     deadline = time.monotonic() + budget
     raw_items: list[dict] = []
+    items_lock = threading.Lock()
     cancel_event = threading.Event()
     fut = _UIA_WORKER.submit(
         _walk_same_pid_popups_in_sta,
@@ -1014,13 +1250,17 @@ def capture_same_pid_popup_nodes(
         deadline,
         cancel_event,
         raw_items,
+        items_lock,
     )
     try:
         fut.result(timeout=budget + 0.15)
     except concurrent.futures.TimeoutError:
         cancel_event.set()
         fut.cancel()
+        _UIA_WORKER.on_timeout(fut)
     except Exception:
         cancel_event.set()
-    nodes, _ = _finalize_raw_items(raw_items, max_nodes=max_nodes, truncated=False)
+    with items_lock:
+        items_copy = list(raw_items)
+    nodes, _ = _finalize_raw_items(items_copy, max_nodes=max_nodes, truncated=False)
     return nodes

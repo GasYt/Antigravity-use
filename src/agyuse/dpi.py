@@ -517,6 +517,36 @@ def get_monitor_for_point(
     return min(mons, key=lambda m: _point_to_rect_dist_sq(ipx, ipy, m.physical_rect))
 
 
+def clamp_point_to_monitors(
+    px: int,
+    py: int,
+    monitors: list[MonitorInfo] | None = None,
+) -> tuple[int, int]:
+    """将物理坐标钳制到有效显示器矩形内：已命中则原样返回，落在多屏死区则吸附至最近显示器边界。"""
+    ipx, ipy = int(px), int(py)
+    mons = list_monitors() if monitors is None else list(monitors)
+    if not mons:
+        return ipx, ipy
+
+    valid_mons: list[MonitorInfo] = []
+    for m in mons:
+        r = m.physical_rect
+        if r.width > 0 and r.height > 0:
+            valid_mons.append(m)
+            if r.left <= ipx < r.right and r.top <= ipy < r.bottom:
+                return ipx, ipy
+
+    if not valid_mons:
+        return ipx, ipy
+
+    nearest = min(valid_mons, key=lambda m: _point_to_rect_dist_sq(ipx, ipy, m.physical_rect))
+    nr = nearest.physical_rect
+    return (
+        max(nr.left, min(nr.right - 1, ipx)),
+        max(nr.top, min(nr.bottom - 1, ipy)),
+    )
+
+
 def get_monitor_for_hwnd(
     hwnd: int,
     monitors: list[MonitorInfo] | None = None,

@@ -1266,19 +1266,36 @@ class DesktopPiPOverlay:
 
 
 def _resolve_macos_work_rect(backend: Any, explicit_rect: Any = None) -> tuple[Rect, float]:
-    """解析 macOS 主屏可见工作区（避开 Dock 与菜单栏），回退标准 Rect。"""
+    """解析 macOS 主屏可见工作区（避开 Dock 与菜单栏，使用主屏原点翻转），回退标准 Rect。"""
     if explicit_rect is not None:
         return _coerce_rect(explicit_rect), 1.0
     if backend is not None:
         try:
-            main_screen = backend.appkit.NSScreen.mainScreen()
-            if main_screen is not None:
-                full_frame = main_screen.frame()
-                vis_frame = main_screen.visibleFrame()
+            from .macos_overlay import _screen_height_for_flip
+
+            ns_screen = getattr(backend.appkit, "NSScreen", None)
+            target_screen = None
+            if ns_screen is not None:
+                screens_fn = getattr(ns_screen, "screens", None)
+                if callable(screens_fn):
+                    screens = screens_fn()
+                    if screens and len(screens) > 0:
+                        target_screen = screens[0]
+                if target_screen is None and callable(getattr(ns_screen, "mainScreen", None)):
+                    target_screen = ns_screen.mainScreen()
+            if target_screen is not None:
+                full_frame = target_screen.frame()
+                vis_frame = target_screen.visibleFrame()
                 scale = 1.0
-                if hasattr(main_screen, "backingScaleFactor"):
-                    scale = max(1.0, float(main_screen.backingScaleFactor()))
-                screen_h = float(full_frame.size.height)
+                if hasattr(target_screen, "backingScaleFactor"):
+                    scale = max(1.0, float(target_screen.backingScaleFactor()))
+                fallback_rect = Rect(
+                    0,
+                    0,
+                    max(1, int(round(full_frame.size.width))),
+                    max(1, int(round(full_frame.size.height))),
+                )
+                screen_h = _screen_height_for_flip(backend.appkit, fallback_rect)
                 left = int(round(vis_frame.origin.x))
                 w = max(1, int(round(vis_frame.size.width)))
                 h = max(1, int(round(vis_frame.size.height)))
@@ -1335,6 +1352,7 @@ class MacOSPiPOverlay:
         self._closed: bool = False
         self._capture_excluded: bool = False
         self._idle_timer: threading.Timer | None = None
+        self._idle_deadline: float | None = None
         self._window: tuple[Any, Any] | None = None
 
     def _resolve_backend(self) -> Any:
@@ -1353,6 +1371,7 @@ class MacOSPiPOverlay:
             return bool(self._capture_excluded)
 
     def _cancel_idle_timer_locked(self) -> None:
+        self._idle_deadline = None
         if self._idle_timer is not None:
             try:
                 self._idle_timer.cancel()
@@ -1362,12 +1381,31 @@ class MacOSPiPOverlay:
 
     def _arm_idle_timer_locked(self) -> None:
         self._cancel_idle_timer_locked()
-        if self._active_idle_timeout_sec <= 0:
+        if self._active_idle_timeout_sec <= 0 or self._closed:
+            return
+        self._idle_deadline = time.monotonic() + self._active_idle_timeout_sec
+        # Helper 模式下由主线程事件循环轮询 _idle_deadline，禁止跨线程 Timer 直调 NSWindow
+        if self._in_helper:
             return
         timer = threading.Timer(self._active_idle_timeout_sec, self.hide)
         timer.daemon = True
         self._idle_timer = timer
         timer.start()
+
+    def check_idle_timeout(self, now: float | None = None) -> bool:
+        """在主线程检查空闲超时并自动隐藏 PiP 浮窗（用于 Helper 主循环安全调度）。"""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if (
+                self._closed
+                or not self._visible
+                or self._suspended
+                or self._idle_deadline is None
+                or cur < self._idle_deadline
+            ):
+                return False
+        self.hide()
+        return True
 
     def update_preview(
         self,
@@ -1381,7 +1419,6 @@ class MacOSPiPOverlay:
         monitor: MonitorInfo | None = None,
         work_rect: Rect | tuple[int, int, int, int] | None = None,
     ) -> None:
-        del hwnd  # macOS 无 Win32 HWND 抓屏链路，直接渲染传入 frame 或占位
         from .macos_overlay import (
             _dispatch_main,
             _encode_pil_png_b64,
@@ -1396,7 +1433,21 @@ class MacOSPiPOverlay:
         elif work_rect is not None:
             resolved_rect = _coerce_rect(work_rect)
 
-        frame_copy = frame.copy() if frame is not None else None
+        captured_frame: Image.Image | None = None
+        if frame is None and not isinstance(hwnd, bool) and isinstance(hwnd, int) and hwnd > 0:
+            try:
+                from . import macos_quartz
+
+                captured_frame = macos_quartz.capture_window_quartz(hwnd)
+            except Exception:
+                captured_frame = None
+
+        if frame is not None:
+            frame_copy: Image.Image | None = frame.copy()
+        elif captured_frame is not None:
+            frame_copy = captured_frame
+        else:
+            frame_copy = None
 
         with self._lock:
             if self._closed:
@@ -1455,7 +1506,25 @@ class MacOSPiPOverlay:
                 self._capture_excluded = bool(
                     self._exclude_from_capture and hasattr(backend.appkit, "NSWindowSharingNone")
                 )
-            frame_b64 = _encode_pil_png_b64(frame_copy)
+            ipc_frame = frame_copy
+            resized_ipc_frame: Image.Image | None = None
+            if frame_copy is not None:
+                max_dim = max(self._card_width * 2, 640)
+                fw, fh = frame_copy.size
+                if fw > max_dim or fh > max_dim:
+                    ratio = min(max_dim / float(fw), max_dim / float(fh))
+                    nw = max(1, int(round(fw * ratio)))
+                    nh = max(1, int(round(fh * ratio)))
+                    resized_ipc_frame = frame_copy.resize((nw, nh), Image.Resampling.LANCZOS)
+                    ipc_frame = resized_ipc_frame
+            try:
+                frame_b64 = _encode_pil_png_b64(ipc_frame)
+            finally:
+                if resized_ipc_frame is not None:
+                    try:
+                        resized_ipc_frame.close()
+                    except Exception:
+                        pass
             # Helper 进程已收到独立图像副本，及时释放主进程冗余缓存
             if frame_copy is not None:
                 with self._lock:

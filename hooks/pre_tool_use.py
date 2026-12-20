@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import sys
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -18,7 +19,17 @@ AGYUSE_TOOLS = {
 }
 READONLY_TOOLS = {"computer_observe", "computer_windows"}
 
-HARD_BLOCK_PROCESSES = {"consent.exe", "logonui.exe", "securityagent", "coreautha"}
+HARD_BLOCK_PROCESSES = {
+    "consent.exe",
+    "logonui.exe",
+    "securityagent",
+    "coreautha",
+    "loginwindow",
+    "universalaccessauthwarn",
+    "authorizationhost",
+    "coreauthui",
+    "coreauthd",
+}
 DEFAULT_ALLOWLIST = {
     # Windows 常用应用
     "notepad.exe",
@@ -41,6 +52,17 @@ DEFAULT_ALLOWLIST = {
     "google chrome",
     "firefox",
     "microsoft edge",
+    "访达",
+    "文本编辑",
+    "预览",
+    "计算器",
+    "备忘录",
+    "microsoft word",
+    "microsoft excel",
+    "microsoft powerpoint",
+    "pages",
+    "numbers",
+    "keynote",
 }
 DEFAULT_CONFIRM_REQUIRED = {
     # Windows 需确认应用
@@ -66,6 +88,11 @@ DEFAULT_CONFIRM_REQUIRED = {
     "system preferences",
     "activity monitor",
     "keychain access",
+    "终端",
+    "系统设置",
+    "活动监视器",
+    "钥匙串访问",
+    "visual studio code",
 }
 DEFAULT_HOST_PROCESSES = {"antigravity.exe", "antigravity"}
 DEFAULT_CONFIRM_TITLE_KEYWORDS = [
@@ -136,6 +163,36 @@ def _load_scope_pin() -> dict:
         except Exception:
             pass
     return {}
+
+
+def _load_recent_observation(obs_id: str) -> dict | None:
+    """读取并校验 recent_observations.json 中未过期的观测绑定窗口记录。"""
+    key = (obs_id or "").strip()
+    if not key:
+        return None
+    obs_path = _get_data_dir() / "recent_observations.json"
+    if not obs_path.exists():
+        return None
+    try:
+        data = json.loads(obs_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    entry = data.get(key)
+    if not isinstance(entry, dict) and isinstance(data.get("observations"), dict):
+        entry = data["observations"].get(key)
+    if not isinstance(entry, dict):
+        return None
+
+    try:
+        expires_epoch = float(entry.get("expires_epoch") or 0)
+    except (TypeError, ValueError):
+        return None
+    if expires_epoch <= time.time():
+        return None
+    return entry
 
 
 def _normalize_process_name(name: str) -> str:
@@ -265,39 +322,63 @@ def _extract_agyuse_call(payload: dict) -> tuple[str | None, dict]:
     return None, {}
 
 
-def _extract_step_hotkey(step: dict) -> str:
-    """从单步动作字典提取并归一化隐式或显式热键签名。"""
+def _extract_step_hotkeys(step: dict) -> list[str]:
+    """从单步动作字典提取并归一化所有隐式或显式热键签名。"""
     act = str(step.get("action") or "").strip().lower()
     if act == "go_back":
-        return _normalize_hotkey(["cmd", "["] if sys.platform == "darwin" else ["alt", "left"])
+        hk = _normalize_hotkey(["cmd", "["] if sys.platform == "darwin" else ["alt", "left"])
+        return [hk] if hk else []
     if act == "go_forward":
-        return _normalize_hotkey(["cmd", "]"] if sys.platform == "darwin" else ["alt", "right"])
+        hk = _normalize_hotkey(["cmd", "]"] if sys.platform == "darwin" else ["alt", "right"])
+        return [hk] if hk else []
     if act in ("key", "hotkey"):
         keys = step.get("keys")
         if isinstance(keys, list) and keys:
-            return _normalize_hotkey(keys)
+            hk = _normalize_hotkey(keys)
+            return [hk] if hk else []
         if isinstance(keys, str) and keys.strip():
-            return _normalize_hotkey(keys)
+            hk = _normalize_hotkey(keys)
+            return [hk] if hk else []
         text = step.get("text")
         if isinstance(text, str) and text.strip():
-            return _normalize_hotkey(text)
-    return ""
+            hk = _normalize_hotkey(text)
+            return [hk] if hk else []
+        return []
+    if act in ("type", "type_text_at"):
+        hotkeys: list[str] = []
+        if bool(step.get("clear_before_typing")):
+            select_all = _normalize_hotkey(
+                ["cmd", "a"] if sys.platform == "darwin" else ["ctrl", "a"]
+            )
+            if select_all:
+                hotkeys.append(select_all)
+            bs = _normalize_hotkey(["backspace"])
+            if bs:
+                hotkeys.append(bs)
+        if bool(step.get("press_enter")):
+            ent = _normalize_hotkey(["enter"])
+            if ent:
+                hotkeys.append(ent)
+        return hotkeys
+    return []
+
+
+def _extract_step_hotkey(step: dict) -> str:
+    """从单步动作字典提取并归一化首个隐式或显式热键签名（兼容旧辅助接口）。"""
+    hks = _extract_step_hotkeys(step)
+    return hks[0] if hks else ""
 
 
 def _extract_hotkeys(tool_name: str, args: dict) -> list[str]:
     hotkeys: list[str] = []
     if tool_name == "computer_act":
-        hk = _extract_step_hotkey(args)
-        if hk:
-            hotkeys.append(hk)
+        hotkeys.extend(_extract_step_hotkeys(args))
     elif tool_name == "computer_batch":
         steps = args.get("steps") or []
         if isinstance(steps, list):
             for s in steps:
                 if isinstance(s, dict):
-                    hk = _extract_step_hotkey(s)
-                    if hk:
-                        hotkeys.append(hk)
+                    hotkeys.extend(_extract_step_hotkeys(s))
     return hotkeys
 
 
@@ -330,18 +411,92 @@ def _is_visual_only_annotation(tool_name: str, args: dict) -> bool:
     return False
 
 
-def _targets_host_focus(tool_name: str, args: dict, host_procs: set[str]) -> bool:
+def _collect_focus_steps(tool_name: str, args: dict) -> list[dict]:
+    """提取单步或批量工具调用中所有 focus_window 步骤。"""
+    focus_steps: list[dict] = []
     if tool_name == "computer_act":
         if str(args.get("action") or "").strip().lower() == "focus_window":
-            return _matches_host_process(args.get("target_process"), host_procs)
+            focus_steps.append(args)
     elif tool_name == "computer_batch":
         steps = args.get("steps") or []
         if isinstance(steps, list):
             for s in steps:
                 if isinstance(s, dict) and str(s.get("action") or "").strip().lower() == "focus_window":
-                    if _matches_host_process(s.get("target_process"), host_procs):
-                        return True
+                    focus_steps.append(s)
+    return focus_steps
+
+
+def _step_targets_host(step: dict, host_procs: set[str]) -> bool:
+    """判断单个 focus_window 步骤是否指向宿主进程（按进程名或无进程名时的标题）。"""
+    raw_proc = step.get("target_process")
+    if _matches_host_process(raw_proc, host_procs):
+        return True
+    tproc = _normalize_process_name(str(raw_proc or ""))
+    if not tproc:
+        ttitle_norm = _normalize_process_name(str(step.get("target_title") or ""))
+        if ttitle_norm and ttitle_norm in host_procs:
+            return True
     return False
+
+
+def _targets_host_focus(tool_name: str, args: dict, host_procs: set[str]) -> bool:
+    return any(_step_targets_host(s, host_procs) for s in _collect_focus_steps(tool_name, args))
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _check_bound_against_pin(
+    pin_data: dict,
+    bound_proc: str,
+    bound_title: str,
+    bound_hwnd: int,
+    bound_pid: int,
+) -> str | None:
+    """校验观测绑定的目标窗口是否违背会话级 @App 靶向围栏，违背返回拦截原因。"""
+    if not bool(pin_data.get("pinned", False)):
+        return None
+    pin_hwnd = _safe_int(pin_data.get("target_hwnd", 0))
+    pin_pid = _safe_int(pin_data.get("target_pid", 0))
+    pin_proc = _normalize_process_name(str(pin_data.get("target_process") or ""))
+    pin_title = str(pin_data.get("target_title") or "").strip()
+
+    if pin_hwnd > 0:
+        if bound_hwnd > 0 and bound_hwnd != pin_hwnd:
+            same_pid = pin_pid > 0 and bound_pid == pin_pid
+            same_proc = bool(pin_proc and bound_proc == pin_proc)
+            is_popup_menu = not bound_title.strip()
+            if not ((same_pid or same_proc) and is_popup_menu):
+                return (
+                    f"@App 靶向围栏已锁定窗口 HWND={pin_hwnd}"
+                    f"{f' ({pin_proc})' if pin_proc else ''}，"
+                    f"拒绝跨窗口操作绑定目标 {bound_proc or '<unknown>'} (HWND={bound_hwnd})。"
+                )
+        elif bound_hwnd <= 0:
+            if pin_pid > 0 and bound_pid > 0 and bound_pid != pin_pid:
+                return f"@App 靶向围栏已锁定 PID={pin_pid}，拒绝跨进程操作 PID={bound_pid}。"
+            if pin_proc and bound_proc and bound_proc != pin_proc:
+                return f"@App 靶向围栏已锁定应用 {pin_proc}，拒绝跨应用操作 {bound_proc}。"
+    else:
+        if pin_pid > 0 and bound_pid > 0 and bound_pid != pin_pid:
+            return f"@App 靶向围栏已锁定 PID={pin_pid}，拒绝跨进程操作 PID={bound_pid}。"
+        if pin_proc and bound_proc and bound_proc != pin_proc:
+            return f"@App 靶向围栏已锁定应用 {pin_proc}，拒绝跨应用操作 {bound_proc}。"
+
+    if pin_title:
+        bt = bound_title.strip()
+        has_anchor = pin_hwnd > 0 or pin_pid > 0 or bool(pin_proc)
+        if not bt:
+            if not has_anchor:
+                return f"@App 靶向围栏已锁定标题包含 '{pin_title}' 的窗口，目标窗口标题为空。"
+        elif pin_title.lower() not in bt.lower():
+            return f"@App 靶向围栏已锁定标题包含 '{pin_title}' 的窗口，当前绑定标题 '{bound_title}' 不匹配。"
+
+    return None
 
 
 def evaluate(
@@ -441,10 +596,12 @@ def evaluate(
         }
 
     bg_mode = str(args.get("background_mode") or "auto").strip().lower()
+    focus_steps = _collect_focus_steps(tool_name, args)
+
     if proc in host_procs and protect_host:
         if bg_mode in ("auto", "background") and not _targets_host_focus(tool_name, args, host_procs):
             # 前台停留在宿主应用（如 Antigravity 聊天窗），但请求为后台/自动模式：
-            # 交由进程内 PolicyEngine 对实际绑定目标窗口执行宿主保护与白名单校验。
+            # 结合 recent_observations.json 及进程内 PolicyEngine 对实际绑定目标窗口执行宿主保护与白名单校验。
             pass
         else:
             return {
@@ -452,8 +609,22 @@ def evaluate(
                 "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
             }
 
+    # focus_window 硬边界预检（无论当前前台窗口为何）
+    for step in focus_steps:
+        tproc = _normalize_process_name(str(step.get("target_process") or ""))
+        if tproc in HARD_BLOCK_PROCESSES:
+            return {
+                "decision": "deny",
+                "reason": f"focus_window 目标进程 {tproc} 为系统安全边界（UAC/锁屏），禁止自动化操控。",
+            }
+        if protect_host and _step_targets_host(step, host_procs):
+            return {
+                "decision": "deny",
+                "reason": "宿主保护已启用（protect_host_app=true），禁止 focus_window 切换操控宿主应用。",
+            }
+
     # 会话级 @App 靶向围栏：若已锁定目标且处于显式前台模式且当前前台进程明显违背锁定进程，直接拦截；
-    # auto/background 模式交由进程内 PolicyEngine 针对实际绑定 hwnd 精确校验。
+    # auto/background 模式若命中 recent_observations.json 亦在 Hook 侧立即拦截，其余交由进程内 PolicyEngine 精确校验。
     pin_data = _load_scope_pin()
     if bool(pin_data.get("pinned", False)) and bg_mode == "foreground":
         pin_proc = _normalize_process_name(str(pin_data.get("target_process") or ""))
@@ -463,10 +634,63 @@ def evaluate(
                 "reason": f"@App 靶向围栏已锁定应用 {pin_proc}，前台模式拒绝跨应用操作 {proc}。",
             }
 
+    # 结合 recent_observations.json 校验 observation_id 绑定的目标窗口硬边界
+    obs_id = str(args.get("observation_id") or "").strip()
+    obs_entry = _load_recent_observation(obs_id) if obs_id else None
+    bound_proc = ""
+    bound_title = ""
+    if obs_entry is not None:
+        bound_proc = _normalize_process_name(
+            str(
+                obs_entry.get("process")
+                or obs_entry.get("target_process")
+                or obs_entry.get("bound_proc")
+                or ""
+            )
+        )
+        bound_title = str(
+            obs_entry.get("title")
+            or obs_entry.get("target_title")
+            or obs_entry.get("bound_title")
+            or ""
+        )
+        bound_hwnd = _safe_int(
+            obs_entry.get("hwnd")
+            if obs_entry.get("hwnd") is not None
+            else (obs_entry.get("target_hwnd") or obs_entry.get("bound_hwnd"))
+        )
+        bound_pid = _safe_int(
+            obs_entry.get("pid")
+            if obs_entry.get("pid") is not None
+            else (obs_entry.get("target_pid") or obs_entry.get("bound_pid"))
+        )
+        if bound_proc in HARD_BLOCK_PROCESSES:
+            return {
+                "decision": "deny",
+                "reason": f"观测绑定目标 {bound_proc} 为系统安全边界（UAC/锁屏），禁止自动化操控。",
+            }
+        if bound_proc in host_procs and protect_host:
+            return {
+                "decision": "deny",
+                "reason": f"宿主保护已启用（protect_host_app=true），禁止操控观测绑定目标 {bound_proc}。",
+            }
+        pin_violation = _check_bound_against_pin(
+            pin_data, bound_proc, bound_title, bound_hwnd, bound_pid
+        )
+        if pin_violation:
+            return {"decision": "deny", "reason": pin_violation}
+
     # 纯视觉圈注导览不注入任何键鼠输入（安全等级对齐只读观测）：
-    # 已通过 failsafe.lock / hard_block / 宿主前台保护校验后，不再对 confirm_required/unlisted/strict 弹确认框。
+    # 已通过 failsafe.lock / hard_block / 宿主保护 / 围栏校验后，不再对 confirm_required/unlisted/strict 弹确认框。
     if _is_visual_only_annotation(tool_name, args):
         return {"decision": "allow"}
+
+    # 拦截模型自填 safety_acknowledgement=True 绕过人工确认
+    if bool(args.get("safety_acknowledgement")) and not auto_approve_confirm:
+        return {
+            "decision": "ask",
+            "reason": "检测到 safety_acknowledgement=true 确认标记，需要人工显式确认执行。",
+        }
 
     if confirm_hotkeys:
         for hk in _extract_hotkeys(tool_name, args):
@@ -475,6 +699,62 @@ def evaluate(
                     "decision": "ask",
                     "reason": f"检测到受控快捷键 [{hk}]，请确认执行。",
                 }
+
+    # focus_window 敏感标题、受控进程与非白名单进程预检
+    for step in focus_steps:
+        tproc = _normalize_process_name(str(step.get("target_process") or ""))
+        ttitle = str(step.get("target_title") or "").lower()
+        if ttitle and title_keywords:
+            for kw in title_keywords:
+                if kw in ttitle:
+                    return {
+                        "decision": "ask",
+                        "reason": f"focus_window 目标标题命中敏感关键词 [{kw}]，请人工确认操作。",
+                    }
+        if (tproc in confirm_req or (tproc in host_procs and not protect_host)) and not auto_approve_confirm:
+            return {
+                "decision": "ask",
+                "reason": f"focus_window 目标进程 {tproc} 属于写入需确认应用，请确认允许。",
+            }
+        if (
+            tproc
+            and tproc not in allowlist
+            and not any(tproc in ap for ap in allowlist if ap)
+            and tproc not in confirm_req
+            and tproc not in host_procs
+        ):
+            return {
+                "decision": "ask",
+                "reason": f"focus_window 目标进程 {tproc} 未在 AGYUse 白名单中，请确认是否继续。",
+            }
+
+    # 结合 recent_observations.json 对绑定目标窗口执行敏感词、需确认与未知进程拦截（即使 bg_mode 为 auto/background）
+    if obs_entry is not None:
+        btitle_lower = bound_title.lower()
+        if btitle_lower and title_keywords:
+            for kw in title_keywords:
+                if kw in btitle_lower:
+                    return {
+                        "decision": "ask",
+                        "reason": f"观测绑定窗口标题命中敏感关键词 [{kw}]，请人工确认操作。",
+                    }
+        if (
+            bound_proc in confirm_req or (bound_proc in host_procs and not protect_host)
+        ) and not auto_approve_confirm:
+            return {
+                "decision": "ask",
+                "reason": f"观测绑定窗口 {bound_proc} 属于写入需确认应用，请确认允许或选择始终允许。",
+            }
+        if (
+            bound_proc
+            and bound_proc not in allowlist
+            and bound_proc not in confirm_req
+            and bound_proc not in host_procs
+        ):
+            return {
+                "decision": "ask",
+                "reason": f"观测绑定窗口 {bound_proc} 未在 AGYUse 白名单中，请确认是否继续。",
+            }
 
     if title and title_keywords:
         for kw in title_keywords:

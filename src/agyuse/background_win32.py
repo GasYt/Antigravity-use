@@ -68,9 +68,13 @@ WM_RBUTTONDOWN = 0x0204
 WM_RBUTTONUP = 0x0205
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020E
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 WM_CHAR = 0x0102
+
+WHEEL_DELTA = 120
 
 # Mouse wParam flags
 MK_LBUTTON = 0x0001
@@ -155,6 +159,11 @@ def _configure_win32_prototypes() -> None:
 
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
+    try:
+        user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+        user32.IsHungAppWindow.restype = wintypes.BOOL
+    except AttributeError:
+        pass
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
     user32.IsIconic.argtypes = [wintypes.HWND]
@@ -241,6 +250,23 @@ def _is_valid_window(hwnd: int) -> bool:
     if not isinstance(hwnd, int) or hwnd <= 0:
         return False
     return bool(ctypes.windll.user32.IsWindow(hwnd))
+
+
+def _is_hung_window(hwnd: int) -> bool:
+    """安全探测窗口是否无响应（挂起），异常、接口不可用或 Mock 未配置时返回 False。"""
+    if not isinstance(hwnd, int) or hwnd <= 0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        fn = getattr(user32, "IsHungAppWindow", None)
+        if fn is None:
+            return False
+        res = fn(hwnd)
+        if isinstance(res, (bool, int)):
+            return bool(res)
+        return False
+    except Exception:
+        return False
 
 
 def _make_lparam(x: int, y: int) -> int:
@@ -367,6 +393,8 @@ def capture_window_image(hwnd: int) -> Image.Image | None:
     gdi32 = ctypes.windll.gdi32
 
     if not _is_valid_window(hwnd):
+        return None
+    if _is_hung_window(hwnd):
         return None
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
         return None
@@ -653,6 +681,47 @@ def background_click_postmessage(
     return ok_down and ok_up
 
 
+def background_scroll_postmessage(
+    hwnd: int,
+    phys_x: int,
+    phys_y: int,
+    dy: int = 0,
+    dx: int = 0,
+) -> bool:
+    """通过定位最深子控件并 PostMessageW(WM_MOUSEWHEEL / WM_MOUSEHWHEEL) 发送后台滚轮事件。"""
+    enable_dpi_awareness()
+    if not _is_valid_window(hwnd) or _is_hung_window(hwnd):
+        return False
+
+    if _is_modern_non_postmessage_class(_get_class_name(hwnd)):
+        return False
+
+    dy_val = int(dy)
+    dx_val = int(dx)
+    if dy_val == 0 and dx_val == 0:
+        return False
+
+    user32 = ctypes.windll.user32
+    target_hwnd, _client_pt = _resolve_child_window_at_screen_point(hwnd, phys_x, phys_y)
+    if target_hwnd != hwnd and _is_modern_non_postmessage_class(_get_class_name(target_hwnd)):
+        return False
+
+    # WM_MOUSEWHEEL / WM_MOUSEHWHEEL 的 lParam 规范为屏幕物理坐标
+    lparam = _make_lparam(phys_x, phys_y)
+    all_ok = True
+    if dy_val != 0:
+        delta_y = dy_val * WHEEL_DELTA
+        wparam_y = (delta_y & 0xFFFF) << 16
+        if not bool(user32.PostMessageW(target_hwnd, WM_MOUSEWHEEL, wparam_y, lparam)):
+            all_ok = False
+    if dx_val != 0:
+        delta_x = dx_val * WHEEL_DELTA
+        wparam_x = (delta_x & 0xFFFF) << 16
+        if not bool(user32.PostMessageW(target_hwnd, WM_MOUSEHWHEEL, wparam_x, lparam)):
+            all_ok = False
+    return all_ok
+
+
 def _get_class_name(hwnd: int) -> str:
     try:
         buf = ctypes.create_unicode_buffer(256)
@@ -836,7 +905,7 @@ def background_key(hwnd: int, vk: int) -> bool:
 def focus_window_smooth(hwnd: int) -> bool:
     """可靠地将目标窗口恢复并置前，绕过 Windows SetForegroundWindow 限制。"""
     enable_dpi_awareness()
-    if not _is_valid_window(hwnd):
+    if not _is_valid_window(hwnd) or _is_hung_window(hwnd):
         return False
 
     user32 = ctypes.windll.user32
@@ -855,8 +924,10 @@ def focus_window_smooth(hwnd: int) -> bool:
     if user32.GetForegroundWindow() == hwnd:
         return True
 
-    # 兜底 1：临时 AttachThreadInput 合并输入队列后置前
+    # 兜底 1：临时 AttachThreadInput 合并输入队列后置前（若前景窗口已挂起则禁止附加输入队列）
     fg_hwnd = user32.GetForegroundWindow()
+    if fg_hwnd and _is_hung_window(int(fg_hwnd)):
+        return False
     fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
     cur_tid = int(kernel32.GetCurrentThreadId())
     target_tid = int(user32.GetWindowThreadProcessId(hwnd, None))

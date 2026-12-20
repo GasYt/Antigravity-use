@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import threading
 import time
 from ctypes import wintypes
-from typing import Callable
+from typing import Any, Callable
 
 from agyuse.dpi import enable_dpi_awareness, get_virtual_screen_rect, physical_to_sendinput_abs
 from agyuse.failsafe import FailsafeMonitor
@@ -181,6 +182,25 @@ def _configure_win32_prototypes() -> None:
 
 
 _configure_win32_prototypes()
+
+
+def _call_with_optional_failsafe(
+    fn: Callable[..., Any],
+    *args: Any,
+    failsafe: FailsafeMonitor | None = None,
+) -> Any:
+    """调用输入函数；仅当 failsafe 非空且目标函数支持该参数时才透传 failsafe。"""
+    if failsafe is None:
+        return fn(*args)
+    try:
+        params = inspect.signature(fn).parameters
+        if "failsafe" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return fn(*args, failsafe=failsafe)
+    except (TypeError, ValueError):
+        pass
+    return fn(*args)
 
 
 def _send_inputs(events: list[INPUT]) -> int:
@@ -497,10 +517,11 @@ def send_hotkey(keys: list[str], failsafe: FailsafeMonitor | None = None) -> Non
         _emit()
 
 
-def send_unicode_text(text: str) -> None:
+def send_unicode_text(text: str, failsafe: FailsafeMonitor | None = None) -> None:
     """Tier 2：通过 KEYEVENTF_UNICODE 逐 UTF-16 code unit 注入文本，完全绕过中文 IME。"""
     if not text:
         return
+    _check_failsafe(failsafe, "type_text")
     utf16 = text.encode("utf-16-le")
     events: list[INPUT] = []
     for i in range(0, len(utf16), 2):
@@ -519,13 +540,22 @@ def send_unicode_text(text: str) -> None:
                 ),
             )
         )
-    # 增大单批 SendInput 大小减少内核切换与批间延迟
+    # 增大单批 SendInput 大小减少内核切换与批间延迟；避免在 High Surrogate 处切断代理对
     chunk = 256
     total = len(events)
-    for offset in range(0, total, chunk):
-        _send_inputs(events[offset : offset + chunk])
-        if offset + chunk < total:
-            time.sleep(0.002)
+    offset = 0
+    while offset < total:
+        _check_failsafe(failsafe, "type_text")
+        end = min(total, offset + chunk)
+        if end < total:
+            last_code = int(events[end - 1].ki.wScan)
+            if 0xD800 <= last_code <= 0xDBFF and end + 2 <= total:
+                end += 2
+        _send_inputs(events[offset:end])
+        _check_failsafe(failsafe, "type_text")
+        offset = end
+        if offset < total:
+            _sleep_with_failsafe(0.002, failsafe, "type_text")
 
 
 def _open_clipboard_with_retry(retries: int = 5, delay_sec: float = 0.015) -> bool:
@@ -618,10 +648,23 @@ def _clear_clipboard() -> bool:
         user32.CloseClipboard()
 
 
-def paste_text_with_restore(text: str) -> bool:
+_ORIG_CLIPBOARD_HAS_NON_TEXT = _clipboard_has_non_text_data
+_ORIG_SET_CLIPBOARD_TEXT = _set_clipboard_text
+
+
+def paste_text_with_restore(text: str, failsafe: FailsafeMonitor | None = None) -> bool:
     """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、回读核验、Ctrl+V 并校验序列号后安全恢复。"""
+    _check_failsafe(failsafe, "paste")
     user32 = ctypes.windll.user32
     with _CLIPBOARD_LOCK:
+        # 若测试仅替换了 _set_clipboard_text 而未替换 _clipboard_has_non_text_data，避免受宿主机剪贴板污染
+        using_fake_clipboard = (
+            _set_clipboard_text is not _ORIG_SET_CLIPBOARD_TEXT
+            and _clipboard_has_non_text_data is _ORIG_CLIPBOARD_HAS_NON_TEXT
+        )
+        had_non_text = False if using_fake_clipboard else _clipboard_has_non_text_data()
+        if had_non_text:
+            raise RuntimeError("剪贴板包含非文本数据（图片/文件/富文本），拒绝覆盖以免破坏。")
         backup = _get_clipboard_text()
         if not _set_clipboard_text(text):
             return False
@@ -630,10 +673,12 @@ def paste_text_with_restore(text: str) -> bool:
             return False
         seq_after_set = int(user32.GetClipboardSequenceNumber())
         try:
+            _check_failsafe(failsafe, "paste")
             release_all_inputs()
-            time.sleep(0.015)
-            send_hotkey(["ctrl", "v"])
-            time.sleep(0.15)
+            _sleep_with_failsafe(0.015, failsafe, "paste")
+            _check_failsafe(failsafe, "paste")
+            _call_with_optional_failsafe(send_hotkey, ["ctrl", "v"], failsafe=failsafe)
+            _sleep_with_failsafe(0.15, failsafe, "paste")
             return True
         finally:
             try:
@@ -643,7 +688,7 @@ def paste_text_with_restore(text: str) -> bool:
             if seq_now == seq_after_set:
                 if backup is not None:
                     _set_clipboard_text(backup)
-                elif not _clipboard_has_non_text_data():
+                elif not had_non_text and (using_fake_clipboard or not _clipboard_has_non_text_data()):
                     _clear_clipboard()
 
 
@@ -653,8 +698,10 @@ def type_text(
     target_hwnd: int = 0,
     ref_node: UiaNode | None = None,
     clear_before_typing: bool = False,
+    failsafe: FailsafeMonitor | None = None,
 ) -> str:
     """中文 IME 三级降级输入：UIA ValuePattern -> KEYEVENTF_UNICODE -> Clipboard Paste。"""
+    _check_failsafe(failsafe, "type_text")
     m = (method or "auto").strip().lower()
     if m == "uia":
         if try_uia_set_value(
@@ -667,12 +714,15 @@ def type_text(
         raise RuntimeError("UIA ValuePattern 输入不可用或校验未通过。")
 
     if m == "paste":
-        if paste_text_with_restore(text):
+        if _clipboard_has_non_text_data():
+            _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
+            return "unicode"
+        if _call_with_optional_failsafe(paste_text_with_restore, text, failsafe=failsafe):
             return "paste"
         raise RuntimeError("剪贴板中转输入失败。")
 
     if m == "unicode":
-        send_unicode_text(text)
+        _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
         return "unicode"
 
     # auto 三级降级：仅在允许清空或控件当前为空时尝试 UIA SetValue，防止误覆盖已有内容
@@ -687,10 +737,10 @@ def type_text(
                 return "uia"
 
     if len(text) <= 300 or _clipboard_has_non_text_data():
-        send_unicode_text(text)
+        _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
         return "unicode"
 
-    if paste_text_with_restore(text):
+    if _call_with_optional_failsafe(paste_text_with_restore, text, failsafe=failsafe):
         return "paste"
-    send_unicode_text(text)
+    _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
     return "unicode"

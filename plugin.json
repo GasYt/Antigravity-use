@@ -1,8 +1,8 @@
 {
   "name": "agyuse",
   "displayName": "AGYUse Computer Use",
-  "version": "0.8.0",
-  "description": "原生 Google Antigravity Windows 桌面 Computer Use 插件：UIA Tree-first + 按需视觉双模态、150%+ 高 DPI 精准映射、中文 IME 三级输入与四层安全护栏。",
+  "version": "0.8.1",
+  "description": "原生 Google Antigravity Windows 10/11 & macOS 13+ 双平台桌面 Computer Use 插件：增量 UIA/AXUIElement 差分、原生离线 OCR、高 DPI/Retina 精准映射、中文输入与四层安全护栏。",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/GasYt/Antigravity-use",
   "repository": {
@@ -17,6 +17,7 @@
   "keywords": [
     "computer-use",
     "windows",
+    "macos",
     "uia",
     "gui-automation",
     "high-dpi",

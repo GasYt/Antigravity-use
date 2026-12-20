@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import math
 import sys
@@ -10,6 +11,7 @@ import time
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+from agyuse import dpi as _dpi_mod
 from agyuse import policy as _policy_mod
 from agyuse.annotation_overlay import (
     DEFAULT_ANNOTATION_DURATION_MS,
@@ -43,6 +45,8 @@ from agyuse.uia import (
 )
 
 if sys.platform == "win32":
+    from agyuse import background_win32 as _bg_win32_mod
+    from agyuse import input_win32 as _input_win32_mod
     from agyuse.annotation_overlay import AnnotationOverlay
     from agyuse.background_win32 import (
         background_click_postmessage,
@@ -62,6 +66,14 @@ if sys.platform == "win32":
         swipe_physical,
         type_text,
     )
+    try:
+        from agyuse.background_win32 import background_scroll_postmessage
+    except Exception:  # pragma: no cover - 兼容并行模块未导出时的动态查找
+        background_scroll_postmessage = None  # type: ignore[assignment]
+    try:
+        from agyuse.input_win32 import try_uia_set_value
+    except Exception:  # pragma: no cover - 兼容并行模块未导出时的动态查找
+        try_uia_set_value = None  # type: ignore[assignment]
     from agyuse.overlay_hud import DesktopOverlayHUD
     from agyuse.visual_indicator import (
         AgentCursorOverlay,
@@ -70,9 +82,12 @@ if sys.platform == "win32":
         show_agent_cursor,
     )
 else:
+    _bg_win32_mod = None
+    _input_win32_mod = None
     background_click_postmessage = None  # type: ignore[assignment]
     background_click_uia = None  # type: ignore[assignment]
     background_key = None  # type: ignore[assignment]
+    background_scroll_postmessage = None  # type: ignore[assignment]
     background_type = None  # type: ignore[assignment]
     focus_window_smooth = None  # type: ignore[assignment]
     click_physical = None  # type: ignore[assignment]
@@ -83,6 +98,7 @@ else:
     scroll_physical = None  # type: ignore[assignment]
     send_hotkey = None  # type: ignore[assignment]
     swipe_physical = None  # type: ignore[assignment]
+    try_uia_set_value = None  # type: ignore[assignment]
     type_text = None  # type: ignore[assignment]
     DesktopOverlayHUD = Any  # type: ignore[assignment,misc]
     AgentCursorOverlay = Any  # type: ignore[assignment,misc]
@@ -258,6 +274,24 @@ class ActionRequest:
     wait_appear_ms: int = 1200
 
 
+def _resolve_macos_submod(name: str) -> Any:
+    """动态解析 agyuse.<name>，同时兼容 setattr(agyuse, ...) 与 setitem(sys.modules, ...) 测试替身。"""
+    import agyuse as _pkg
+
+    full_name = f"agyuse.{name}"
+    attr_mod = getattr(_pkg, name, None)
+    sys_mod = sys.modules.get(full_name)
+    if attr_mod is not None and getattr(attr_mod, "__file__", None) is None:
+        return attr_mod
+    if sys_mod is not None and getattr(sys_mod, "__file__", None) is None:
+        return sys_mod
+    if sys_mod is not None:
+        return sys_mod
+    if attr_mod is not None:
+        return attr_mod
+    return importlib.import_module(full_name)
+
+
 def _supports_kwarg(fn: object, name: str) -> bool:
     """检查目标可调用对象是否接受指定关键字参数（兼容旧版 mock lambda）。"""
     try:
@@ -268,6 +302,57 @@ def _supports_kwarg(fn: object, name: str) -> bool:
         if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
             return True
     return False
+
+
+def _call_macos_background_click_ax(
+    macos_ax: Any, hwnd: int, node: UiaNode, px: int, py: int
+) -> bool:
+    """兼容 2 参数/4 参数的 macOS AX 后台点击，并显式解包元组返回值防止假成功。"""
+    fn = macos_ax.background_click_ax
+    try:
+        sig = inspect.signature(fn)
+        params = list(sig.parameters.values())
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_count = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        if has_var_pos or pos_count >= 4:
+            res = fn(hwnd, node, px, py)
+        else:
+            res = fn(hwnd, node)
+    except (TypeError, ValueError):
+        res = fn(hwnd, node)
+    return bool(res[0]) if isinstance(res, tuple) else bool(res)
+
+
+def _call_macos_click(
+    macos_quartz: Any, px: int, py: int, *, button: str = "left", clicks: int = 1
+) -> None:
+    """兼容 clicks 与 double 两种签名的 macOS 前台点击。"""
+    fn = macos_quartz.click_physical_macos
+    if _supports_kwarg(fn, "clicks"):
+        fn(px, py, button=button, clicks=clicks)
+    else:
+        fn(px, py, button=button, double=(clicks == 2))
+
+
+def _call_macos_send_hotkey(
+    macos_quartz: Any, keys: list[str], failsafe: FailsafeMonitor
+) -> None:
+    """兼容是否接收 failsafe 参数的 macOS 热键发送。"""
+    fn = macos_quartz.send_hotkey_macos
+    if _supports_kwarg(fn, "failsafe"):
+        fn(keys, failsafe=failsafe)
+        return
+    has_esc = any(str(k).strip().lower() in {"esc", "escape"} for k in keys)
+    sup = getattr(failsafe, "suppress_self_escape", None)
+    if has_esc and callable(sup):
+        with sup():
+            fn(keys)
+    else:
+        fn(keys)
 
 
 class ActionExecutor:
@@ -346,7 +431,7 @@ class ActionExecutor:
         else:
             if sys.platform == "darwin":
                 try:
-                    from agyuse import macos_overlay
+                    macos_overlay = _resolve_macos_submod("macos_overlay")
 
                     macos_overlay.hide_agent_cursor_macos()
                 except Exception:
@@ -402,7 +487,7 @@ class ActionExecutor:
         else:
             if sys.platform == "darwin":
                 try:
-                    from agyuse import macos_overlay
+                    macos_overlay = _resolve_macos_submod("macos_overlay")
 
                     macos_overlay.show_agent_cursor_macos(
                         px,
@@ -450,7 +535,7 @@ class ActionExecutor:
         else:
             if sys.platform == "darwin":
                 try:
-                    from agyuse import macos_overlay
+                    macos_overlay = _resolve_macos_submod("macos_overlay")
 
                     macos_overlay.move_agent_cursor_immediate_macos(
                         px,
@@ -548,7 +633,7 @@ class ActionExecutor:
         cfg = self._policy.config
         if not bool(getattr(cfg, "ui_settle_enabled", True)):
             return
-        max_ms = max(25, min(int(getattr(cfg, "ui_settle_max_ms", 320)), 260))
+        max_ms = max(25, min(int(getattr(cfg, "ui_settle_max_ms", 320)), 2000))
 
         def _probe() -> str:
             fg = get_foreground_window_info()
@@ -1015,11 +1100,27 @@ class ActionExecutor:
             return get_window_info(snap.target_hwnd)
         return None
 
+    def _clamp_foreground_point_and_window(
+        self, px: int, py: int, coord_space: str
+    ) -> tuple[int, int, WindowInfo | None]:
+        """前台鼠标动作前对多屏死区物理坐标做钳制，确保受击窗口审计与真实点击坐标一致。"""
+        hit_win = get_window_at_point(px, py)
+        clamp_fn = getattr(_dpi_mod, "clamp_point_to_monitors", None)
+        if callable(clamp_fn) and (hit_win is None or coord_space != "physical"):
+            try:
+                cpx, cpy = clamp_fn(px, py)
+                if (int(cpx), int(cpy)) != (px, py):
+                    px, py = int(cpx), int(cpy)
+                    hit_win = get_window_at_point(px, py)
+            except Exception:
+                pass
+        return px, py, hit_win
+
     def _focus_window(self, hwnd: int) -> bool:
         """按当前平台路由窗口置前逻辑。"""
         if sys.platform == "darwin":
             try:
-                from agyuse import macos_quartz
+                macos_quartz = _resolve_macos_submod("macos_quartz")
 
                 if macos_quartz.focus_window_macos(hwnd):
                     return True
@@ -1251,9 +1352,9 @@ class ActionExecutor:
                             cursor_shown = True
                         if sys.platform == "darwin":
                             try:
-                                from agyuse import macos_ax
+                                macos_ax = _resolve_macos_submod("macos_ax")
 
-                                if macos_ax.background_click_ax(bound_win.hwnd, node):
+                                if _call_macos_background_click_ax(macos_ax, bound_win.hwnd, node, px, py):
                                     self._update_pip_preview(
                                         bound_win,
                                         action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
@@ -1296,12 +1397,47 @@ class ActionExecutor:
                             if matched_meta is not None:
                                 res_msg["matched_node"] = matched_meta
                             return res_msg
+                    if act == "scroll" and sys.platform != "darwin":
+                        bg_scroll_fn = background_scroll_postmessage
+                        if bg_scroll_fn is None and _bg_win32_mod is not None:
+                            bg_scroll_fn = getattr(_bg_win32_mod, "background_scroll_postmessage", None)
+                        if callable(bg_scroll_fn):
+                            dy, dx = _resolve_scroll_deltas(
+                                req.scroll_dy, req.scroll_dx, req.direction, req.magnitude
+                            )
+                            scroll_label = _format_scroll_label(dy, dx)
+                            if not cursor_shown:
+                                self._show_cursor(
+                                    px, py, scroll_label, action_kind="scroll", pulse=False
+                                )
+                                cursor_shown = True
+                            if _supports_kwarg(bg_scroll_fn, "dy"):
+                                ok_scroll = bg_scroll_fn(bound_win.hwnd, px, py, dy=dy, dx=dx)
+                            else:
+                                ok_scroll = bg_scroll_fn(bound_win.hwnd, px, py, dy, dx)
+                            if ok_scroll:
+                                self._update_pip_preview(
+                                    bound_win,
+                                    action_status=scroll_label,
+                                    point_px=(px, py),
+                                )
+                                res_scroll_bg: dict[str, Any] = {
+                                    "ok": True,
+                                    "action": act,
+                                    "at": [px, py],
+                                    "mode": "bg_msg",
+                                }
+                                if matched_meta is not None:
+                                    res_scroll_bg["matched_node"] = matched_meta
+                                return res_scroll_bg
                     if background_mode == "background":
                         raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
 
                 self._try_auto_focus(bound_win)
 
-            hit_win = get_window_at_point(px, py) or get_foreground_window_info()
+            px, py, hit_win = self._clamp_foreground_point_and_window(px, py, req.coord_space)
+            if hit_win is None:
+                hit_win = get_foreground_window_info()
             self._check_window_and_audit(
                 hit_win,
                 act,
@@ -1336,7 +1472,7 @@ class ActionExecutor:
                     cursor_shown = True
                 self._record_agent_cursor_pos(px, py)
                 if sys.platform == "darwin":
-                    from agyuse import macos_quartz
+                    macos_quartz = _resolve_macos_submod("macos_quartz")
 
                     macos_quartz.scroll_physical_macos(px, py, dy=dy, dx=dx)
                 else:
@@ -1349,8 +1485,10 @@ class ActionExecutor:
             end_pt: tuple[int, int] | None = None
             if act in {"drag", "swipe"}:
                 ex, ey = self._resolve_end_point(req, snap)
+                ex, ey, end_win = self._clamp_foreground_point_and_window(ex, ey, req.coord_space)
                 end_pt = (ex, ey)
-                end_win = get_window_at_point(ex, ey) or hit_win
+                if end_win is None:
+                    end_win = hit_win
                 if end_win is None or (hit_win is not None and end_win.hwnd != hit_win.hwnd):
                     self._check_window_and_audit(
                         end_win,
@@ -1370,18 +1508,18 @@ class ActionExecutor:
 
             self._record_agent_cursor_pos(px, py)
             if sys.platform == "darwin":
-                from agyuse import macos_quartz
+                macos_quartz = _resolve_macos_submod("macos_quartz")
 
                 if act == "move":
                     macos_quartz.move_physical_macos(px, py)
                 elif act == "click":
-                    macos_quartz.click_physical_macos(px, py, button="left", clicks=1)
+                    _call_macos_click(macos_quartz, px, py, button="left", clicks=1)
                 elif act == "double_click":
-                    macos_quartz.click_physical_macos(px, py, button="left", clicks=2)
+                    _call_macos_click(macos_quartz, px, py, button="left", clicks=2)
                 elif act == "right_click":
-                    macos_quartz.click_physical_macos(px, py, button="right", clicks=1)
+                    _call_macos_click(macos_quartz, px, py, button="right", clicks=1)
                 elif act == "middle_click":
-                    macos_quartz.click_physical_macos(px, py, button="middle", clicks=1)
+                    _call_macos_click(macos_quartz, px, py, button="middle", clicks=1)
                 elif act == "long_press":
                     lp_fn = macos_quartz.long_press_physical_macos
                     lp_kwargs_mac: dict = {"duration_ms": req.duration_ms or 650}
@@ -1393,11 +1531,11 @@ class ActionExecutor:
                     assert end_pt is not None
                     ex, ey = end_pt
                     drag_fn = macos_quartz.drag_physical_macos
-                    drag_kwargs_mac: dict = {
-                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                    drag_kwargs_mac: dict = {}
+                    if _supports_kwarg(drag_fn, "on_step"):
+                        drag_kwargs_mac["on_step"] = lambda ix, iy: self._show_cursor_immediate(
                             ix, iy, act_label, action_kind="drag"
                         )
-                    }
                     if _supports_kwarg(drag_fn, "failsafe"):
                         drag_kwargs_mac["failsafe"] = self._failsafe
                     with self._failsafe.suppress_human_yield():
@@ -1408,12 +1546,13 @@ class ActionExecutor:
                     assert end_pt is not None
                     ex, ey = end_pt
                     swipe_fn = macos_quartz.swipe_physical_macos
-                    swipe_kwargs_mac: dict = {
-                        "duration_ms": req.duration_ms or 280,
-                        "on_step": lambda ix, iy: self._show_cursor_immediate(
+                    swipe_kwargs_mac: dict = {}
+                    if _supports_kwarg(swipe_fn, "duration_ms"):
+                        swipe_kwargs_mac["duration_ms"] = req.duration_ms or 280
+                    if _supports_kwarg(swipe_fn, "on_step"):
+                        swipe_kwargs_mac["on_step"] = lambda ix, iy: self._show_cursor_immediate(
                             ix, iy, act_label, action_kind="drag"
-                        ),
-                    }
+                        )
                     if _supports_kwarg(swipe_fn, "failsafe"):
                         swipe_kwargs_mac["failsafe"] = self._failsafe
                     with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 280) + 200):
@@ -1518,6 +1657,7 @@ class ActionExecutor:
                 and self._should_route_popup_to_foreground(bound_win, is_bg, click_pt[0], click_pt[1])
             )
 
+            ax_value_written = False
             if effective_type_bg and bound_win is not None:
                 self._check_window_and_audit(
                     bound_win,
@@ -1552,18 +1692,37 @@ class ActionExecutor:
                     if sys.platform == "darwin":
                         ok_bg = False
                         used_bg = "ax_unavailable"
-                        if node is not None and not req.press_enter:
+                        if node is not None:
                             try:
-                                from agyuse import macos_ax
+                                macos_ax = _resolve_macos_submod("macos_ax")
 
-                                if macos_ax.try_ax_set_value(
-                                    bound_win.hwnd,
-                                    node,
-                                    req.text,
-                                    clear_before_typing=req.clear_before_typing,
-                                ):
-                                    ok_bg = True
-                                    used_bg = "ax_value"
+                                set_fn = macos_ax.try_ax_set_value
+                                set_kw: dict[str, Any] = {
+                                    "text": req.text,
+                                    "ref_node": node,
+                                    "target_hwnd": bound_win.hwnd,
+                                    "clear_before_typing": req.clear_before_typing,
+                                }
+                                supports_enter = _supports_kwarg(set_fn, "press_enter")
+                                if supports_enter:
+                                    set_kw["press_enter"] = req.press_enter
+                                ax_res = set_fn(**set_kw)
+                                ok_val = bool(ax_res[0]) if isinstance(ax_res, tuple) else bool(ax_res)
+                                if ok_val:
+                                    ax_value_written = True
+                                    if not req.press_enter or supports_enter:
+                                        ok_bg = True
+                                        used_bg = "ax_value"
+                                    else:
+                                        confirm_fn = getattr(macos_ax, "try_ax_confirm", None) or getattr(
+                                            macos_ax, "background_confirm_ax", None
+                                        )
+                                        if callable(confirm_fn) and confirm_fn(bound_win.hwnd, node):
+                                            ok_bg = True
+                                            used_bg = "ax_value_confirm"
+                                        elif background_mode == "background":
+                                            ok_bg = True
+                                            used_bg = "ax_value"
                             except ImportError:
                                 pass
                     elif background_type is not None:
@@ -1593,8 +1752,12 @@ class ActionExecutor:
 
             fg = get_foreground_window_info()
             if click_pt is not None:
-                px, py = click_pt
-                hit_win = get_window_at_point(px, py) or fg
+                px, py, hit_win = self._clamp_foreground_point_and_window(
+                    click_pt[0], click_pt[1], req.coord_space
+                )
+                click_pt = (px, py)
+                if hit_win is None:
+                    hit_win = fg
                 self._check_window_and_audit(
                     hit_win,
                     "type",
@@ -1614,9 +1777,9 @@ class ActionExecutor:
                 self._show_cursor(px, py, type_label, action_kind="type", pulse=True)
                 self._record_agent_cursor_pos(px, py)
                 if sys.platform == "darwin":
-                    from agyuse import macos_quartz
+                    macos_quartz = _resolve_macos_submod("macos_quartz")
 
-                    macos_quartz.click_physical_macos(px, py, button="left", clicks=1)
+                    _call_macos_click(macos_quartz, px, py, button="left", clicks=1)
                 else:
                     click_physical(px, py, button="left", clicks=1)
                 time.sleep(0.01)
@@ -1644,41 +1807,81 @@ class ActionExecutor:
                 target_win = fg
 
             if sys.platform == "darwin":
-                from agyuse import macos_quartz
+                macos_quartz = _resolve_macos_submod("macos_quartz")
 
-                if req.clear_before_typing:
-                    macos_quartz.send_hotkey_macos(["cmd", "a"], failsafe=self._failsafe)
-                    time.sleep(0.008)
-                    macos_quartz.send_hotkey_macos(["backspace"], failsafe=self._failsafe)
-                    time.sleep(0.008)
+                if ax_value_written:
+                    used = "ax_value"
+                    if req.press_enter:
+                        time.sleep(0.008)
+                        _call_macos_send_hotkey(macos_quartz, ["enter"], self._failsafe)
+                else:
+                    if req.clear_before_typing:
+                        if click_pt is not None:
+                            time.sleep(0.025)
+                        _call_macos_send_hotkey(macos_quartz, ["cmd", "a"], self._failsafe)
+                        time.sleep(0.008)
+                        _call_macos_send_hotkey(macos_quartz, ["backspace"], self._failsafe)
+                        time.sleep(0.008)
 
-                used = macos_quartz.type_text_macos(
-                    text=req.text,
-                    method=req.input_method,
-                    target_hwnd=target_win.hwnd if target_win else 0,
-                    ref_node=node,
-                    clear_before_typing=req.clear_before_typing,
-                )
-                if req.press_enter:
-                    time.sleep(0.008)
-                    macos_quartz.send_hotkey_macos(["enter"], failsafe=self._failsafe)
+                    type_mac_kw: dict[str, Any] = {
+                        "text": req.text,
+                        "method": req.input_method,
+                        "target_hwnd": target_win.hwnd if target_win else 0,
+                        "ref_node": node,
+                        "clear_before_typing": req.clear_before_typing,
+                    }
+                    if _supports_kwarg(macos_quartz.type_text_macos, "failsafe"):
+                        type_mac_kw["failsafe"] = self._failsafe
+                    used = macos_quartz.type_text_macos(**type_mac_kw)
+                    if req.press_enter:
+                        time.sleep(0.008)
+                        _call_macos_send_hotkey(macos_quartz, ["enter"], self._failsafe)
             else:
-                if req.clear_before_typing:
-                    send_hotkey(["ctrl", "a"], failsafe=self._failsafe)
-                    time.sleep(0.008)
-                    send_hotkey(["backspace"], failsafe=self._failsafe)
-                    time.sleep(0.008)
+                uia_written = False
+                if req.input_method in ("auto", "uia") and node is not None:
+                    uia_set_fn = try_uia_set_value
+                    if uia_set_fn is None and _input_win32_mod is not None:
+                        uia_set_fn = getattr(_input_win32_mod, "try_uia_set_value", None)
+                    if callable(uia_set_fn):
+                        try:
+                            uia_written = bool(
+                                uia_set_fn(
+                                    target_win.hwnd if target_win else 0,
+                                    node,
+                                    req.text,
+                                    clear_before_typing=req.clear_before_typing,
+                                )
+                            )
+                        except Exception:
+                            uia_written = False
 
-                used = type_text(
-                    text=req.text,
-                    method=req.input_method,
-                    target_hwnd=target_win.hwnd if target_win else 0,
-                    ref_node=node,
-                    clear_before_typing=req.clear_before_typing,
-                )
-                if req.press_enter:
-                    time.sleep(0.008)
-                    send_hotkey(["enter"], failsafe=self._failsafe)
+                if uia_written:
+                    used = "uia"
+                    if req.press_enter:
+                        time.sleep(0.008)
+                        send_hotkey(["enter"], failsafe=self._failsafe)
+                else:
+                    if req.clear_before_typing:
+                        if click_pt is not None:
+                            time.sleep(0.025)
+                        send_hotkey(["ctrl", "a"], failsafe=self._failsafe)
+                        time.sleep(0.008)
+                        send_hotkey(["backspace"], failsafe=self._failsafe)
+                        time.sleep(0.008)
+
+                    type_kw: dict[str, Any] = {
+                        "text": req.text,
+                        "method": req.input_method,
+                        "target_hwnd": target_win.hwnd if target_win else 0,
+                        "ref_node": node,
+                        "clear_before_typing": req.clear_before_typing,
+                    }
+                    if _supports_kwarg(type_text, "failsafe"):
+                        type_kw["failsafe"] = self._failsafe
+                    used = type_text(**type_kw)
+                    if req.press_enter:
+                        time.sleep(0.008)
+                        send_hotkey(["enter"], failsafe=self._failsafe)
             res_tfg: dict[str, Any] = {"ok": True, "action": "type", "method": used, "mode": "fg"}
             if matched_meta is not None:
                 res_tfg["matched_node"] = matched_meta
@@ -1735,9 +1938,9 @@ class ActionExecutor:
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, nav_label, action_kind="nav", pulse=False, smooth=False)
             if sys.platform == "darwin":
-                from agyuse import macos_quartz
+                macos_quartz = _resolve_macos_submod("macos_quartz")
 
-                macos_quartz.send_hotkey_macos(nav_keys, failsafe=self._failsafe)
+                _call_macos_send_hotkey(macos_quartz, nav_keys, self._failsafe)
             else:
                 send_hotkey(nav_keys, failsafe=self._failsafe)
             return {"ok": True, "action": act, "mode": "fg"}
@@ -1799,9 +2002,9 @@ class ActionExecutor:
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, key_label, action_kind=act, pulse=False, smooth=False)
             if sys.platform == "darwin":
-                from agyuse import macos_quartz
+                macos_quartz = _resolve_macos_submod("macos_quartz")
 
-                macos_quartz.send_hotkey_macos(keys, failsafe=self._failsafe)
+                _call_macos_send_hotkey(macos_quartz, keys, self._failsafe)
             else:
                 send_hotkey(keys, failsafe=self._failsafe)
             return {"ok": True, "action": act, "keys": keys, "mode": "fg"}
@@ -2023,6 +2226,7 @@ class ActionExecutor:
                                     target_hwnd=new_win.hwnd,
                                     target_process=new_win.process,
                                     target_title=new_win.title,
+                                    nodes={} if new_win.hwnd != snap.target_hwnd else snap.nodes,
                                 )
                         if idx + 1 < n_steps:
                             state = self._failsafe.sleep_with_interrupts(0.005, slice_sec=0.005)

@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import io
+import json
+import os
 import sys
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal
 
 import mss
 from PIL import Image, ImageDraw
 
-from agyuse.config import load_policy_config
+from agyuse.config import get_data_dir, load_policy_config
 from agyuse.dpi import (
     MonitorInfo,
     Rect,
     enable_dpi_awareness,
+    get_monitor_for_hwnd,
     get_virtual_screen_rect,
     list_monitors,
+    rect_to_norm,
 )
 from agyuse.failsafe import FailsafeMonitor
 from agyuse.hot_state import HotObservationCache
@@ -31,7 +36,9 @@ from agyuse.ocr import (
     recognize_image_ocr,
 )
 from agyuse.policy import WindowInfo, get_foreground_window_info, get_window_info, list_top_windows
-from agyuse.uia import UiaNode, capture_uia_tree
+from agyuse.uia import UiaNode, capture_same_pid_popup_nodes, capture_uia_tree
+
+_DEFAULT_CAPTURE_UIA_TREE = capture_uia_tree
 
 _DEFAULT_RECOGNIZE_IMAGE_OCR = recognize_image_ocr
 
@@ -164,8 +171,10 @@ class ObservationSnapshot:
     foreground_process: str
     foreground_title: str
     target_hwnd: int = 0
+    target_pid: int = 0
     target_process: str = ""
     target_title: str = ""
+    obs_signature: str = ""
     nodes: dict[str, UiaNode] = field(default_factory=dict)
 
     def is_expired(self, now: float | None = None) -> bool:
@@ -180,7 +189,37 @@ class ObservationStore:
         self._max_entries = max_entries
         self._default_ttl = default_ttl_sec
         self._lock = threading.RLock()
+        self._seq: int = 0
         self._items: OrderedDict[str, ObservationSnapshot] = OrderedDict()
+
+    def _sync_recent_observations_to_disk(
+        self, snapshot_items: list[ObservationSnapshot], mono_now: float
+    ) -> None:
+        """将未过期的观测摘要原子写入磁盘，供 PreToolUse Hook 校验真实目标窗口。"""
+        if not (os.environ.get("PLUGIN_DATA", "").strip() or (Path.home() / ".agyuse").exists()):
+            return
+        try:
+            epoch_now = time.time()
+            payload: dict[str, dict[str, Any]] = {}
+            for s in snapshot_items:
+                if s.is_expired(mono_now):
+                    continue
+                remaining_ttl = max(0.0, s.expires_at - mono_now)
+                payload[s.observation_id] = {
+                    "target_hwnd": s.target_hwnd,
+                    "target_pid": s.target_pid,
+                    "target_process": s.target_process,
+                    "target_title": s.target_title,
+                    "expires_epoch": epoch_now + remaining_ttl,
+                }
+            target_path = get_data_dir(ensure_exists=True) / "recent_observations.json"
+            tmp_path = target_path.with_name(
+                f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, target_path)
+        except Exception:
+            pass
 
     def create(
         self,
@@ -190,11 +229,13 @@ class ObservationStore:
         nodes: list[UiaNode],
         ttl_sec: float | None = None,
         target_win: WindowInfo | None = None,
+        obs_signature: str = "",
     ) -> ObservationSnapshot:
         now = time.monotonic()
         bound_win = target_win or fg
         with self._lock:
-            seq = len(self._items) + 1
+            self._seq += 1
+            seq = self._seq
             obs_id = f"obs_{seq:04d}_{uuid.uuid4().hex[:4]}"
             snap = ObservationSnapshot(
                 observation_id=obs_id,
@@ -206,14 +247,18 @@ class ObservationStore:
                 foreground_process=fg.process if fg else "",
                 foreground_title=fg.title if fg else "",
                 target_hwnd=bound_win.hwnd if bound_win else 0,
+                target_pid=bound_win.pid if bound_win else 0,
                 target_process=bound_win.process if bound_win else "",
                 target_title=bound_win.title if bound_win else "",
+                obs_signature=obs_signature,
                 nodes={n.ref_id: n for n in nodes},
             )
             self._items[obs_id] = snap
             while len(self._items) > self._max_entries:
                 self._items.popitem(last=False)
-            return snap
+            snapshot_items = list(self._items.values())
+        self._sync_recent_observations_to_disk(snapshot_items, now)
+        return snap
 
     def get(self, observation_id: str) -> ObservationSnapshot | None:
         with self._lock:
@@ -246,6 +291,11 @@ def _semantic_node_keys(nodes: list[UiaNode]) -> dict[tuple, UiaNode]:
     return out
 
 
+def _strip_ref_id(compact_line: str) -> str:
+    """剥离紧凑行首的 e{idx} 引用前缀，用于识别真实语义变更而非顺延偏移。"""
+    return compact_line.split(" ", 1)[1] if " " in compact_line else compact_line
+
+
 def compute_uia_diff(
     prev_nodes: dict[str, UiaNode], curr_nodes: list[UiaNode]
 ) -> tuple[str, bool]:
@@ -255,26 +305,33 @@ def compute_uia_diff(
     若差分文本比全量紧凑文本更长，则回退为全量（返回 is_diff_used=False）。
     """
     prev_list = list(prev_nodes.values())
-    prev_lines = [n.to_compact_line() for n in prev_list]
     curr_lines = [n.to_compact_line() for n in curr_nodes]
-    if curr_lines == prev_lines:
+    prev_stripped = [_strip_ref_id(n.to_compact_line()) for n in prev_list]
+    curr_stripped = [_strip_ref_id(line) for line in curr_lines]
+    if len(prev_list) == len(curr_nodes) and prev_stripped == curr_stripped:
         return f"unchanged ({len(curr_nodes)} nodes)", True
 
     prev_map = _semantic_node_keys(prev_list)
     curr_map = _semantic_node_keys(curr_nodes)
 
     diff_lines: list[str] = []
+    shifted_count = 0
     for key, node in curr_map.items():
         curr_line = node.to_compact_line()
         prev_node = prev_map.get(key)
         if prev_node is None:
             diff_lines.append(f"+ {curr_line}")
-        elif prev_node.to_compact_line() != curr_line:
+        elif _strip_ref_id(prev_node.to_compact_line()) != _strip_ref_id(curr_line):
             diff_lines.append(f"~ {curr_line}")
+        elif prev_node.ref_id != node.ref_id:
+            shifted_count += 1
     for key, prev_node in prev_map.items():
         if key not in curr_map:
             short_name = f' "{prev_node.name[:30]}"' if prev_node.name else ""
             diff_lines.append(f"- {prev_node.ref_id} {prev_node.role}{short_name}")
+
+    if shifted_count > 0:
+        diff_lines.append(f"# {shifted_count} unchanged nodes shifted ref_id")
 
     diff_text = "\n".join(diff_lines)
     full_text = "\n".join(curr_lines)
@@ -310,7 +367,8 @@ def _resolve_target(target: str) -> tuple[Rect, int | None, MonitorInfo, WindowI
     if t in {"active_window", "foreground"}:
         fg = get_foreground_window_info()
         if fg and not _is_window_minimized_or_offscreen(fg):
-            return fg.rect, fg.hwnd, primary, fg
+            mon = get_monitor_for_hwnd(fg.hwnd, monitors) or primary
+            return fg.rect, fg.hwnd, mon, fg
         return primary.physical_rect, None, primary, fg
 
     if t.startswith("monitor:"):
@@ -336,7 +394,8 @@ def _resolve_target(target: str) -> tuple[Rect, int | None, MonitorInfo, WindowI
             raise TargetResolutionError(
                 f"目标窗口 {target} ({win.process}) 已最小化或离屏，无法观测，请先恢复窗口。"
             )
-        return win.rect, win.hwnd, primary, win
+        mon = get_monitor_for_hwnd(win.hwnd, monitors) or primary
+        return win.rect, win.hwnd, mon, win
 
     if t.startswith("process:"):
         proc = t.split(":", 1)[1].strip()
@@ -345,7 +404,8 @@ def _resolve_target(target: str) -> tuple[Rect, int | None, MonitorInfo, WindowI
         wins = list_top_windows(include_minimized=False, process_filter=proc)
         for win in wins:
             if not _is_window_minimized_or_offscreen(win):
-                return win.rect, win.hwnd, primary, win
+                mon = get_monitor_for_hwnd(win.hwnd, monitors) or primary
+                return win.rect, win.hwnd, mon, win
         min_wins = list_top_windows(include_minimized=True, process_filter=proc)
         if min_wins:
             raise TargetResolutionError(
@@ -458,6 +518,60 @@ def _crop_pil_image_norm(img: Image.Image, norm_crop: list[float]) -> Image.Imag
     return cropped
 
 
+def _filter_and_remap_nodes_for_crop(
+    nodes: list[UiaNode],
+    crop_phys_rect: Rect,
+) -> list[UiaNode]:
+    """过滤出裁剪子区域内的节点，并将 bbox/center 重映射到 crop_phys_rect 坐标系。"""
+    remapped: list[UiaNode] = []
+    for n in nodes:
+        pr = n.physical_rect
+        if (
+            pr.right <= crop_phys_rect.left
+            or pr.left >= crop_phys_rect.right
+            or pr.bottom <= crop_phys_rect.top
+            or pr.top >= crop_phys_rect.bottom
+        ):
+            continue
+        raw_bbox = rect_to_norm(pr, crop_phys_rect)
+        new_bbox = [round(max(0.0, min(1000.0, float(v))), 1) for v in raw_bbox]
+        new_center = [
+            round((new_bbox[0] + new_bbox[2]) / 2.0, 1),
+            round((new_bbox[1] + new_bbox[3]) / 2.0, 1),
+        ]
+        remapped.append(replace(n, bbox=new_bbox, center=new_center))
+    return remapped
+
+
+def _merge_popup_and_main_nodes(
+    popup_nodes: list[UiaNode],
+    main_nodes: list[UiaNode],
+    max_nodes: int,
+) -> tuple[list[UiaNode], bool]:
+    """将同进程弹出菜单节点置于主窗节点之前去重合并，并重排 e1..eN 引用编号。"""
+    seen: set[tuple] = set()
+    merged: list[UiaNode] = []
+    truncated = False
+    for n in [*popup_nodes, *main_nodes]:
+        key = (
+            n.role,
+            n.automation_id,
+            n.name,
+            n.physical_rect.left,
+            n.physical_rect.top,
+            n.physical_rect.right,
+            n.physical_rect.bottom,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(merged) >= max_nodes:
+            truncated = True
+            break
+        merged.append(replace(n, ref_id=f"e{len(merged) + 1}"))
+    return merged, truncated
+
+
 def _finalize_jpeg_image(
     img: Image.Image,
     *,
@@ -466,6 +580,7 @@ def _finalize_jpeg_image(
     annotate_uia: bool,
     quality: int,
     norm_crop: list[float] | None,
+    nodes_remapped: bool = False,
 ) -> tuple[bytes, list[int]]:
     """统一后处理管线：先 resize -> 密码区黑框遮罩 -> 再画清晰 UIA 标注 -> 单次 JPEG 编码。"""
     try:
@@ -478,8 +593,9 @@ def _finalize_jpeg_image(
             img = resized
 
         if nodes:
-            img = _mask_password_regions(img, nodes, crop_box=norm_crop)
-            if annotate_uia and norm_crop is None:
+            mask_crop = None if nodes_remapped else norm_crop
+            img = _mask_password_regions(img, nodes, crop_box=mask_crop)
+            if annotate_uia and (norm_crop is None or nodes_remapped):
                 img = _annotate_image(img, nodes)
 
         buf = io.BytesIO()
@@ -496,12 +612,13 @@ def _capture_pil_for_ocr(
     rect: Rect,
     *,
     target_hwnd: int | None = None,
+    is_target_foreground: bool = True,
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
     pip_overlay: Any = None,
 ) -> Image.Image | None:
-    """抓取用于原生离线 OCR 兜底的目标区域 RGB PIL 图像（失败安全返回 None）。"""
+    """抓取用于原生离线 OCR 兜底的目标区域 RGB PIL 图像（后台窗口失败时绝不误拍前台遮挡窗口）。"""
     enable_dpi_awareness()
     if target_hwnd:
         if sys.platform == "darwin":
@@ -538,6 +655,9 @@ def _capture_pil_for_ocr(
             except Exception:
                 pass
 
+        if not is_target_foreground:
+            return None
+
     try:
         with _suspend_overlays_if_needed(
             hud=hud,
@@ -571,8 +691,10 @@ def _capture_jpeg(
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
     pip_overlay: Any = None,
-) -> tuple[bytes, list[int]]:
-    """抓取目标画面：指定 hwnd 时优先 capture_window_image（零二次编解码），支持密码遮罩、先缩放再标注与截屏防污染兜底。"""
+    is_target_foreground: bool = True,
+    nodes_remapped: bool = False,
+) -> tuple[bytes | None, list[int] | None]:
+    """抓取目标画面：指定 hwnd 时优先窗口专属抓图（后台窗口失败时绝不误拍前台遮挡窗口），支持密码遮罩与重映射标注。"""
     enable_dpi_awareness()
     norm_crop = _normalize_crop_box(crop_box)
     has_pwd_nodes = any(n.is_password for n in nodes)
@@ -593,6 +715,7 @@ def _capture_jpeg(
                         annotate_uia=annotate_uia,
                         quality=quality,
                         norm_crop=norm_crop,
+                        nodes_remapped=nodes_remapped,
                     )
             except Exception:
                 pass
@@ -624,6 +747,7 @@ def _capture_jpeg(
                             annotate_uia=annotate_uia,
                             quality=quality,
                             norm_crop=norm_crop,
+                            nodes_remapped=nodes_remapped,
                         )
                     return pw_bytes, pw_size
             except Exception:
@@ -643,9 +767,13 @@ def _capture_jpeg(
                         annotate_uia=annotate_uia,
                         quality=quality,
                         norm_crop=norm_crop,
+                        nodes_remapped=nodes_remapped,
                     )
             except Exception:
                 pass
+
+        if not is_target_foreground:
+            return None, None
 
     grab_rect = _resolve_crop_rect(rect, norm_crop) if norm_crop is not None else rect
     if grab_rect is None:
@@ -675,6 +803,7 @@ def _capture_jpeg(
         annotate_uia=annotate_uia,
         quality=quality,
         norm_crop=norm_crop,
+        nodes_remapped=nodes_remapped,
     )
 
 
@@ -727,25 +856,32 @@ class Observer:
         fg = get_foreground_window_info()
         bound_win = target_win or fg
         bound_hwnd = bound_win.hwnd if bound_win else 0
+        is_target_foreground = (target_hwnd is None) or (fg is not None and fg.hwnd == target_hwnd)
 
         cfg = load_policy_config()
         effective_ocr = (
             ocr_fallback if ocr_fallback in ("auto", "always", "off") else cfg.ocr_fallback
         )
+        max_nodes = max(1, min(300, max_uia_nodes))
+        norm_crop = _normalize_crop_box(crop_box)
+        obs_signature = f"{max_nodes}|{effective_ocr}|{norm_crop}"
 
         prev_snap = (
             self._store.get_latest_for_target(bound_hwnd, target)
             if (compact and diff and include_uia and bound_hwnd)
             else None
         )
+        if prev_snap is not None and prev_snap.obs_signature and prev_snap.obs_signature != obs_signature:
+            prev_snap = None
 
         nodes: list[UiaNode] = []
         uia_truncated = False
         ocr_img: Image.Image | None = None
+        capture_warning: str | None = None
+        snapshot_rect = target_rect
         try:
             if include_uia:
                 uia_hwnd = target_hwnd if target_hwnd is not None else (fg.hwnd if fg else None)
-                max_nodes = max(1, min(300, max_uia_nodes))
                 cache_key = f"{target}|{uia_hwnd or 0}|{max_nodes}|{effective_ocr}"
                 cached: tuple[list[UiaNode], bool] | None = None
 
@@ -766,6 +902,27 @@ class Observer:
                         target_rect=target_rect,
                         max_nodes=max_nodes,
                     )
+                    if (
+                        capture_uia_tree is _DEFAULT_CAPTURE_UIA_TREE
+                        and uia_hwnd
+                        and bound_win is not None
+                        and bound_win.pid > 0
+                    ):
+                        try:
+                            popup_nodes = capture_same_pid_popup_nodes(
+                                bound_win.pid,
+                                exclude_hwnd=uia_hwnd,
+                                max_nodes=max(20, max_nodes // 2),
+                                time_budget_sec=0.25,
+                            )
+                            if popup_nodes:
+                                nodes, popup_truncated = _merge_popup_and_main_nodes(
+                                    popup_nodes, nodes, max_nodes=max_nodes
+                                )
+                                uia_truncated = uia_truncated or popup_truncated
+                        except Exception:
+                            pass
+
                     need_ocr = (effective_ocr == "always") or (
                         effective_ocr == "auto" and len(nodes) == 0
                     )
@@ -776,6 +933,7 @@ class Observer:
                         ocr_img = _capture_pil_for_ocr(
                             target_rect,
                             target_hwnd=target_hwnd,
+                            is_target_foreground=is_target_foreground,
                             hud=self._hud,
                             cursor_overlay=self._cursor_overlay,
                             annotation_overlay=self._annotation_overlay,
@@ -798,7 +956,15 @@ class Observer:
                             truncated=uia_truncated,
                         )
 
-            norm_crop = _normalize_crop_box(crop_box)
+            nodes_remapped = False
+            if norm_crop is not None:
+                crop_phys_rect = _resolve_crop_rect(target_rect, norm_crop)
+                if crop_phys_rect is not None:
+                    snapshot_rect = crop_phys_rect
+                    if nodes:
+                        nodes = _filter_and_remap_nodes_for_crop(nodes, crop_phys_rect)
+                    nodes_remapped = True
+
             need_shot = include_screenshot or (
                 include_uia
                 and (len(nodes) == 0 or (auto_screenshot_on_sparse_uia and len(nodes) < 5))
@@ -821,6 +987,7 @@ class Observer:
                         annotate_uia=annotate_uia,
                         quality=72,
                         norm_crop=norm_crop,
+                        nodes_remapped=nodes_remapped,
                     )
                 else:
                     jpeg_bytes, image_size = _capture_jpeg(
@@ -835,7 +1002,11 @@ class Observer:
                         cursor_overlay=self._cursor_overlay,
                         annotation_overlay=self._annotation_overlay,
                         pip_overlay=self._pip_overlay,
+                        is_target_foreground=is_target_foreground,
+                        nodes_remapped=nodes_remapped,
                     )
+                if jpeg_bytes is None and target_hwnd is not None and not is_target_foreground:
+                    capture_warning = "background_window_capture_unavailable"
         finally:
             if ocr_img is not None:
                 try:
@@ -845,10 +1016,11 @@ class Observer:
 
         snap = self._store.create(
             target=target,
-            target_rect=target_rect,
+            target_rect=snapshot_rect,
             fg=fg,
             nodes=nodes,
             target_win=target_win,
+            obs_signature=obs_signature,
         )
 
         fs_status = self._failsafe.status()
@@ -877,6 +1049,8 @@ class Observer:
                 payload["image_size"] = image_size
             if norm_crop is not None and image_size is not None:
                 payload["crop_box"] = norm_crop
+            if capture_warning is not None:
+                payload["capture_warning"] = capture_warning
             if fs_status.get("tripped"):
                 payload["failsafe_tripped"] = fs_status.get("reason", "tripped")
             return payload, jpeg_bytes
@@ -885,7 +1059,7 @@ class Observer:
             "observation_id": snap.observation_id,
             "expires_in_sec": 30,
             "target": target,
-            "target_rect": target_rect.to_list(),
+            "target_rect": snapshot_rect.to_list(),
             "display": monitor.to_dict(),
             "image_size": image_size,
             "crop_box": norm_crop if image_size is not None else None,
@@ -895,4 +1069,6 @@ class Observer:
             "uia_truncated": uia_truncated,
             "security_state": fs_status,
         }
+        if capture_warning is not None:
+            payload["capture_warning"] = capture_warning
         return payload, jpeg_bytes

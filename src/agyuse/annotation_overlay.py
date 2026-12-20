@@ -138,7 +138,8 @@ def _measure_capsule_size(
     s = max(1.0, float(scale))
     ss = 2
     font = _load_ui_font(round(11.5 * s * ss))
-    probe = ImageDraw.Draw(Image.new("RGBA", (16, 16), (0, 0, 0, 0)))
+    probe_img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    probe = ImageDraw.Draw(probe_img)
 
     text = str(label or "").strip()
     pad_x = round(10 * s)
@@ -156,6 +157,10 @@ def _measure_capsule_size(
                 text = cand
                 bbox = cb
                 break
+    try:
+        probe_img.close()
+    except Exception:
+        pass
 
     text_w_1x = math.ceil(max(0, bbox[2] - bbox[0]) / ss)
     cap_w = min(max_w_1x, max(round(44 * s), pad_x * 2 + text_w_1x + 2))
@@ -979,24 +984,30 @@ class AnnotationOverlay:
         img = build_annotation_canvas_image(
             items, canvas_rect=canvas_rect, scale=scale, monitor_rect=mon_rect
         )
-        with self._lock:
-            # 渲染期间若已被 clear/suspend/close，放弃推送避免已隐藏圈注闪现
-            if not (self._visible and not self._suspended and not self._closed and self._items):
-                should_abort = True
-            else:
-                should_abort = False
-        if should_abort:
-            self._on_ui_hide(api, hwnd)
-            return
-        _push_layered_image(
-            api,
-            hwnd,
-            canvas_rect.left,
-            canvas_rect.top,
-            img,
-            const_alpha=255,
-            show=False,
-        )
+        try:
+            with self._lock:
+                # 渲染期间若已被 clear/suspend/close，放弃推送避免已隐藏圈注闪现
+                if not (self._visible and not self._suspended and not self._closed and self._items):
+                    should_abort = True
+                else:
+                    should_abort = False
+            if should_abort:
+                self._on_ui_hide(api, hwnd)
+                return
+            _push_layered_image(
+                api,
+                hwnd,
+                canvas_rect.left,
+                canvas_rect.top,
+                img,
+                const_alpha=255,
+                show=False,
+            )
+        finally:
+            try:
+                img.close()
+            except Exception:
+                pass
         if not self._ui_shown:
             api.user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
             self._ui_shown = True

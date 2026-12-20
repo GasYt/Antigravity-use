@@ -63,6 +63,18 @@ foreach ($Item in $ItemsToCopy) {
 # 清理可能残留的缓存目录
 Get-ChildItem -Path $TargetDir -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+# 将安装目录内的 hooks.json 相对命令替换为绝对路径，避免工作目录变化导致钩子失效
+$InstalledHooksJson = Join-Path $TargetDir "hooks.json"
+if (Test-Path $InstalledHooksJson) {
+    $RunHookAbs = Join-Path $TargetDir "hooks\run_hook.cmd"
+    $RunHookJson = $RunHookAbs.Replace("\", "\\")
+    $HooksRaw = [System.IO.File]::ReadAllText($InstalledHooksJson, $Utf8NoBom)
+    $HooksUpdated = $HooksRaw.Replace("hooks/run_hook.cmd", $RunHookJson)
+    [System.IO.File]::WriteAllText($InstalledHooksJson, $HooksUpdated, $Utf8NoBom)
+}
+
 $VenvPython = Join-Path $TargetDir ".venv\Scripts\python.exe"
 if (-not $SkipSync) {
     Write-Host "[AGYUse] 正在使用 uv 同步 Python 3.12 依赖..." -ForegroundColor Cyan
@@ -94,7 +106,6 @@ $McpConfig = @{
     }
 }
 
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText(
     $McpConfigPath,
     ($McpConfig | ConvertTo-Json -Depth 6),

@@ -265,7 +265,7 @@ async def _lifespan(_server: MCPServer):
 
 mcp = MCPServer(
     name="agyuse_mcp",
-    instructions="AGYUse Windows MCP: 先 computer_observe(紧凑差分)，多步用 computer_batch；支持 hwnd:N/process:app 后台操控；遇 UAC/锁屏/Failsafe 立即停止。",
+    instructions="AGYUse MCP (Windows & macOS): 先 computer_observe(紧凑差分)，多步用 computer_batch；支持 hwnd:N/process:app 后台操控；遇 UAC/锁屏/Failsafe 立即停止。",
     lifespan=_lifespan,
 )
 
@@ -586,6 +586,18 @@ def _build_policy_console_payload(
     except Exception:
         win_dicts = []
 
+    macos_perms: dict[str, bool] | None = None
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            macos_perms = macos_quartz.check_macos_permissions()
+        except ImportError:
+            macos_perms = {
+                "accessibility": False,
+                "screen_recording": False,
+            }
+
     raw_policy_dict: dict[str, Any] = {
         "platform": sys.platform,
         "allowlist": cfg.allowlist,
@@ -613,6 +625,9 @@ def _build_policy_console_payload(
         "failsafe_esc_mode": cfg.failsafe_esc_mode,
         "esc_double_tap_ms": cfg.esc_double_tap_ms,
     }
+    if macos_perms is not None:
+        raw_policy_dict["macos_permissions"] = macos_perms
+
     console_state = build_console_state(
         policy_data=raw_policy_dict,
         failsafe_status=fs_for_console,
@@ -639,16 +654,8 @@ def _build_policy_console_payload(
         payload["op"] = op_name
     if extra:
         payload.update(extra)
-    if sys.platform == "darwin":
-        try:
-            from agyuse import macos_quartz
-
-            payload["macos_permissions"] = macos_quartz.check_macos_permissions()
-        except ImportError:
-            payload["macos_permissions"] = {
-                "accessibility": False,
-                "screen_recording": False,
-            }
+    if macos_perms is not None:
+        payload["macos_permissions"] = macos_perms
     return payload
 
 

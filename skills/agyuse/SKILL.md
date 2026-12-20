@@ -6,7 +6,7 @@ description: >-
   或通过 UIA / AXUIElement 树与高 DPI / Retina 归一化坐标执行批量桌面操作时激活本技能。
 ---
 
-# AGYUse 桌面操控指南（v0.8.0）
+# AGYUse 桌面操控指南（v0.8.1）
 
 ## 核心工作流
 

@@ -1069,15 +1069,21 @@ class AgentCursorOverlay:
                 frame = _composite_ripple_frame(
                     base_img, tip_x, tip_y, self._ui_scale, self._ui_ripple_kind, rp
                 )
-                _push_layered_image(
-                    api,
-                    hwnd,
-                    int(round(self._ui_curr_x)) - tip_x,
-                    int(round(self._ui_curr_y)) - tip_y,
-                    frame,
-                    const_alpha=255,
-                    show=False,
-                )
+                try:
+                    _push_layered_image(
+                        api,
+                        hwnd,
+                        int(round(self._ui_curr_x)) - tip_x,
+                        int(round(self._ui_curr_y)) - tip_y,
+                        frame,
+                        const_alpha=255,
+                        show=False,
+                    )
+                finally:
+                    try:
+                        frame.close()
+                    except Exception:
+                        pass
             return
 
         # 4. 纯滑行位移动画（零 GDI 分配）
