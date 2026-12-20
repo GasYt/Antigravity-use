@@ -107,6 +107,51 @@ DEFAULT_CONFIRM_TITLE_KEYWORDS = [
     "双因素",
     "授权登录",
 ]
+DEFAULT_CONFIRM_CONTROL_KEYWORDS = [
+    "永久删除",
+    "清空回收站",
+    "格式化磁盘",
+    "确认支付",
+    "立即转账",
+    "permanently delete",
+    "empty recycle bin",
+    "format disk",
+    "confirm payment",
+]
+
+_MODAL_DIALOG_TITLE_KEYWORDS: tuple[str, ...] = (
+    "另存为",
+    "打开",
+    "保存",
+    "导出",
+    "打印",
+    "查找",
+    "替换",
+    "确认",
+    "save as",
+    "open",
+    "export",
+    "print",
+    "find",
+    "replace",
+    "confirm",
+)
+
+_CONTROL_CHECK_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "middle_click",
+        "long_press",
+        "long_press_at",
+        "drag",
+        "swipe",
+        "type",
+        "type_text_at",
+        "invoke",
+    }
+)
 
 # release_hud 免确认接口允许携带的元信息字段及最大字符长度
 _RELEASE_HUD_ALLOWED_KEYS = frozenset({"op", "toolSummary", "reason"})
@@ -392,6 +437,25 @@ def _matches_host_process(target_process: object, host_procs: set[str]) -> bool:
     return any(tproc in hp for hp in host_procs if hp)
 
 
+def _matches_proc_set(query: str, proc_set: set[str] | list[str] | frozenset[str]) -> bool:
+    """无最小长度门槛匹配进程查询（精确名、去 .exe 后缀或子串匹配，防止短前缀绕过）。"""
+    q = _normalize_process_name(query)
+    if not q:
+        return False
+    return any(q == p or q == p.removesuffix(".exe") or q in p for p in proc_set if p)
+
+
+def _is_common_modal_dialog_title(title: str) -> bool:
+    """判断非空窗口标题是否为同进程弹出的常见文件/系统模态子对话框标题（对齐 scope_pin.py）。"""
+    t = (title or "").strip().lower()
+    if not t:
+        return False
+    return any(
+        t == kw or t.startswith(f"{kw} ") or t.endswith(f" {kw}")
+        for kw in _MODAL_DIALOG_TITLE_KEYWORDS
+    )
+
+
 _VISUAL_ONLY_ACTIONS = frozenset({"annotate", "clear_annotations"})
 
 
@@ -465,12 +529,19 @@ def _check_bound_against_pin(
     pin_proc = _normalize_process_name(str(pin_data.get("target_process") or ""))
     pin_title = str(pin_data.get("target_title") or "").strip()
 
+    is_modal_dialog = (
+        pin_pid > 0
+        and bound_pid == pin_pid
+        and (not pin_proc or not bound_proc or bound_proc == pin_proc)
+        and _is_common_modal_dialog_title(bound_title)
+    )
+
     if pin_hwnd > 0:
         if bound_hwnd > 0 and bound_hwnd != pin_hwnd:
             same_pid = pin_pid > 0 and bound_pid == pin_pid
             same_proc = bool(pin_proc and bound_proc == pin_proc)
             is_popup_menu = not bound_title.strip()
-            if not ((same_pid or same_proc) and is_popup_menu):
+            if not (((same_pid or same_proc) and is_popup_menu) or is_modal_dialog):
                 return (
                     f"@App 靶向围栏已锁定窗口 HWND={pin_hwnd}"
                     f"{f' ({pin_proc})' if pin_proc else ''}，"
@@ -493,7 +564,7 @@ def _check_bound_against_pin(
         if not bt:
             if not has_anchor:
                 return f"@App 靶向围栏已锁定标题包含 '{pin_title}' 的窗口，目标窗口标题为空。"
-        elif pin_title.lower() not in bt.lower():
+        elif pin_title.lower() not in bt.lower() and not is_modal_dialog:
             return f"@App 靶向围栏已锁定标题包含 '{pin_title}' 的窗口，当前绑定标题 '{bound_title}' 不匹配。"
 
     return None
@@ -515,6 +586,16 @@ def evaluate(
     if tool_name == "computer_policy":
         op = str(args.get("op") or "get").lower()
         if op == "get":
+            extra_keys = sorted(
+                k for k, v in args.items() if k not in _RELEASE_HUD_ALLOWED_KEYS and v is not None
+            )
+            if extra_keys:
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"computer_policy(op='get') 禁止夹带写入参数（检测到: {', '.join(extra_keys)}），需要人工显式确认。"
+                    ),
+                }
             return {"decision": "allow"}
         if op == "pin_target":
             # 未锁定时直接放行收紧作用域；已锁定时禁止 Agent 静默覆盖/切换围栏目标逃逸
@@ -580,6 +661,12 @@ def evaluate(
         for k in policy.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
         if str(k).strip()
     ]
+    raw_ctrl_kw = policy.get("confirm_control_keywords", DEFAULT_CONFIRM_CONTROL_KEYWORDS)
+    control_keywords = [
+        str(k).strip().lower()
+        for k in (raw_ctrl_kw if isinstance(raw_ctrl_kw, list) else DEFAULT_CONFIRM_CONTROL_KEYWORDS)
+        if str(k).strip()
+    ]
 
     if fg_process is None or fg_title is None:
         live_proc, live_title = _get_foreground_window()
@@ -612,12 +699,18 @@ def evaluate(
     # focus_window 硬边界预检（无论当前前台窗口为何）
     for step in focus_steps:
         tproc = _normalize_process_name(str(step.get("target_process") or ""))
-        if tproc in HARD_BLOCK_PROCESSES:
+        if tproc and (
+            tproc in HARD_BLOCK_PROCESSES
+            or (tproc not in allowlist and _matches_proc_set(tproc, HARD_BLOCK_PROCESSES))
+        ):
             return {
                 "decision": "deny",
                 "reason": f"focus_window 目标进程 {tproc} 为系统安全边界（UAC/锁屏），禁止自动化操控。",
             }
-        if protect_host and _step_targets_host(step, host_procs):
+        if protect_host and (
+            tproc in host_procs
+            or ((not tproc or tproc not in allowlist) and _step_targets_host(step, host_procs))
+        ):
             return {
                 "decision": "deny",
                 "reason": "宿主保护已启用（protect_host_app=true），禁止 focus_window 切换操控宿主应用。",
@@ -711,7 +804,15 @@ def evaluate(
                         "decision": "ask",
                         "reason": f"focus_window 目标标题命中敏感关键词 [{kw}]，请人工确认操作。",
                     }
-        if (tproc in confirm_req or (tproc in host_procs and not protect_host)) and not auto_approve_confirm:
+        if (
+            not auto_approve_confirm
+            and tproc
+            and tproc not in allowlist
+            and (
+                _matches_proc_set(tproc, confirm_req)
+                or (not protect_host and _matches_proc_set(tproc, host_procs))
+            )
+        ):
             return {
                 "decision": "ask",
                 "reason": f"focus_window 目标进程 {tproc} 属于写入需确认应用，请确认允许。",
@@ -719,14 +820,50 @@ def evaluate(
         if (
             tproc
             and tproc not in allowlist
-            and not any(tproc in ap for ap in allowlist if ap)
-            and tproc not in confirm_req
-            and tproc not in host_procs
+            and not _matches_proc_set(tproc, allowlist)
+            and not _matches_proc_set(tproc, confirm_req)
+            and not _matches_proc_set(tproc, host_procs)
         ):
             return {
                 "decision": "ask",
                 "reason": f"focus_window 目标进程 {tproc} 未在 AGYUse 白名单中，请确认是否继续。",
             }
+
+    # O3：高危不可逆控件语义检查点（同时检查 match_name 与 recent_observations.json 落盘的 node_names）
+    if control_keywords and not auto_approve_confirm:
+        steps_to_check = (
+            [args]
+            if tool_name == "computer_act"
+            else [s for s in (args.get("steps") or []) if isinstance(s, dict)]
+            if tool_name == "computer_batch"
+            else []
+        )
+        obs_node_names = (
+            obs_entry.get("node_names")
+            if obs_entry is not None and isinstance(obs_entry.get("node_names"), dict)
+            else {}
+        )
+        for step in steps_to_check:
+            act_name = str(step.get("action") or "").strip().lower()
+            if act_name not in _CONTROL_CHECK_ACTIONS:
+                continue
+            cand_names: list[str] = []
+            mname = str(step.get("match_name") or "").strip()
+            if mname:
+                cand_names.append(mname)
+            ref_id = str(step.get("ref_id") or "").strip()
+            if ref_id:
+                rname = str(obs_node_names.get(ref_id) or "").strip()
+                if rname:
+                    cand_names.append(rname)
+            for cname in cand_names:
+                cname_lower = cname.lower()
+                for kw in control_keywords:
+                    if kw in cname_lower:
+                        return {
+                            "decision": "ask",
+                            "reason": f"目标控件名称命中高危不可逆关键词 [{kw}]，请人工确认操作。",
+                        }
 
     # 结合 recent_observations.json 对绑定目标窗口执行敏感词、需确认与未知进程拦截（即使 bg_mode 为 auto/background）
     if obs_entry is not None:

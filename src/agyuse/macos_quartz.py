@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import subprocess
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from PIL import Image
@@ -174,6 +177,126 @@ _MACOS_KEYCODES: dict[str, int] = {
     "down": 0x7D,
     "up": 0x7E,
 }
+
+# 修饰键左右双侧 CGKeyCode 分组（用于急停等热键轮询）
+_MACOS_MODIFIER_KEYCODE_GROUPS: dict[str, tuple[int, ...]] = {
+    "ctrl": (0x3B, 0x3E),
+    "control": (0x3B, 0x3E),
+    "alt": (0x3A, 0x3D),
+    "option": (0x3A, 0x3D),
+    "menu": (0x3A, 0x3D),
+    "shift": (0x38, 0x3C),
+    "cmd": (0x37, 0x36),
+    "command": (0x37, 0x36),
+    "win": (0x37, 0x36),
+    "meta": (0x37, 0x36),
+    "super": (0x37, 0x36),
+}
+
+# 需要附加 Shift 修饰键的常见 US ANSI 符号键 -> 基础键码映射
+_MACOS_SHIFTED_SYMBOL_MAP: dict[str, int] = {
+    "~": _MACOS_KEYCODES["`"],
+    "!": _MACOS_KEYCODES["1"],
+    "@": _MACOS_KEYCODES["2"],
+    "#": _MACOS_KEYCODES["3"],
+    "$": _MACOS_KEYCODES["4"],
+    "%": _MACOS_KEYCODES["5"],
+    "^": _MACOS_KEYCODES["6"],
+    "&": _MACOS_KEYCODES["7"],
+    "*": _MACOS_KEYCODES["8"],
+    "(": _MACOS_KEYCODES["9"],
+    ")": _MACOS_KEYCODES["0"],
+    "_": _MACOS_KEYCODES["-"],
+    "+": _MACOS_KEYCODES["="],
+    "{": _MACOS_KEYCODES["["],
+    "}": _MACOS_KEYCODES["]"],
+    "|": _MACOS_KEYCODES["\\"],
+    ":": _MACOS_KEYCODES[";"],
+    '"': _MACOS_KEYCODES["'"],
+    "<": _MACOS_KEYCODES[","],
+    ">": _MACOS_KEYCODES["."],
+    "?": _MACOS_KEYCODES["/"],
+}
+
+# macOS 纯文本粘贴板 UTI / PboardType（小写集合）
+_MACOS_PLAIN_TEXT_TYPES: frozenset[str] = frozenset(
+    {
+        "public.utf8-plain-text",
+        "public.utf16-plain-text",
+        "public.plain-text",
+        "nsstringpboardtype",
+        "apple utf8-plain-text",
+    }
+)
+
+# 三档物理动作调速参数内置回退表（与 config.SPEED_PROFILE_PARAMS 保持严格一致）
+_DEFAULT_SPEED_PROFILE_PARAMS: dict[str, dict[str, float | int]] = {
+    "deliberate": {
+        "drag_steps": 18,
+        "swipe_steps": 24,
+        "step_sleep_sec": 0.008,
+        "double_click_gap_sec": 0.030,
+        "inter_step_sec": 0.140,
+        "settle_scale": 1.5,
+    },
+    "balanced": {
+        "drag_steps": 10,
+        "swipe_steps": 16,
+        "step_sleep_sec": 0.004,
+        "double_click_gap_sec": 0.015,
+        "inter_step_sec": 0.050,
+        "settle_scale": 1.0,
+    },
+    "fast": {
+        "drag_steps": 4,
+        "swipe_steps": 8,
+        "step_sleep_sec": 0.002,
+        "double_click_gap_sec": 0.008,
+        "inter_step_sec": 0.008,
+        "settle_scale": 0.4,
+    },
+}
+
+
+def _resolve_speed_profile_params(speed_profile: str | None) -> dict[str, float | int]:
+    """优先从 config.get_speed_profile_params 读取调速参数，不可用时回退内置默认值。"""
+    try:
+        from agyuse import config as _config_mod
+
+        getter = getattr(_config_mod, "get_speed_profile_params", None)
+        if callable(getter):
+            res = getter(speed_profile)
+            if isinstance(res, dict) and res:
+                return res
+    except Exception:
+        pass
+    key = (speed_profile or "balanced").strip().lower()
+    if key not in _DEFAULT_SPEED_PROFILE_PARAMS:
+        key = "balanced"
+    return dict(_DEFAULT_SPEED_PROFILE_PARAMS[key])
+
+
+def _call_with_optional_kwargs(
+    fn: Callable[..., Any],
+    *args: Any,
+    failsafe: Any = None,
+    speed_profile: str | None = None,
+) -> Any:
+    """仅当可选参数非空且目标函数签名支持时才透传，兼容测试极简 Mock。"""
+    if failsafe is None and speed_profile is None:
+        return fn(*args)
+    extra: dict[str, Any] = {}
+    try:
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if failsafe is not None and ("failsafe" in params or has_var_kw):
+            extra["failsafe"] = failsafe
+        if speed_profile is not None and ("speed_profile" in params or has_var_kw):
+            extra["speed_profile"] = speed_profile
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **extra)
+
 
 # 修饰键名称到 CGEventFlags 属性名与默认掩码的映射
 _MODIFIER_FLAG_ATTRS: dict[str, tuple[str, int]] = {
@@ -561,13 +684,20 @@ def _point_to_rect_dist_sq(px: int, py: int, rect: Rect) -> int:
     return dx * dx + dy * dy
 
 
-def get_monitor_for_window_macos(hwnd: int) -> MonitorInfo:
-    """根据窗口中心点定位所在 macOS 显示器，未找到时返回主显示器。"""
-    mons = list_monitors_macos()
+def get_monitor_for_window_macos(
+    hwnd: int,
+    monitors: list[MonitorInfo] | None = None,
+) -> MonitorInfo:
+    """根据窗口中心点定位所在 macOS 显示器（支持复用已枚举 monitors），未找到时返回主显示器。"""
+    mons = list_monitors_macos() if monitors is None else list(monitors)
     if not mons:
         return MonitorInfo(0, "PRIMARY", True, Rect(0, 0, 0, 0), Rect(0, 0, 0, 0), 96, 96, 60, "PRIMARY")
 
-    win = get_window_info_macos(hwnd)
+    # 定位窗口矩形无需前台应用 PID；若 get_window_info_macos 未被单参 Mock 替换则传入 fg_hwnd=0 跳过系统查询
+    if get_window_info_macos is _ORIG_GET_WINDOW_INFO_MACOS:
+        win = get_window_info_macos(hwnd, fg_hwnd=0)
+    else:
+        win = get_window_info_macos(hwnd)
     if win is not None and win.rect.width > 0 and win.rect.height > 0:
         cx = (win.rect.left + win.rect.right) // 2
         cy = (win.rect.top + win.rect.bottom) // 2
@@ -620,11 +750,13 @@ def _get_frontmost_pid() -> int:
         return 0
 
 
-def list_top_windows_macos(
+def _list_top_windows_macos_impl(
     include_minimized: bool = False,
     process_filter: str | None = None,
+    *,
+    resolve_fg: bool = True,
 ) -> list[WindowInfo]:
-    """枚举当前 macOS 顶层窗口（使用 kCGWindowNumber 作为 hwnd）。"""
+    """枚举当前 macOS 顶层窗口内部实现，支持按需跳过前台 PID 查询。"""
     q = _quartz()
     if q is None:
         return []
@@ -655,7 +787,7 @@ def list_top_windows_macos(
     k_onscreen = _qconst(q, "kCGWindowIsOnscreen", "kCGWindowIsOnscreen")
 
     flt = (process_filter or "").strip().lower()
-    fg_pid = _get_frontmost_pid()
+    fg_pid = _get_frontmost_pid() if resolve_fg else 0
     fg_assigned = False
     uid_cache: dict[int, bool] = {}
     results: list[WindowInfo] = []
@@ -712,6 +844,21 @@ def list_top_windows_macos(
     return results
 
 
+def list_top_windows_macos(
+    include_minimized: bool = False,
+    process_filter: str | None = None,
+) -> list[WindowInfo]:
+    """枚举当前 macOS 顶层窗口（使用 kCGWindowNumber 作为 hwnd）。"""
+    return _list_top_windows_macos_impl(
+        include_minimized=include_minimized,
+        process_filter=process_filter,
+        resolve_fg=True,
+    )
+
+
+_ORIG_LIST_TOP_WINDOWS_MACOS = list_top_windows_macos
+
+
 def get_foreground_window_info_macos() -> WindowInfo | None:
     """获取当前前台窗口元数据。"""
     wins = list_top_windows_macos(include_minimized=False)
@@ -726,14 +873,23 @@ def get_foreground_window_info_macos() -> WindowInfo | None:
     return None
 
 
-def get_window_info_macos(hwnd: int) -> WindowInfo | None:
-    """根据 kCGWindowNumber 获取窗口元数据。"""
+def get_window_info_macos(hwnd: int, fg_hwnd: int | None = None) -> WindowInfo | None:
+    """根据 kCGWindowNumber 获取窗口元数据，支持复用已知前台窗口句柄避免重复系统查询。"""
     if not isinstance(hwnd, int) or hwnd <= 0:
         return None
-    for w in list_top_windows_macos(include_minimized=True):
+    if fg_hwnd is not None and list_top_windows_macos is _ORIG_LIST_TOP_WINDOWS_MACOS:
+        wins = _list_top_windows_macos_impl(include_minimized=True, resolve_fg=False)
+    else:
+        wins = list_top_windows_macos(include_minimized=True)
+    for w in wins:
         if w.hwnd == hwnd:
+            if fg_hwnd is not None:
+                return replace(w, is_foreground=(w.hwnd == int(fg_hwnd) and not w.is_minimized))
             return w
     return None
+
+
+_ORIG_GET_WINDOW_INFO_MACOS = get_window_info_macos
 
 
 def get_window_at_point_macos(x: int, y: int) -> WindowInfo | None:
@@ -954,7 +1110,12 @@ capture_window_macos = capture_window_quartz
 
 
 def _check_failsafe(failsafe: Any, action_name: str) -> None:
-    if failsafe is not None and callable(getattr(failsafe, "is_tripped", None)) and failsafe.is_tripped():
+    if failsafe is None:
+        return
+    raise_fn = getattr(failsafe, "raise_if_tripped", None)
+    if callable(raise_fn):
+        raise_fn()
+    if callable(getattr(failsafe, "is_tripped", None)) and failsafe.is_tripped():
         raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
 
 
@@ -1015,8 +1176,9 @@ def _mouse_constants(q: Any, button: str) -> tuple[Any, Any, Any, Any]:
     )
 
 
-def move_physical_macos(x: int, y: int) -> None:
-    """移动鼠标到全局逻辑点坐标。"""
+def move_physical_macos(x: int, y: int, speed_profile: str | None = None) -> None:
+    """移动鼠标到全局逻辑点坐标（保持单事件瞬移语义，不阻塞睡眠）。"""
+    _ = speed_profile
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 move_physical_macos。")
@@ -1036,8 +1198,9 @@ def click_physical_macos(
     double: bool = False,
     *,
     clicks: int | None = None,
+    speed_profile: str | None = None,
 ) -> None:
-    """在指定全局逻辑点坐标执行单击或双击。"""
+    """在指定全局逻辑点坐标执行单击或双击（支持三档物理调速的双击间隔）。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 click_physical_macos。")
@@ -1048,7 +1211,8 @@ def click_physical_macos(
     _post_mouse_event(q, ev_down, int(x), int(y), cg_btn, click_state=1)
     _post_mouse_event(q, ev_up, int(x), int(y), cg_btn, click_state=1)
     if double:
-        time.sleep(0.015)
+        gap_sec = float(_resolve_speed_profile_params(speed_profile).get("double_click_gap_sec", 0.015))
+        time.sleep(gap_sec)
         _post_mouse_event(q, ev_down, int(x), int(y), cg_btn, click_state=2)
         _post_mouse_event(q, ev_up, int(x), int(y), cg_btn, click_state=2)
 
@@ -1062,18 +1226,22 @@ def drag_physical_macos(
     duration_ms: int = 220,
     failsafe: Any = None,
     on_step: Callable[[int, int], None] | None = None,
+    speed_profile: str | None = None,
 ) -> None:
-    """从起点平滑拖拽到终点（支持 Failsafe 急停中止并释放鼠标）。"""
+    """从起点平滑拖拽到终点（支持 Failsafe 急停中止并释放鼠标，以及三档物理调速）。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 drag_physical_macos。")
+    params = _resolve_speed_profile_params(speed_profile)
+    settle_scale = float(params.get("settle_scale", 1.0))
     cg_btn, ev_down, ev_up, ev_drag = _mouse_constants(q, button)
-    n_steps = 10
-    step_delay = max(0.002, (max(40, int(duration_ms)) / 1000.0) / n_steps)
+    n_steps = max(2, int(params.get("drag_steps", 10)))
+    scaled_ms = max(20, int(round(max(40, int(duration_ms)) * settle_scale)))
+    step_delay = max(0.001, (scaled_ms / 1000.0) / n_steps)
 
     _check_failsafe(failsafe, "drag")
     _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(sx), int(sy), cg_btn)
-    _sleep_with_failsafe(0.005, failsafe, "drag")
+    _sleep_with_failsafe(0.005 * settle_scale, failsafe, "drag")
     _check_failsafe(failsafe, "drag")
     _post_mouse_event(q, ev_down, int(sx), int(sy), cg_btn)
     try:
@@ -1124,19 +1292,23 @@ def swipe_physical_macos(
     duration_ms: int = 280,
     failsafe: Any = None,
     on_step: Callable[[int, int], None] | None = None,
+    speed_profile: str | None = None,
 ) -> None:
-    """执行平滑缓动滑屏手势。"""
+    """执行平滑缓动滑屏手势（支持 Failsafe 急停与三档物理调速）。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 swipe_physical_macos。")
-    ms = max(80, min(3000, int(duration_ms)))
-    n_steps = 16
+    params = _resolve_speed_profile_params(speed_profile)
+    settle_scale = float(params.get("settle_scale", 1.0))
+    min_ms = 40 if speed_profile is not None else 80
+    ms = max(min_ms, min(3000, int(round(int(duration_ms) * settle_scale))))
+    n_steps = max(6, min(40, int(params.get("swipe_steps", 16))))
     step_delay = (ms / 1000.0) / n_steps
     cg_btn, ev_down, ev_up, ev_drag = _mouse_constants(q, "left")
 
     _check_failsafe(failsafe, "swipe")
     _post_mouse_event(q, _qconst(q, "kCGEventMouseMoved", 5), int(sx), int(sy), cg_btn)
-    _sleep_with_failsafe(0.015, failsafe, "swipe")
+    _sleep_with_failsafe(0.015 * settle_scale, failsafe, "swipe")
     _check_failsafe(failsafe, "swipe")
     _post_mouse_event(q, ev_down, int(sx), int(sy), cg_btn)
     try:
@@ -1171,15 +1343,25 @@ def scroll_physical_macos(x: int, y: int, dy: int = 0, dx: int = 0) -> None:
         q.CGEventPost(_qconst(q, "kCGHIDEventTap", 0), ev)
 
 
-def _resolve_macos_keycode(key_name: str) -> int:
-    k = (key_name or "").strip().lower()
+def _resolve_macos_keycode_with_modifiers(key_name: str) -> tuple[int, list[str]]:
+    """解析 macOS 按键名或 Shift 符号键，返回 (基础键码, 隐式修饰键列表)。"""
+    raw = (key_name or "").strip()
+    k = raw.lower()
     if k in _MACOS_KEYCODES:
-        return _MACOS_KEYCODES[k]
+        return _MACOS_KEYCODES[k], []
+    if raw in _MACOS_SHIFTED_SYMBOL_MAP:
+        return _MACOS_SHIFTED_SYMBOL_MAP[raw], ["shift"]
     raise ValueError(f"未知 macOS 按键名称: {key_name!r}")
 
 
+def _resolve_macos_keycode(key_name: str) -> int:
+    """解析 macOS 按键名称或符号为 CGKeyCode（向后兼容接口）。"""
+    kc, _mods = _resolve_macos_keycode_with_modifiers(key_name)
+    return kc
+
+
 def send_hotkey_macos(keys: list[str], failsafe: Any = None) -> None:
-    """按顺序按下并逆序释放 macOS 组合键（支持 cmd/ctrl/alt/shift 修饰掩码及 Esc 急停自抑制）。"""
+    """按顺序按下并逆序释放 macOS 组合键（支持 cmd/ctrl/alt/shift、Shift 符号键及 Esc 急停自抑制）。"""
     q = _quartz()
     if q is None:
         raise RuntimeError("Quartz 不可用，无法执行 send_hotkey_macos。")
@@ -1191,10 +1373,16 @@ def send_hotkey_macos(keys: list[str], failsafe: Any = None) -> None:
     flags = 0
     keycodes: list[int] = []
     for k in cleaned:
+        kc, implicit_mods = _resolve_macos_keycode_with_modifiers(k)
+        for mod_name in implicit_mods:
+            attr_name, default_mask = _MODIFIER_FLAG_ATTRS[mod_name]
+            flags |= int(_qconst(q, attr_name, default_mask))
+            mod_kc = _MACOS_KEYCODES[mod_name]
+            if mod_kc not in keycodes and 0x3C not in keycodes:
+                keycodes.append(mod_kc)
         if k in _MODIFIER_FLAG_ATTRS:
             attr_name, default_mask = _MODIFIER_FLAG_ATTRS[k]
             flags |= int(_qconst(q, attr_name, default_mask))
-        kc = _resolve_macos_keycode(k)
         if kc not in keycodes:
             keycodes.append(kc)
 
@@ -1222,8 +1410,65 @@ def send_hotkey_macos(keys: list[str], failsafe: Any = None) -> None:
                 q.CGEventPost(tap, ev)
 
 
-def _send_unicode_text_macos(text: str) -> bool:
-    """通过 CGEventKeyboardSetUnicodeString 分块直接注入 Unicode 文本。"""
+def _split_unicode_chunks(text: str, max_chars: int = 20) -> list[str]:
+    """按字素簇边界安全切分 Unicode 文本，避免截断组合字符、变体选择符与 ZWJ 序列。"""
+    if not text:
+        return []
+    clusters: list[str] = []
+    cur = ""
+    prev_was_zwj = False
+    cur_regional_count = 0
+
+    for ch in text:
+        code = ord(ch)
+        is_zwj = code == 0x200D
+        is_regional = 0x1F1E6 <= code <= 0x1F1FF
+        is_combining = (
+            unicodedata.combining(ch) != 0
+            or unicodedata.category(ch) in ("Mn", "Mc", "Me")
+            or (0xFE00 <= code <= 0xFE0F)
+            or (0xE0100 <= code <= 0xE01EF)
+            or (0x1F3FB <= code <= 0x1F3FF)
+        )
+        if not cur:
+            cur = ch
+            prev_was_zwj = is_zwj
+            cur_regional_count = 1 if is_regional else 0
+            continue
+
+        if prev_was_zwj or is_zwj or is_combining or (is_regional and cur_regional_count == 1):
+            cur += ch
+            prev_was_zwj = is_zwj
+            cur_regional_count = (cur_regional_count + 1) if is_regional else 0
+        else:
+            clusters.append(cur)
+            cur = ch
+            prev_was_zwj = is_zwj
+            cur_regional_count = 1 if is_regional else 0
+
+    if cur:
+        clusters.append(cur)
+
+    chunks: list[str] = []
+    buf = ""
+    for cl in clusters:
+        if buf and len(buf) + len(cl) > max_chars:
+            chunks.append(buf)
+            buf = cl
+        else:
+            buf += cl
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _send_unicode_text_macos(
+    text: str,
+    failsafe: Any = None,
+    speed_profile: str | None = None,
+) -> bool:
+    """通过 CGEventKeyboardSetUnicodeString 分块直接注入 Unicode 文本（支持 Failsafe 与字素簇安全切分）。"""
+    _check_failsafe(failsafe, "type_text")
     if not text:
         return True
     q = _quartz()
@@ -1235,10 +1480,13 @@ def _send_unicode_text_macos(text: str) -> bool:
     if not (callable(set_unicode) and callable(create_kb) and callable(post_ev)):
         return False
 
+    settle_scale = float(_resolve_speed_profile_params(speed_profile).get("settle_scale", 1.0))
+    batch_sleep = 0.002 * settle_scale
     tap = _qconst(q, "kCGHIDEventTap", 0)
-    chunk_size = 20
-    for i in range(0, len(text), chunk_size):
-        chunk = text[i : i + chunk_size]
+    chunks = _split_unicode_chunks(text, max_chars=20)
+    total_chunks = len(chunks)
+    for idx, chunk in enumerate(chunks):
+        _check_failsafe(failsafe, "type_text")
         utf16_len = len(chunk.encode("utf-16-le")) // 2
         ev_down = create_kb(None, 0, True)
         if ev_down is None:
@@ -1250,18 +1498,172 @@ def _send_unicode_text_macos(text: str) -> bool:
         if ev_up is not None:
             set_unicode(ev_up, utf16_len, chunk)
             post_ev(tap, ev_up)
+        _check_failsafe(failsafe, "type_text")
+        if idx + 1 < total_chunks:
+            _sleep_with_failsafe(batch_sleep, failsafe, "type_text")
     return True
 
 
-def _get_clipboard_text_macos() -> str | None:
+def _get_general_pasteboard_macos() -> tuple[Any, str] | tuple[None, str]:
+    """安全获取 NSPasteboard.generalPasteboard() 及纯文本类型标识。"""
     ak = _appkit()
-    if ak is not None:
+    if ak is None:
+        return None, "public.utf8-plain-text"
+    pb_cls = getattr(ak, "NSPasteboard", None)
+    pb_type = str(getattr(ak, "NSPasteboardTypeString", "public.utf8-plain-text"))
+    if pb_cls is None or not callable(getattr(pb_cls, "generalPasteboard", None)):
+        return None, pb_type
+    try:
+        pb = pb_cls.generalPasteboard()
+        return pb, pb_type
+    except Exception:
+        return None, pb_type
+
+
+def _is_macos_plain_text_type(type_name: str, pb_type_str: str) -> bool:
+    tl = (type_name or "").strip().lower()
+    if not tl:
+        return False
+    return tl in _MACOS_PLAIN_TEXT_TYPES or tl == pb_type_str.strip().lower()
+
+
+def _get_pasteboard_types_macos(pb: Any) -> list[str] | None:
+    """防御性读取 NSPasteboard 类型列表；精简 FakePasteboard 不支持 types/pasteboardItems 时返回 None。"""
+    if pb is None:
+        return None
+    types_fn = getattr(pb, "types", None)
+    if callable(types_fn):
         try:
-            pb_cls = getattr(ak, "NSPasteboard", None)
-            pb_type = getattr(ak, "NSPasteboardTypeString", "public.utf8-plain-text")
-            if pb_cls is not None:
-                pb = pb_cls.generalPasteboard()
-                val = pb.stringForType_(pb_type)
+            raw = types_fn()
+            return [str(t) for t in (raw or [])]
+        except Exception:
+            pass
+    items_fn = getattr(pb, "pasteboardItems", None)
+    if callable(items_fn):
+        try:
+            items = items_fn() or []
+            collected: list[str] = []
+            for item in items:
+                it_types_fn = getattr(item, "types", None)
+                if callable(it_types_fn):
+                    collected.extend(str(t) for t in (it_types_fn() or []))
+            return collected
+        except Exception:
+            pass
+    return None
+
+
+def _clipboard_has_non_text_data_macos() -> bool:
+    """检测 macOS 剪贴板是否包含非纯文本类型（图片/文件 URL/富文本等）。"""
+    pb, pb_type = _get_general_pasteboard_macos()
+    if pb is None:
+        return False
+    types = _get_pasteboard_types_macos(pb)
+    if types is None:
+        return False
+    return any(not _is_macos_plain_text_type(t, pb_type) for t in types)
+
+
+def _clipboard_has_non_text_only_macos() -> bool:
+    """检测 macOS 剪贴板是否仅含非文本数据（含非文本类型且无纯文本内容）。"""
+    pb, pb_type = _get_general_pasteboard_macos()
+    if pb is None:
+        return False
+    types = _get_pasteboard_types_macos(pb)
+    if types is None:
+        return False
+    has_non_text = any(not _is_macos_plain_text_type(t, pb_type) for t in types)
+    if not has_non_text:
+        return False
+    str_fn = getattr(pb, "stringForType_", None)
+    text_val = None
+    if callable(str_fn):
+        try:
+            text_val = str_fn(pb_type)
+        except Exception:
+            text_val = None
+    return text_val is None or str(text_val) == ""
+
+
+def _backup_pasteboard_items_macos(pb: Any) -> list[dict[str, Any]] | None:
+    """尝试备份剪贴板多类型项原始二进制数据；不支持完整读取时返回 None。"""
+    if pb is None:
+        return None
+    items_fn = getattr(pb, "pasteboardItems", None)
+    if not callable(items_fn):
+        return None
+    try:
+        items = list(items_fn() or [])
+        if not items:
+            return None
+        backed_up: list[dict[str, Any]] = []
+        for item in items:
+            it_types_fn = getattr(item, "types", None)
+            data_fn = getattr(item, "dataForType_", None)
+            if not (callable(it_types_fn) and callable(data_fn)):
+                return None
+            item_map: dict[str, Any] = {}
+            for t in it_types_fn() or []:
+                t_str = str(t)
+                raw = data_fn(t)
+                if raw is not None:
+                    item_map[t_str] = raw
+            if not item_map:
+                return None
+            backed_up.append(item_map)
+        return backed_up if backed_up else None
+    except Exception:
+        return None
+
+
+def _restore_pasteboard_items_macos(pb: Any, items_backup: list[dict[str, Any]]) -> bool:
+    """将多类型项备份写回 macOS NSPasteboard。"""
+    if pb is None or not items_backup:
+        return False
+    clear_fn = getattr(pb, "clearContents", None)
+    if not callable(clear_fn):
+        return False
+    ak = _appkit()
+    item_cls = getattr(ak, "NSPasteboardItem", None) if ak is not None else None
+    write_objs_fn = getattr(pb, "writeObjects_", None)
+    if item_cls is not None and callable(write_objs_fn):
+        try:
+            new_items: list[Any] = []
+            for entry in items_backup:
+                alloc_fn = getattr(item_cls, "alloc", None)
+                item_obj = alloc_fn().init() if callable(alloc_fn) else item_cls()
+                set_data_fn = getattr(item_obj, "setData_forType_", None)
+                if not callable(set_data_fn):
+                    raise TypeError("NSPasteboardItem lacks setData_forType_")
+                for t_str, raw_data in entry.items():
+                    set_data_fn(raw_data, t_str)
+                new_items.append(item_obj)
+            clear_fn()
+            return bool(write_objs_fn(new_items))
+        except Exception:
+            pass
+
+    set_pb_data_fn = getattr(pb, "setData_forType_", None)
+    if callable(set_pb_data_fn) and len(items_backup) == 1:
+        try:
+            clear_fn()
+            ok_any = False
+            for t_str, raw_data in items_backup[0].items():
+                if set_pb_data_fn(raw_data, t_str):
+                    ok_any = True
+            return ok_any
+        except Exception:
+            return False
+    return False
+
+
+def _get_clipboard_text_macos() -> str | None:
+    pb, pb_type = _get_general_pasteboard_macos()
+    if pb is not None:
+        try:
+            str_fn = getattr(pb, "stringForType_", None)
+            if callable(str_fn):
+                val = str_fn(pb_type)
                 return str(val) if val is not None else None
         except Exception:
             pass
@@ -1272,15 +1674,14 @@ def _get_clipboard_text_macos() -> str | None:
 
 
 def _set_clipboard_text_macos(text: str) -> bool:
-    ak = _appkit()
-    if ak is not None:
+    pb, pb_type = _get_general_pasteboard_macos()
+    if pb is not None:
         try:
-            pb_cls = getattr(ak, "NSPasteboard", None)
-            pb_type = getattr(ak, "NSPasteboardTypeString", "public.utf8-plain-text")
-            if pb_cls is not None:
-                pb = pb_cls.generalPasteboard()
-                pb.clearContents()
-                return bool(pb.setString_forType_(text, pb_type))
+            clear_fn = getattr(pb, "clearContents", None)
+            set_fn = getattr(pb, "setString_forType_", None)
+            if callable(clear_fn) and callable(set_fn):
+                clear_fn()
+                return bool(set_fn(text, pb_type))
         except Exception:
             pass
     try:
@@ -1290,21 +1691,60 @@ def _set_clipboard_text_macos(text: str) -> bool:
         return False
 
 
-def _paste_text_with_restore_macos(text: str) -> bool:
-    """备份剪贴板、写入目标文本、发送 Cmd+V 并恢复原剪贴板。"""
+def _paste_text_with_restore_macos(
+    text: str,
+    failsafe: Any = None,
+    speed_profile: str | None = None,
+) -> bool:
+    """备份剪贴板（含非文本保护）、写入目标文本、发送 Cmd+V 并安全恢复原剪贴板。"""
+    _check_failsafe(failsafe, "paste")
+    settle_scale = float(_resolve_speed_profile_params(speed_profile).get("settle_scale", 1.0))
     with _CLIPBOARD_LOCK:
+        pb, _ = _get_general_pasteboard_macos()
+        had_non_text = _clipboard_has_non_text_data_macos()
+        items_backup = _backup_pasteboard_items_macos(pb) if had_non_text else None
+        if had_non_text and items_backup is None:
+            raise RuntimeError("macOS 剪贴板包含非文本数据（图片/文件等），拒绝覆盖以免破坏。")
+
         backup = _get_clipboard_text_macos()
         if not _set_clipboard_text_macos(text):
             return False
+
+        change_fn = getattr(pb, "changeCount", None) if pb is not None else None
+        change_after_set: int | None = None
+        if callable(change_fn):
+            try:
+                change_after_set = int(change_fn())
+            except Exception:
+                change_after_set = None
+
         try:
-            send_hotkey_macos(["cmd", "v"])
-            time.sleep(0.1)
+            _check_failsafe(failsafe, "paste")
+            send_hotkey_macos(["cmd", "v"], failsafe=failsafe)
+            _sleep_with_failsafe(0.1 * settle_scale, failsafe, "paste")
             return True
         finally:
-            if backup is not None:
-                _set_clipboard_text_macos(backup)
-            else:
-                _set_clipboard_text_macos("")
+            should_restore = True
+            if change_after_set is not None and callable(change_fn):
+                try:
+                    should_restore = int(change_fn()) == change_after_set
+                except Exception:
+                    should_restore = True
+            if should_restore:
+                if items_backup is not None and pb is not None:
+                    _restore_pasteboard_items_macos(pb, items_backup)
+                elif backup is not None:
+                    _set_clipboard_text_macos(backup)
+                elif not had_non_text and not _clipboard_has_non_text_data_macos():
+                    # 仅当原剪贴板本就为空且无非文本数据时才安全清空，绝不盲目销毁用户图片/文件
+                    clear_fn = getattr(pb, "clearContents", None) if pb is not None else None
+                    if callable(clear_fn):
+                        try:
+                            clear_fn()
+                        except Exception:
+                            _set_clipboard_text_macos("")
+                    else:
+                        _set_clipboard_text_macos("")
 
 
 def type_text_macos(
@@ -1313,10 +1753,13 @@ def type_text_macos(
     ref_node: Any = None,
     target_hwnd: int | None = None,
     clear_before_typing: bool = False,
+    failsafe: Any = None,
+    speed_profile: str | None = None,
 ) -> str:
     """macOS 三段式回退输入：AXValue -> CGEventKeyboardSetUnicodeString -> 剪贴板 Cmd+V 粘贴。"""
     from agyuse import macos_ax
 
+    _check_failsafe(failsafe, "type_text")
     m = (method or "auto").strip().lower()
     if m in ("ax", "uia"):
         if macos_ax.try_ax_set_value(
@@ -1329,12 +1772,33 @@ def type_text_macos(
         raise RuntimeError("AXValue 注入不可用或被防覆盖策略拒绝。")
 
     if m == "unicode":
-        if _send_unicode_text_macos(text):
+        if _call_with_optional_kwargs(
+            _send_unicode_text_macos, text, failsafe=failsafe, speed_profile=speed_profile
+        ):
             return "unicode"
         raise RuntimeError("CGEventKeyboardSetUnicodeString 文本注入失败。")
 
     if m == "paste":
-        if _paste_text_with_restore_macos(text):
+        if _clipboard_has_non_text_only_macos() or _clipboard_has_non_text_data_macos():
+            try:
+                if _call_with_optional_kwargs(
+                    _paste_text_with_restore_macos,
+                    text,
+                    failsafe=failsafe,
+                    speed_profile=speed_profile,
+                ):
+                    return "paste"
+            except RuntimeError as exc:
+                # 若触发 Failsafe 急停则立即向上传播；仅当触发非文本保护拦截时安全降级至 Unicode 直输
+                _check_failsafe(failsafe, "type_text")
+                if _call_with_optional_kwargs(
+                    _send_unicode_text_macos, text, failsafe=failsafe, speed_profile=speed_profile
+                ):
+                    return "unicode"
+                raise exc
+        if _call_with_optional_kwargs(
+            _paste_text_with_restore_macos, text, failsafe=failsafe, speed_profile=speed_profile
+        ):
             return "paste"
         raise RuntimeError("macOS 剪贴板粘贴输入失败。")
 
@@ -1349,14 +1813,23 @@ def type_text_macos(
             ):
                 return "ax"
 
-    if len(text) <= 300:
-        if _send_unicode_text_macos(text):
+    if len(text) <= 300 or _clipboard_has_non_text_only_macos() or _clipboard_has_non_text_data_macos():
+        if _call_with_optional_kwargs(
+            _send_unicode_text_macos, text, failsafe=failsafe, speed_profile=speed_profile
+        ):
             return "unicode"
 
-    if _paste_text_with_restore_macos(text):
-        return "paste"
+    try:
+        if _call_with_optional_kwargs(
+            _paste_text_with_restore_macos, text, failsafe=failsafe, speed_profile=speed_profile
+        ):
+            return "paste"
+    except RuntimeError:
+        _check_failsafe(failsafe, "type_text")
 
-    if _send_unicode_text_macos(text):
+    if _call_with_optional_kwargs(
+        _send_unicode_text_macos, text, failsafe=failsafe, speed_profile=speed_profile
+    ):
         return "unicode"
 
     raise RuntimeError("macOS 文本输入所有通道均失败。")
@@ -1410,7 +1883,7 @@ def release_all_inputs_macos() -> None:
 
 
 def is_hotkey_pressed_macos(vk_or_name: str | int) -> bool:
-    """轮询物理按键或组合热键（如 'ctrl+alt+esc'）是否同时处于按下状态。"""
+    """轮询物理按键或组合热键（如 'ctrl+alt+esc'）是否同时处于按下状态，修饰键支持左右双侧键码。"""
     q = _quartz()
     if q is None:
         return False
@@ -1425,13 +1898,36 @@ def is_hotkey_pressed_macos(vk_or_name: str | int) -> bool:
         raw = str(vk_or_name).strip().lower()
         if not raw:
             return False
-        parts = [p.strip() for p in raw.split("+") if p.strip()] if "+" in raw else [raw]
+        if raw == "+":
+            parts = ["+"]
+        elif "+" in raw:
+            if raw.endswith("++"):
+                head = raw[:-2]
+                parts = [p.strip() for p in head.split("+") if p.strip()] + ["+"]
+            else:
+                parts = [p.strip() for p in raw.split("+") if p.strip()]
+        else:
+            parts = [raw]
         if not parts:
             return False
-        keycodes: list[int] = []
+
         for part in parts:
-            kc = int(part, 0) if part.isdigit() or part.startswith("0x") else _resolve_macos_keycode(part)
-            keycodes.append(kc)
-        return all(bool(key_state_fn(state_id, kc)) for kc in keycodes)
+            if part in _MACOS_MODIFIER_KEYCODE_GROUPS:
+                if not any(bool(key_state_fn(state_id, kc)) for kc in _MACOS_MODIFIER_KEYCODE_GROUPS[part]):
+                    return False
+                continue
+            if part.isdigit() or part.startswith("0x"):
+                kc = int(part, 0)
+                if not bool(key_state_fn(state_id, kc)):
+                    return False
+                continue
+            kc, implicit_mods = _resolve_macos_keycode_with_modifiers(part)
+            for mod_name in implicit_mods:
+                group = _MACOS_MODIFIER_KEYCODE_GROUPS.get(mod_name, (_MACOS_KEYCODES[mod_name],))
+                if not any(bool(key_state_fn(state_id, mkc)) for mkc in group):
+                    return False
+            if not bool(key_state_fn(state_id, kc)):
+                return False
+        return True
     except Exception:
         return False

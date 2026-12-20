@@ -23,7 +23,7 @@ jobs:
         run: uv sync --python 3.12 --extra dev
 
       - name: Lint with ruff
-        run: uv run --no-sync --python 3.12 ruff check hooks tests
+        run: uv run --no-sync --python 3.12 ruff check src hooks tests
 
       - name: Run unit and contract tests
         run: uv run --no-sync --python 3.12 pytest -v
@@ -53,7 +53,7 @@ jobs:
         run: /bin/bash -n install.sh
 
       - name: Lint with ruff
-        run: uv run --no-sync --python 3.12 ruff check hooks tests
+        run: uv run --no-sync --python 3.12 ruff check src hooks tests
 
       - name: Run macOS unit and contract tests
-        run: uv run --no-sync --python 3.12 pytest -v -rA tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py tests/test_macos_backend.py tests/test_macos_overlay_and_install.py tests/test_policy_and_failsafe.py tests/test_macos_smoke.py tests/test_v060_skydive_features.py tests/test_v070_native_ocr.py tests/test_v070_hot_settle.py tests/test_v070_pip_workbench.py tests/test_v070_pin_and_console.py tests/test_v070_integration.py tests/test_v080_macos_helper_and_retina.py tests/test_v080_macos_parity.py tests/test_v080_warm_ocr_worker.py tests/test_v080_win32_chromium_and_blackframe.py tests/test_v081_security_and_failsafe.py tests/test_v081_macos_and_overlays.py tests/test_v081_core_engine.py tests/test_v081_observer_and_executor.py
+        run: uv run --no-sync --python 3.12 pytest -v -rA tests/test_hooks_pretooluse.py tests/test_hooks_contract.py tests/test_plugin_manifest_and_assets.py tests/test_naming_consistency.py tests/test_docs_sync.py tests/test_win32_ctypes_bindings.py tests/test_macos_backend.py tests/test_macos_overlay_and_install.py tests/test_policy_and_failsafe.py tests/test_macos_smoke.py tests/test_v060_skydive_features.py tests/test_v070_native_ocr.py tests/test_v070_hot_settle.py tests/test_v070_pip_workbench.py tests/test_v070_pin_and_console.py tests/test_v070_integration.py tests/test_v080_macos_helper_and_retina.py tests/test_v080_macos_parity.py tests/test_v080_warm_ocr_worker.py tests/test_v080_win32_chromium_and_blackframe.py tests/test_v081_security_and_failsafe.py tests/test_v081_macos_and_overlays.py tests/test_v081_core_engine.py tests/test_v081_observer_and_executor.py tests/test_v082_security_and_yield.py tests/test_v082_backends_and_macos.py tests/test_v082_skydive_optimizations.py tests/test_v082_docs_and_ci_audit.py tests/test_v082_blackbox_acceptance.py

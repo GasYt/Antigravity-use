@@ -145,6 +145,52 @@ EXTENDED_VKS: frozenset[int] = frozenset(
 
 _CLIPBOARD_LOCK = threading.Lock()
 
+# 三档物理动作调速参数内置回退表（与 config.SPEED_PROFILE_PARAMS 保持严格一致）
+_DEFAULT_SPEED_PROFILE_PARAMS: dict[str, dict[str, float | int]] = {
+    "deliberate": {
+        "drag_steps": 18,
+        "swipe_steps": 24,
+        "step_sleep_sec": 0.008,
+        "double_click_gap_sec": 0.030,
+        "inter_step_sec": 0.140,
+        "settle_scale": 1.5,
+    },
+    "balanced": {
+        "drag_steps": 10,
+        "swipe_steps": 16,
+        "step_sleep_sec": 0.004,
+        "double_click_gap_sec": 0.015,
+        "inter_step_sec": 0.050,
+        "settle_scale": 1.0,
+    },
+    "fast": {
+        "drag_steps": 4,
+        "swipe_steps": 8,
+        "step_sleep_sec": 0.002,
+        "double_click_gap_sec": 0.008,
+        "inter_step_sec": 0.008,
+        "settle_scale": 0.4,
+    },
+}
+
+
+def _resolve_speed_profile_params(speed_profile: str | None) -> dict[str, float | int]:
+    """优先从 config.get_speed_profile_params 读取调速参数，不可用时回退内置默认值。"""
+    try:
+        from agyuse import config as _config_mod
+
+        getter = getattr(_config_mod, "get_speed_profile_params", None)
+        if callable(getter):
+            res = getter(speed_profile)
+            if isinstance(res, dict) and res:
+                return res
+    except Exception:
+        pass
+    key = (speed_profile or "balanced").strip().lower()
+    if key not in _DEFAULT_SPEED_PROFILE_PARAMS:
+        key = "balanced"
+    return dict(_DEFAULT_SPEED_PROFILE_PARAMS[key])
+
 
 def _configure_win32_prototypes() -> None:
     user32 = ctypes.windll.user32
@@ -186,23 +232,35 @@ if sys.platform == "win32" and hasattr(ctypes, "windll"):
     _configure_win32_prototypes()
 
 
+def _call_with_optional_kwargs(
+    fn: Callable[..., Any],
+    *args: Any,
+    failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
+) -> Any:
+    """调用输入函数；仅当可选参数非空且目标函数签名支持时才透传，兼容测试精简 Mock。"""
+    extra: dict[str, Any] = {}
+    if failsafe is None and speed_profile is None:
+        return fn(*args)
+    try:
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if failsafe is not None and ("failsafe" in params or has_var_kw):
+            extra["failsafe"] = failsafe
+        if speed_profile is not None and ("speed_profile" in params or has_var_kw):
+            extra["speed_profile"] = speed_profile
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **extra)
+
+
 def _call_with_optional_failsafe(
     fn: Callable[..., Any],
     *args: Any,
     failsafe: FailsafeMonitor | None = None,
 ) -> Any:
     """调用输入函数；仅当 failsafe 非空且目标函数支持该参数时才透传 failsafe。"""
-    if failsafe is None:
-        return fn(*args)
-    try:
-        params = inspect.signature(fn).parameters
-        if "failsafe" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        ):
-            return fn(*args, failsafe=failsafe)
-    except (TypeError, ValueError):
-        pass
-    return fn(*args)
+    return _call_with_optional_kwargs(fn, *args, failsafe=failsafe)
 
 
 def _send_inputs(events: list[INPUT]) -> int:
@@ -261,8 +319,9 @@ def release_all_inputs() -> None:
         pass
 
 
-def move_physical(px: int, py: int) -> None:
-    """移动鼠标至物理像素坐标。"""
+def move_physical(px: int, py: int, speed_profile: str | None = None) -> None:
+    """移动鼠标至物理像素坐标（保持单事件瞬移语义，不阻塞睡眠）。"""
+    _ = speed_profile
     enable_dpi_awareness()
     vr = get_virtual_screen_rect()
     ax, ay = physical_to_sendinput_abs(px, py, vr)
@@ -277,8 +336,14 @@ def move_physical(px: int, py: int) -> None:
     _send_inputs([ev])
 
 
-def click_physical(px: int, py: int, button: str = "left", clicks: int = 1) -> None:
-    """在指定物理像素坐标执行单/双击（合并定位与点击 SendInput 批次以压缩延迟）。"""
+def click_physical(
+    px: int,
+    py: int,
+    button: str = "left",
+    clicks: int = 1,
+    speed_profile: str | None = None,
+) -> None:
+    """在指定物理像素坐标执行单/双击（合并定位与点击 SendInput 批次，并按 speed_profile 调整双击间隔）。"""
     enable_dpi_awareness()
     vr = get_virtual_screen_rect()
     ax, ay = physical_to_sendinput_abs(px, py, vr)
@@ -305,19 +370,26 @@ def click_physical(px: int, py: int, button: str = "left", clicks: int = 1) -> N
             INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
         ]
     )
-    for _ in range(1, n_clicks):
-        time.sleep(0.015)
-        _send_inputs(
-            [
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down)),
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
-            ]
-        )
+    if n_clicks > 1:
+        gap_sec = float(_resolve_speed_profile_params(speed_profile).get("double_click_gap_sec", 0.015))
+        for _ in range(1, n_clicks):
+            time.sleep(gap_sec)
+            _send_inputs(
+                [
+                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=down)),
+                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=up)),
+                ]
+            )
 
 
 def _check_failsafe(failsafe: FailsafeMonitor | None, action_name: str) -> None:
     """检查 Failsafe 急停状态；一旦触发则抛出 RuntimeError 以便及时中止并释放按键。"""
-    if failsafe is not None and failsafe.is_tripped():
+    if failsafe is None:
+        return
+    raise_fn = getattr(failsafe, "raise_if_tripped", None)
+    if callable(raise_fn):
+        raise_fn()
+    if callable(getattr(failsafe, "is_tripped", None)) and failsafe.is_tripped():
         raise RuntimeError(f"Failsafe 急停已激活，已中止 {action_name}。")
 
 
@@ -355,9 +427,14 @@ def drag_physical(
     steps: int = 10,
     on_step: Callable[[int, int], None] | None = None,
     failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
 ) -> None:
-    """从物理起点平滑拖拽到物理终点（支持 Failsafe 急停提前中止并释放鼠标）。"""
-    n_steps = max(2, int(steps))
+    """从物理起点平滑拖拽到物理终点（支持 Failsafe 急停提前中止并释放鼠标，以及三档物理调速）。"""
+    params = _resolve_speed_profile_params(speed_profile)
+    effective_steps = int(params.get("drag_steps", steps)) if (speed_profile is not None and steps == 10) else steps
+    n_steps = max(2, int(effective_steps))
+    step_sleep = float(params.get("step_sleep_sec", 0.004))
+
     _check_failsafe(failsafe, "drag")
     move_physical(sx, sy)
     _sleep_with_failsafe(0.005, failsafe, "drag")
@@ -374,7 +451,7 @@ def drag_physical(
                     on_step(ix, iy)
                 except Exception:
                     pass
-            _sleep_with_failsafe(0.004, failsafe, "drag")
+            _sleep_with_failsafe(step_sleep, failsafe, "drag")
     finally:
         _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTUP))])
 
@@ -414,14 +491,19 @@ def swipe_physical(
     steps: int = 16,
     on_step: Callable[[int, int], None] | None = None,
     failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
 ) -> None:
-    """平滑缓动滑屏手势（适配 scrcpy/Android 模拟器与触控列表滚动，支持 Failsafe 急停中止）。"""
-    ms = max(80, min(3000, int(duration_ms)))
-    n_steps = max(6, min(40, int(steps)))
+    """平滑缓动滑屏手势（适配 scrcpy/Android 模拟器与触控列表滚动，支持 Failsafe 急停与三档物理调速）。"""
+    params = _resolve_speed_profile_params(speed_profile)
+    effective_steps = int(params.get("swipe_steps", steps)) if (speed_profile is not None and steps == 16) else steps
+    settle_scale = float(params.get("settle_scale", 1.0))
+    min_ms = 40 if speed_profile is not None else 80
+    ms = max(min_ms, min(3000, int(round(int(duration_ms) * settle_scale))))
+    n_steps = max(6, min(40, int(effective_steps)))
     step_delay = (ms / 1000.0) / n_steps
     _check_failsafe(failsafe, "swipe")
     move_physical(sx, sy)
-    _sleep_with_failsafe(0.015, failsafe, "swipe")
+    _sleep_with_failsafe(0.015 * settle_scale, failsafe, "swipe")
     _check_failsafe(failsafe, "swipe")
     _send_inputs([INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dwFlags=MOUSEEVENTF_LEFTDOWN))])
     try:
@@ -519,11 +601,17 @@ def send_hotkey(keys: list[str], failsafe: FailsafeMonitor | None = None) -> Non
         _emit()
 
 
-def send_unicode_text(text: str, failsafe: FailsafeMonitor | None = None) -> None:
+def send_unicode_text(
+    text: str,
+    failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
+) -> None:
     """Tier 2：通过 KEYEVENTF_UNICODE 逐 UTF-16 code unit 注入文本，完全绕过中文 IME。"""
     if not text:
         return
     _check_failsafe(failsafe, "type_text")
+    settle_scale = float(_resolve_speed_profile_params(speed_profile).get("settle_scale", 1.0))
+    batch_sleep = 0.002 * settle_scale
     utf16 = text.encode("utf-16-le")
     events: list[INPUT] = []
     for i in range(0, len(utf16), 2):
@@ -557,7 +645,7 @@ def send_unicode_text(text: str, failsafe: FailsafeMonitor | None = None) -> Non
         _check_failsafe(failsafe, "type_text")
         offset = end
         if offset < total:
-            _sleep_with_failsafe(0.002, failsafe, "type_text")
+            _sleep_with_failsafe(batch_sleep, failsafe, "type_text")
 
 
 def _open_clipboard_with_retry(retries: int = 5, delay_sec: float = 0.015) -> bool:
@@ -654,9 +742,14 @@ _ORIG_CLIPBOARD_HAS_NON_TEXT = _clipboard_has_non_text_data
 _ORIG_SET_CLIPBOARD_TEXT = _set_clipboard_text
 
 
-def paste_text_with_restore(text: str, failsafe: FailsafeMonitor | None = None) -> bool:
+def paste_text_with_restore(
+    text: str,
+    failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
+) -> bool:
     """Tier 3：互斥锁保护下备份剪贴板、写入 CF_UNICODETEXT、回读核验、Ctrl+V 并校验序列号后安全恢复。"""
     _check_failsafe(failsafe, "paste")
+    settle_scale = float(_resolve_speed_profile_params(speed_profile).get("settle_scale", 1.0))
     windll = getattr(ctypes, "windll", None)
     user32 = getattr(windll, "user32", None) if windll is not None else None
     with _CLIPBOARD_LOCK:
@@ -678,10 +771,10 @@ def paste_text_with_restore(text: str, failsafe: FailsafeMonitor | None = None) 
         try:
             _check_failsafe(failsafe, "paste")
             release_all_inputs()
-            _sleep_with_failsafe(0.015, failsafe, "paste")
+            _sleep_with_failsafe(0.015 * settle_scale, failsafe, "paste")
             _check_failsafe(failsafe, "paste")
-            _call_with_optional_failsafe(send_hotkey, ["ctrl", "v"], failsafe=failsafe)
-            _sleep_with_failsafe(0.15, failsafe, "paste")
+            _call_with_optional_kwargs(send_hotkey, ["ctrl", "v"], failsafe=failsafe)
+            _sleep_with_failsafe(0.15 * settle_scale, failsafe, "paste")
             return True
         finally:
             try:
@@ -702,6 +795,7 @@ def type_text(
     ref_node: UiaNode | None = None,
     clear_before_typing: bool = False,
     failsafe: FailsafeMonitor | None = None,
+    speed_profile: str | None = None,
 ) -> str:
     """中文 IME 三级降级输入：UIA ValuePattern -> KEYEVENTF_UNICODE -> Clipboard Paste。"""
     _check_failsafe(failsafe, "type_text")
@@ -718,14 +812,20 @@ def type_text(
 
     if m == "paste":
         if _clipboard_has_non_text_data():
-            _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
+            _call_with_optional_kwargs(
+                send_unicode_text, text, failsafe=failsafe, speed_profile=speed_profile
+            )
             return "unicode"
-        if _call_with_optional_failsafe(paste_text_with_restore, text, failsafe=failsafe):
+        if _call_with_optional_kwargs(
+            paste_text_with_restore, text, failsafe=failsafe, speed_profile=speed_profile
+        ):
             return "paste"
         raise RuntimeError("剪贴板中转输入失败。")
 
     if m == "unicode":
-        _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
+        _call_with_optional_kwargs(
+            send_unicode_text, text, failsafe=failsafe, speed_profile=speed_profile
+        )
         return "unicode"
 
     # auto 三级降级：仅在允许清空或控件当前为空时尝试 UIA SetValue，防止误覆盖已有内容
@@ -740,10 +840,16 @@ def type_text(
                 return "uia"
 
     if len(text) <= 300 or _clipboard_has_non_text_data():
-        _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
+        _call_with_optional_kwargs(
+            send_unicode_text, text, failsafe=failsafe, speed_profile=speed_profile
+        )
         return "unicode"
 
-    if _call_with_optional_failsafe(paste_text_with_restore, text, failsafe=failsafe):
+    if _call_with_optional_kwargs(
+        paste_text_with_restore, text, failsafe=failsafe, speed_profile=speed_profile
+    ):
         return "paste"
-    _call_with_optional_failsafe(send_unicode_text, text, failsafe=failsafe)
+    _call_with_optional_kwargs(
+        send_unicode_text, text, failsafe=failsafe, speed_profile=speed_profile
+    )
     return "unicode"

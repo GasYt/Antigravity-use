@@ -61,9 +61,9 @@
 | :--- | :--- | :--- |
 | **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL (with Chromium/Electron `WM_GETOBJECT` wake-up & macOS menu traversal) + Incremental Diff (94%+ smaller) + WinEvent / macOS Window-Stack Hot Cache + Warm-Pipe Offline OCR (WinRT ~12.5ms / Vision) + HD `crop_box`** |
 | **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` (with GPU black/transparent frame fallback to `PW_DEFAULT`/`mss`) / macOS `ScreenCaptureKit` & `Quartz CGWindow` capture + focus-free control + bottom-right PiP live preview workbench** |
-| **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, plus **local dynamic semantic selectors** (`match_name`/`match_role`) for millisecond popup-menu combos |
-| **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → non-text-safe clipboard restore** |
-| **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor** (dockless macOS GUI Helper + Retina 2x); **Soft Yield** on physical mouse move (no deadlock) + **Single/Double `Esc` graded control** + `safety_decision` |
+| **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with & surpassing OpenAI Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, **3-tier `speed_profile` (`deliberate`/`balanced`/`fast`)**, **local dynamic semantic selectors**, plus **speculative step assertions (`expect_window_title`/`expect_node_name`)** |
+| **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → dual-platform non-text-safe clipboard restore** |
+| **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor** (dockless macOS GUI Helper + Retina 2x); **Dual-modal mouse + keyboard Soft Yield** (mouse move or foreground typing gracefully yields `yielded_to_user`, background ops stay undisturbed) + **Single/Double `Esc` graded control** + `safety_decision` |
 
 ---
 
@@ -194,10 +194,10 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | **`computer_observe`** | Capture incremental-diff (`diff=true`) compact UIA DSL (with WinEvent hot cache & native offline OCR fallback) + optional `PrintWindow` / `crop_box` HD JPEG screenshot | `target`, `compact`, `diff`, `ocr_fallback`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
-| **`computer_act`** | Execute atomic `type_text_at`, `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, On-Screen Aurora Annotations (`annotate`/`clear_annotations`), dynamic selectors, & `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
-| **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms` + OCR fallback), soft yield, UI settle wait, & post-batch diff observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_act`** | Execute atomic `type_text_at`, `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, On-Screen Aurora Annotations (`annotate`/`clear_annotations`), dynamic selectors, `speed_profile`, speculative assertions, & `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `speed_profile`, `expect_window_title`, `expect_node_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms` + OCR fallback), step-level expectation assertions, 3-tier `speed_profile`, dual-modal soft yield, UI settle wait, & post-batch diff observation | `observation_id`, `steps[]` (with `speed_profile`, `expect_window_title`, `expect_node_name`), `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | Read-only enumeration of monitors (resolution, DPI scale, refresh rate) and visible top-level windows | `include_minimized`, `process_filter` |
-| **`computer_policy`** | Manage 16 policy, `@App` Scope Pinning & MCP App sidebar console (`ui://agyuse/console.html`) ops: allowlist, host protection, confirm mode/keywords, HUD/cursor/PiP preview (`release_hud`, `pin_target`, `unpin_target`), auto-focus, & Failsafe | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | Manage 16 policy ops, `@App` Scope Pinning, `telemetry`, & MCP App sidebar console (`ui://agyuse/console.html`): allowlist, host protection, confirm mode/keywords, `speed_profile`/`control_keywords` tuning, HUD/cursor/PiP preview, auto-focus, & Failsafe | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
 <summary>Click to expand all 21 <code>computer_act</code> actions &amp; 16 <code>computer_policy</code> operations</summary>
@@ -235,34 +235,37 @@ flowchart TD
 ```
 
 ### Key Safeguards
-- **Soft Human Yield & Single/Double `Esc` Graded Control**: When the user moves the physical mouse away from the agent's registered point (`human_yield_threshold_px: 32`, `human_yield_grace_ms: 280`), AGYUse gracefully yields control (`status: "yielded_to_user"`) without writing a deadlock file. Under the default `failsafe_esc_mode: "double_lock"`, a single `Esc` triggers a lightweight soft interrupt (`soft_interrupted`), while a double-tap `Esc` within `450ms` (or moving into the top-left 4px corner) engages the hard `failsafe.lock` (`"single_lock"` mode is also supported).
-- **Automatic Amber Confirm Pre-Highlight**: Any action returning `safety_decision: "require_confirmation"` automatically highlights the target region with an amber `confirm` overlay (`"⚠ 待确认操作"`) and updates the HUD status.
-- **Host Protection**: `protect_host_app` is enabled by default so the agent cannot click permission prompts inside `Antigravity.exe` itself.
-- **Confirmation Tier**: Terminals and IDEs trigger Antigravity's native `ask` confirmation rather than hard-blocking, or can be tuned via `auto_approve_confirm_tier: true`.
+- **Dual-Modal Soft Human Yield & Single/Double `Esc` Graded Control**: During foreground control windows, when the user moves the physical mouse away from the agent's registered point (`human_yield_threshold_px: 32`, `human_yield_grace_ms: 280`) or presses a non-`Esc` physical typing/navigation key (`human_keyboard_yield_enabled: true`, strictly detecting `0x8000` rising edges while suppressing agent-injected keys), AGYUse gracefully yields control (`status: "yielded_to_user"`) without writing a deadlock file (background focus-free actions remain completely undisturbed by foreground typing). Under the default `failsafe_esc_mode: "double_lock"`, a single `Esc` triggers a lightweight soft interrupt (`soft_interrupted`), while a double-tap `Esc` within `450ms` (or moving into the top-left 4px corner) engages the hard `failsafe.lock` (`"single_lock"` mode is also supported).
+- **Destructive Control Semantic Checkpoint & Amber Pre-Highlight**: Beyond window title and hotkey guards, clicks/typing targeting irreversible controls matching `confirm_control_keywords` (e.g., `"permanently delete"`, `"empty recycle bin"`, `"format disk"`, `"confirm payment"`, `"永久删除"`, `"清空回收站"`) are intercepted in both `PreToolUse` Hook and `PolicyEngine`, returning `safety_decision: "require_confirmation"` with an amber `confirm` overlay (`"⚠ 待确认操作"`).
+- **Host Protection**: `protect_host_app` is enabled by default so the agent cannot click permission prompts inside `Antigravity.exe` / `antigravity` itself.
+- **Confirmation Tier**: Cross-platform terminals and IDEs (Windows `pwsh.exe`/`cmd.exe`/`code.exe`, macOS `terminal`/`iterm2`/`code`, etc.) trigger Antigravity's native `ask` confirmation rather than hard-blocking, or can be tuned via `auto_approve_confirm_tier: true`.
 
 <details>
-<summary>Click to expand default security configuration (<code>policy.json</code>)</summary>
+<summary>Click to expand cross-platform default security configuration (<code>policy.json</code>)</summary>
 
-Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json` in standalone mode):
+Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json` / `~/.agyuse/policy.json` in standalone mode) with cross-platform Windows + macOS defaults and Skydive-aligned pacing/telemetry settings:
 
 ```json
 {
   "allowlist": [
     "notepad.exe", "calc.exe", "mspaint.exe", "explorer.exe",
-    "msedge.exe", "chrome.exe", "firefox.exe",
-    "winword.exe", "excel.exe", "powerpnt.exe"
+    "msedge.exe", "chrome.exe", "firefox.exe", "winword.exe", "excel.exe", "powerpnt.exe",
+    "textedit", "calculator", "preview", "finder", "notes", "safari",
+    "google chrome", "firefox", "microsoft edge", "pages", "numbers", "keynote"
   ],
   "confirm_required": [
     "pwsh.exe", "powershell.exe", "cmd.exe", "wt.exe", "windowsterminal.exe",
-    "code.exe", "cursor.exe", "devenv.exe",
-    "regedit.exe", "taskmgr.exe", "mmc.exe", "control.exe", "systemsettings.exe"
+    "code.exe", "cursor.exe", "devenv.exe", "regedit.exe", "taskmgr.exe",
+    "terminal", "iterm2", "code", "cursor", "system settings", "activity monitor", "keychain access"
   ],
-  "host_processes": ["antigravity.exe"],
+  "host_processes": ["antigravity", "antigravity.exe"],
   "protect_host_app": true,
   "auto_approve_confirm_tier": false,
   "confirm_mode": "balanced",
   "confirm_hotkeys": [],
   "confirm_title_keywords": ["支付", "收银台", "付款", "checkout", "payment", "billing", "2fa", "两步验证", "双因素", "授权登录"],
+  "confirm_control_keywords": ["永久删除", "清空回收站", "格式化磁盘", "确认支付", "立即转账", "permanently delete", "empty recycle bin", "format disk", "confirm payment"],
+  "speed_profile": "balanced",
   "visual_indicator": true,
   "ambient_hud": true,
   "cursor_smooth_move": true,
@@ -271,6 +274,7 @@ Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json`
   "failsafe_hotkey": "esc",
   "failsafe_corner": true,
   "human_yield_enabled": true,
+  "human_keyboard_yield_enabled": true,
   "human_yield_threshold_px": 32,
   "human_yield_grace_ms": 280,
   "failsafe_esc_mode": "double_lock",
@@ -312,8 +316,8 @@ Antigravity-use/
 # Install dev dependencies (including pytest, ruff, pytest-cov)
 uv sync --python 3.12 --extra dev
 
-# Run static lint check
-uv run --no-sync --python 3.12 ruff check hooks tests
+# Run static lint check (covering core src, hooks, and tests)
+uv run --no-sync --python 3.12 ruff check src hooks tests
 
 # Run all unit and contract tests
 uv run --no-sync --python 3.12 pytest -v
@@ -323,7 +327,7 @@ $env:AGYUSE_RUN_LIVE_TESTS = "1"
 uv run --no-sync --python 3.12 pytest -v
 ```
 
-See [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
+See [OpenAI Skydive Benchmark & Repository Audit](docs/SKYDIVE_BENCHMARK_AND_AUDIT.md), [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md), and [Security Policy](SECURITY.md).
 
 ---
 

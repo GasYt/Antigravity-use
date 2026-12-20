@@ -61,9 +61,9 @@
 | :--- | :--- | :--- |
 | **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL（含 Chromium/Electron `WM_GETOBJECT` 唤醒与 macOS 菜单穿透）+ 增量差分（多轮省 94%+）+ WinEvent / macOS 窗口栈热缓存 + 热管道离线 OCR（WinRT ~12.5ms / Vision）+ 按需 `crop_box`** |
 | **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow`（含 GPU 坏帧自动回退 `PW_DEFAULT`/`mss`）/ macOS `ScreenCaptureKit` & `Quartz CGWindow` 后台抓屏 + 无焦点操控 + 右下角 PiP 画中画实时预览浮窗** |
-| **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Skydive / Codex / Google Computer Use**：原子 `type_text_at`、`long_press`、`swipe`、`go_back`/`go_forward`，以及 **`match_name`/`match_role` 本地动态选择器**实现弹出菜单毫秒级连招 |
-| **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 剪贴板无损恢复** |
-| **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**（macOS 独立无 Dock GUI Helper + Retina 2x）；**物理鼠标柔性让权**（`yielded_to_user` 不写死锁）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
+| **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对标超越 OpenAI Skydive / Codex / Google Computer Use**：原子 `type_text_at`、`long_press`、`swipe`、`go_back`/`go_forward`、**三档物理节奏引擎 `speed_profile`（`deliberate`/`balanced`/`fast`）**、**本地动态语义选择器** + **步骤级预期断言熔断（`expect_window_title`/`expect_node_name`）** |
+| **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 双平台非文本保护剪贴板无损恢复** |
+| **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**（macOS 独立无 Dock GUI Helper + Retina 2x）；**键鼠双模态物理柔性让权**（鼠标偏离或前台打字均平滑 `yielded_to_user`，后台免打扰）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
 
 ---
 
@@ -194,10 +194,10 @@ chmod +x install.sh && ./install.sh
 | 工具 | 职责 | 关键参数 |
 | :--- | :--- | :--- |
 | **`computer_observe`** | 采集增量差分紧凑 UIA DSL（含 WinEvent 热缓存与原生离线 OCR 兜底）并按需 `PrintWindow` / `crop_box` 局部高清截屏 | `target`, `compact`, `diff`, `ocr_fallback`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
-| **`computer_act`** | 单步受控交互：原子输入（`type_text_at`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、屏幕极光圈注（`annotate`/`clear_annotations`）、动态选择器与 `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
-| **`computer_batch`** | 顺序执行最多 12 步动作，支持本地动态语义选择器（`match_name`/`match_role`/`wait_appear_ms` + OCR 兜底）、柔性让权、UI 稳态等待与末步增量差分观测 | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_act`** | 单步受控交互：原子输入（`type_text_at`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、屏幕极光圈注（`annotate`/`clear_annotations`）、动态选择器、三档调速与预期断言 | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `speed_profile`, `expect_window_title`, `expect_node_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | 顺序执行最多 12 步动作，支持本地动态语义选择器（`match_name`/`match_role`/`wait_appear_ms` + OCR 兜底）、步骤级预期断言熔断、三档节奏调速、键鼠双模态柔性让权与末步增量差分观测 | `observation_id`, `steps[]`（含 `speed_profile`, `expect_window_title`, `expect_node_name`）, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放、刷新率）与可见顶层窗口 | `include_minimized`, `process_filter` |
-| **`computer_policy`** | 16 项策略、`@App` 靶向围栏与侧边栏控制台（`ui://agyuse/console.html`）：白名单、宿主保护、确认模式/关键词、HUD/虚拟小鼠标/PiP 预览（含免确认 `release_hud`/`pin_target`）、自动聚焦、Failsafe 热键与解锁 | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | 16 项策略、`@App` 靶向围栏、性能遥测（`telemetry`）与侧边栏控制台（`ui://agyuse/console.html`）：白名单、宿主保护、确认模式/关键词、三档调速配置（可选 `speed_profile`/`control_keywords`）、HUD/虚拟小鼠标/PiP 预览、自动聚焦与 Failsafe 解锁 | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
 <summary>点击展开 <code>computer_act</code> 全部 21 种动作与 <code>computer_policy</code> 16 项操作清单</summary>
@@ -235,34 +235,37 @@ flowchart TD
 ```
 
 ### 核心安全机制
-- **人机共驾柔性让权（Soft Yield）与单/双击 `Esc` 分级控制**：执行前台鼠标操作期间若用户主动移动物理鼠标偏离目标（默认阈值 `32px`、宽限期 `280ms`），AGYUse 立即优雅让出控制权（`status: "yielded_to_user"`，绝不写死锁文件）；默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次，**`450ms` 内双击 `Esc`** 或移入虚拟桌面外角 4px 热区方才触发全局 `failsafe.lock` 硬锁定（也支持配置为 `"single_lock"`）。
-- **高危预确认自动琥珀圈注**：当动作触发 `safety_decision: "require_confirmation"` 时，自动在目标区域绘制 `confirm` 琥珀金警示框（`"⚠ 待确认操作"`）并将 HUD 切换为等待确认提示。
-- **宿主保护**：`protect_host_app` 默认开启，防止 Agent 操控 `Antigravity.exe` 自己点击权限确认按钮；可按需手动关闭。
-- **需确认层**：终端与 IDE 不再硬阻断，写入时默认唤醒 Antigravity `ask` 确认（支持一次允许或“始终允许”），也可配置 `auto_approve_confirm_tier: true`。
+- **键鼠双模态柔性让权（Soft Yield）与单/双击 `Esc` 分级控制**：前台操控窗口期内，若用户主动移动物理鼠标偏离目标（默认阈值 `32px`、宽限期 `280ms`）或敲击非 `Esc` 物理键盘打字/导航键接管（`human_keyboard_yield_enabled: true`，严格检测 `0x8000` 上升沿并屏蔽 Agent 自注入按键），AGYUse 立即优雅让出控制权（`status: "yielded_to_user"`，绝不写死锁文件；后台无焦点并发模式免受前台打字干扰）；默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次，**`450ms` 内双击 `Esc`** 或移入虚拟桌面外角 4px 热区方才触发全局 `failsafe.lock` 硬锁定（也支持配置为 `"single_lock"`）。
+- **高危控件语义检查点与自动琥珀圈注**：除窗口标题与受控热键外，点击/输入目标命中 `confirm_control_keywords`（如“永久删除”“清空回收站”“格式化磁盘”“确认支付”等不可逆控件）时同样在 `PreToolUse` Hook 与进程内双层拦截并返回 `safety_decision: "require_confirmation"`，自动在目标区域绘制 `confirm` 琥珀金警示框（`"⚠ 待确认操作"`）。
+- **宿主保护**：`protect_host_app` 默认开启，防止 Agent 操控 `Antigravity.exe` / `antigravity` 自己点击权限确认按钮；可按需手动关闭。
+- **需确认层**：双平台终端与 IDE（Windows `pwsh.exe`/`cmd.exe`/`code.exe`、macOS `terminal`/`iterm2`/`code` 等）写入时默认唤醒 Antigravity `ask` 确认（支持一次允许或“始终允许”），也可配置 `auto_approve_confirm_tier: true`。
 
 <details>
-<summary>点击展开默认安全策略配置（<code>policy.json</code>）</summary>
+<summary>点击展开跨平台默认安全策略配置（<code>policy.json</code>）</summary>
 
-策略持久化存储在 `%PLUGIN_DATA%\policy.json`（独立运行时为 `%USERPROFILE%\.agyuse\policy.json`）：
+策略持久化存储在 `%PLUGIN_DATA%\policy.json`（独立运行时为 `%USERPROFILE%\.agyuse\policy.json` 或 `~/.agyuse/policy.json`），默认内置 Windows + macOS 双平台应用分级与 Skydive 对标调速/遥测参数：
 
 ```json
 {
   "allowlist": [
     "notepad.exe", "calc.exe", "mspaint.exe", "explorer.exe",
-    "msedge.exe", "chrome.exe", "firefox.exe",
-    "winword.exe", "excel.exe", "powerpnt.exe"
+    "msedge.exe", "chrome.exe", "firefox.exe", "winword.exe", "excel.exe", "powerpnt.exe",
+    "textedit", "calculator", "preview", "finder", "notes", "safari",
+    "google chrome", "firefox", "microsoft edge", "pages", "numbers", "keynote"
   ],
   "confirm_required": [
     "pwsh.exe", "powershell.exe", "cmd.exe", "wt.exe", "windowsterminal.exe",
-    "code.exe", "cursor.exe", "devenv.exe",
-    "regedit.exe", "taskmgr.exe", "mmc.exe", "control.exe", "systemsettings.exe"
+    "code.exe", "cursor.exe", "devenv.exe", "regedit.exe", "taskmgr.exe",
+    "terminal", "iterm2", "code", "cursor", "system settings", "activity monitor", "keychain access"
   ],
-  "host_processes": ["antigravity.exe"],
+  "host_processes": ["antigravity", "antigravity.exe"],
   "protect_host_app": true,
   "auto_approve_confirm_tier": false,
   "confirm_mode": "balanced",
   "confirm_hotkeys": [],
   "confirm_title_keywords": ["支付", "收银台", "付款", "checkout", "payment", "billing", "2fa", "两步验证", "双因素", "授权登录"],
+  "confirm_control_keywords": ["永久删除", "清空回收站", "格式化磁盘", "确认支付", "立即转账", "permanently delete", "empty recycle bin", "format disk", "confirm payment"],
+  "speed_profile": "balanced",
   "visual_indicator": true,
   "ambient_hud": true,
   "cursor_smooth_move": true,
@@ -271,6 +274,7 @@ flowchart TD
   "failsafe_hotkey": "esc",
   "failsafe_corner": true,
   "human_yield_enabled": true,
+  "human_keyboard_yield_enabled": true,
   "human_yield_threshold_px": 32,
   "human_yield_grace_ms": 280,
   "failsafe_esc_mode": "double_lock",
@@ -312,8 +316,8 @@ Antigravity-use/
 # 安装开发依赖（含 pytest、ruff、pytest-cov）
 uv sync --python 3.12 --extra dev
 
-# 运行静态代码检查
-uv run --no-sync --python 3.12 ruff check hooks tests
+# 运行静态代码检查（覆盖核心源码 src、Hook 与测试）
+uv run --no-sync --python 3.12 ruff check src hooks tests
 
 # 运行全部无副作用单元测试与契约测试
 uv run --no-sync --python 3.12 pytest -v
@@ -323,7 +327,7 @@ $env:AGYUSE_RUN_LIVE_TESTS = "1"
 uv run --no-sync --python 3.12 pytest -v
 ```
 
-欢迎阅读 [贡献指南](CONTRIBUTING.md)、[更新日志](CHANGELOG.md) 与 [安全政策](SECURITY.md)。
+欢迎阅读 [OpenAI Skydive 对标与全仓库审计报告](docs/SKYDIVE_BENCHMARK_AND_AUDIT.md)、[贡献指南](CONTRIBUTING.md)、[更新日志](CHANGELOG.md) 与 [安全政策](SECURITY.md)。
 
 ---
 

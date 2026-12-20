@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,24 @@ from agyuse.policy import WindowInfo
 
 _PIN_WRITE_LOCK = threading.Lock()
 _GW_OWNER = 4
+
+
+def _configure_win32_prototypes() -> None:
+    """配置 Win32 GetWindow 64 位安全 ctypes 原型，避免高位 HWND 符号截断或溢出。"""
+    if sys.platform != "win32":
+        return
+    try:
+        windll = getattr(ctypes, "windll", None)
+        u32 = getattr(windll, "user32", None) if windll is not None else None
+        get_win = getattr(u32, "GetWindow", None)
+        if get_win is not None:
+            get_win.argtypes = [wintypes.HWND, wintypes.UINT]
+            get_win.restype = wintypes.HWND
+    except Exception:
+        pass
+
+
+_configure_win32_prototypes()
 _MODAL_DIALOG_TITLE_KEYWORDS: tuple[str, ...] = (
     "另存为",
     "打开",
@@ -49,6 +68,12 @@ def _is_owned_by_target_hwnd(win_hwnd: int, target_hwnd: int) -> bool:
         get_win = getattr(u32, "GetWindow", None)
         if not callable(get_win):
             return False
+        if getattr(get_win, "argtypes", None) is None:
+            try:
+                get_win.argtypes = [wintypes.HWND, wintypes.UINT]
+                get_win.restype = wintypes.HWND
+            except Exception:
+                pass
         cur = int(win_hwnd)
         for _ in range(6):
             owner = int(get_win(cur, _GW_OWNER) or 0)

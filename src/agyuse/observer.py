@@ -185,9 +185,15 @@ class ObservationSnapshot:
 class ObservationStore:
     """线程安全的内存环形感知租约缓存，防止陈旧坐标误操作。"""
 
-    def __init__(self, max_entries: int = 20, default_ttl_sec: float = 30.0) -> None:
+    def __init__(
+        self,
+        max_entries: int = 20,
+        default_ttl_sec: float = 30.0,
+        persist_to_disk: bool | None = None,
+    ) -> None:
         self._max_entries = max_entries
         self._default_ttl = default_ttl_sec
+        self._persist_to_disk = persist_to_disk
         self._lock = threading.RLock()
         self._seq: int = 0
         self._items: OrderedDict[str, ObservationSnapshot] = OrderedDict()
@@ -195,8 +201,12 @@ class ObservationStore:
     def _sync_recent_observations_to_disk(
         self, snapshot_items: list[ObservationSnapshot], mono_now: float
     ) -> None:
-        """将未过期的观测摘要原子写入磁盘，供 PreToolUse Hook 校验真实目标窗口。"""
-        if not (os.environ.get("PLUGIN_DATA", "").strip() or (Path.home() / ".agyuse").exists()):
+        """将未过期的观测摘要原子写入磁盘，供 PreToolUse Hook 校验真实目标窗口与高危控件名称。"""
+        if self._persist_to_disk is False:
+            return
+        if self._persist_to_disk is None and not (
+            os.environ.get("PLUGIN_DATA", "").strip() or (Path.home() / ".agyuse").exists()
+        ):
             return
         try:
             epoch_now = time.time()
@@ -211,6 +221,11 @@ class ObservationStore:
                     "target_process": s.target_process,
                     "target_title": s.target_title,
                     "expires_epoch": epoch_now + remaining_ttl,
+                    "node_names": {
+                        rid: n.name[:80]
+                        for rid, n in s.nodes.items()
+                        if n.name and not n.is_password
+                    },
                 }
             target_path = get_data_dir(ensure_exists=True) / "recent_observations.json"
             tmp_path = target_path.with_name(
@@ -827,6 +842,36 @@ class Observer:
         self._annotation_overlay = annotation_overlay
         self._hot_cache = hot_cache if hot_cache is not None else HotObservationCache()
         self._pip_overlay = pip_overlay
+        # O4：线程安全观测延迟遥测统计
+        self._telemetry_lock = threading.Lock()
+        self._observe_count: int = 0
+        self._total_observe_ms: float = 0.0
+        self._last_observe_ms: float = 0.0
+
+    def _record_observe_latency(self, elapsed_ms: float) -> None:
+        """记录单次观测耗时（毫秒）。"""
+        with self._telemetry_lock:
+            self._observe_count += 1
+            self._total_observe_ms += float(elapsed_ms)
+            self._last_observe_ms = float(elapsed_ms)
+
+    def get_telemetry(self) -> dict[str, Any]:
+        """返回观测耗时与热缓存命中遥测快照。"""
+        with self._telemetry_lock:
+            cnt = self._observe_count
+            avg_ms = round(self._total_observe_ms / cnt, 3) if cnt > 0 else 0.0
+            last_ms = round(self._last_observe_ms, 3)
+        cache_tel = (
+            self._hot_cache.telemetry()
+            if self._hot_cache is not None and hasattr(self._hot_cache, "telemetry")
+            else {"hits": 0, "misses": 0, "invalidations": 0, "hit_rate": 0.0, "entries": 0}
+        )
+        return {
+            "observe_count": cnt,
+            "last_observe_ms": last_ms,
+            "avg_observe_ms": avg_ms,
+            "hot_cache": cache_tel,
+        }
 
     def observe(
         self,
@@ -843,16 +888,23 @@ class Observer:
         ocr_fallback: Literal["auto", "always", "off"] | None = None,
     ) -> tuple[dict, bytes | None]:
         """执行一次桌面观测，返回 (结构化元数据字典, 可选 JPEG 字节流)。"""
+        t0 = time.perf_counter()
         enable_dpi_awareness()
         try:
             target_rect, target_hwnd, monitor, target_win = _resolve_target(target)
         except TargetResolutionError as exc:
-            return {
+            elapsed_err_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            self._record_observe_latency(elapsed_err_ms)
+            err_payload: dict[str, Any] = {
                 "ok": False,
                 "target": target,
                 "target_resolved": False,
                 "error": str(exc),
-            }, None
+            }
+            if not compact:
+                err_payload["elapsed_ms"] = elapsed_err_ms
+                err_payload["hot_cache_hit"] = False
+            return err_payload, None
         fg = get_foreground_window_info()
         bound_win = target_win or fg
         bound_hwnd = bound_win.hwnd if bound_win else 0
@@ -876,6 +928,7 @@ class Observer:
 
         nodes: list[UiaNode] = []
         uia_truncated = False
+        hot_cache_hit = False
         ocr_img: Image.Image | None = None
         capture_warning: str | None = None
         snapshot_rect = target_rect
@@ -896,6 +949,7 @@ class Observer:
 
                 if cached is not None:
                     nodes, uia_truncated = cached
+                    hot_cache_hit = True
                 else:
                     nodes, uia_truncated = capture_uia_tree(
                         target_hwnd=uia_hwnd,
@@ -944,6 +998,9 @@ class Observer:
                                 ocr_nodes = recognize_image_ocr(ocr_img, target_rect)
                                 if ocr_nodes:
                                     nodes = merge_uia_and_ocr_nodes(nodes, ocr_nodes)
+                                    if len(nodes) > max_nodes:
+                                        nodes = nodes[:max_nodes]
+                                        uia_truncated = True
                             except Exception:
                                 pass
 
@@ -1023,6 +1080,9 @@ class Observer:
             obs_signature=obs_signature,
         )
 
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        self._record_observe_latency(elapsed_ms)
+
         fs_status = self._failsafe.status()
         if compact:
             payload: dict = {
@@ -1068,6 +1128,8 @@ class Observer:
             "uia_nodes": [n.to_dict() for n in nodes],
             "uia_truncated": uia_truncated,
             "security_state": fs_status,
+            "elapsed_ms": elapsed_ms,
+            "hot_cache_hit": hot_cache_hit,
         }
         if capture_warning is not None:
             payload["capture_warning"] = capture_warning

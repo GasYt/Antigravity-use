@@ -19,6 +19,8 @@ from mcp.server.mcpserver import Image, MCPServer  # noqa: E402,I001
 from mcp.types import ToolAnnotations  # noqa: E402,I001
 
 from agyuse.config import (  # noqa: E402,I001
+    VALID_SPEED_PROFILES,
+    SpeedProfile,
     get_audit_log_path,
     load_policy_config,
     normalize_process_name,
@@ -189,6 +191,9 @@ class BatchStepModel(BaseModel):
     match_role: str | None = None
     match_automation_id: str | None = None
     wait_appear_ms: int = Field(default=1200, ge=0, le=10000)
+    speed_profile: SpeedProfile | None = None
+    expect_window_title: str | None = None
+    expect_node_name: str | None = None
 
 
 _hud = _PlatformOverlayHUD(idle_hide_sec=12.0)
@@ -228,7 +233,7 @@ def _on_failsafe_trip() -> None:
 
 
 _failsafe = FailsafeMonitor(on_trip_release_inputs=_on_failsafe_trip)
-_store = ObservationStore(max_entries=20, default_ttl_sec=30.0)
+_store = ObservationStore(max_entries=20, default_ttl_sec=30.0, persist_to_disk=True)
 _policy = PolicyEngine()
 _observer = Observer(
     store=_store,
@@ -405,6 +410,9 @@ def computer_act(
     match_role: str | None = None,
     match_automation_id: str | None = None,
     wait_appear_ms: int = 1200,
+    speed_profile: SpeedProfile | None = None,
+    expect_window_title: str | None = None,
+    expect_node_name: str | None = None,
     allow_focus_change: bool = False,
     observe_after: bool = False,
     include_screenshot: bool = False,
@@ -442,6 +450,9 @@ def computer_act(
         match_role=match_role,
         match_automation_id=match_automation_id,
         wait_appear_ms=wait_appear_ms,
+        speed_profile=speed_profile,
+        expect_window_title=expect_window_title,
+        expect_node_name=expect_node_name,
     )
     payload, jpeg_bytes = _executor.execute_action(
         observation_id=observation_id,
@@ -508,6 +519,9 @@ def computer_batch(
             match_role=s.match_role,
             match_automation_id=s.match_automation_id,
             wait_appear_ms=s.wait_appear_ms,
+            speed_profile=s.speed_profile,
+            expect_window_title=s.expect_window_title,
+            expect_node_name=s.expect_node_name,
         )
         for s in steps
     ]
@@ -555,6 +569,16 @@ def computer_windows(
             "failsafe": _failsafe.status(),
         }
     )
+
+
+def _collect_telemetry() -> dict[str, Any]:
+    """聚合 Observer、HotObservationCache 与 ActionExecutor 的性能遥测指标。"""
+    obs_tel = _observer.get_telemetry() if hasattr(_observer, "get_telemetry") else {}
+    act_tel = _executor.get_telemetry() if hasattr(_executor, "get_telemetry") else {}
+    return {
+        **(obs_tel if isinstance(obs_tel, dict) else {}),
+        **(act_tel if isinstance(act_tel, dict) else {}),
+    }
 
 
 def _build_policy_console_payload(
@@ -608,6 +632,8 @@ def _build_policy_console_payload(
         "confirm_mode": cfg.confirm_mode,
         "confirm_hotkeys": cfg.confirm_hotkeys,
         "confirm_title_keywords": cfg.confirm_title_keywords,
+        "confirm_control_keywords": getattr(cfg, "confirm_control_keywords", []),
+        "speed_profile": getattr(cfg, "speed_profile", "balanced"),
         "visual_indicator": cfg.visual_indicator,
         "ambient_hud": cfg.ambient_hud,
         "pip_preview": cfg.pip_preview,
@@ -620,6 +646,7 @@ def _build_policy_console_payload(
         "failsafe_hotkey": cfg.failsafe_hotkey,
         "failsafe_corner": cfg.failsafe_corner,
         "human_yield_enabled": cfg.human_yield_enabled,
+        "human_keyboard_yield_enabled": getattr(cfg, "human_keyboard_yield_enabled", True),
         "human_yield_threshold_px": cfg.human_yield_threshold_px,
         "human_yield_grace_ms": cfg.human_yield_grace_ms,
         "failsafe_esc_mode": cfg.failsafe_esc_mode,
@@ -628,12 +655,14 @@ def _build_policy_console_payload(
     if macos_perms is not None:
         raw_policy_dict["macos_permissions"] = macos_perms
 
+    telemetry_data = _collect_telemetry()
     console_state = build_console_state(
         policy_data=raw_policy_dict,
         failsafe_status=fs_for_console,
         pin_status=pin_status,
         windows=win_dicts,
         audit_log_path=audit_path,
+        telemetry=telemetry_data,
     )
 
     payload: dict[str, Any] = {
@@ -647,6 +676,7 @@ def _build_policy_console_payload(
         "windows": console_state["windows"],
         "audit_entries": console_state["audit_entries"],
         "audit_count": console_state["audit_count"],
+        "telemetry": console_state["telemetry"],
         "recent_audit": console_state["audit_entries"],
         "audit_log_path": str(audit_path),
     }
@@ -682,15 +712,14 @@ def computer_policy(
     reason: str | None = None,
     target_hwnd: int | None = None,
     target_title: str | None = None,
+    speed_profile: SpeedProfile | None = None,
+    control_keywords: list[str] | None = None,
 ) -> str:
     """查询或管理策略（白名单/宿主保护/HUD/PiP 预览/@App 靶向围栏/自动聚焦/Failsafe）。"""
     policy_path = getattr(_policy, "_config_path", None)
     pin_path = (policy_path.parent / "scope_pin.json") if policy_path is not None else None
     pin_mgr = ScopePinManager(path=pin_path)
     cfg = load_policy_config(policy_path)
-
-    if op == "get":
-        return _dumps(_build_policy_console_payload(cfg))
 
     def _invalid_policy_arg(error_msg: str, target_hint: str = "") -> str:
         """记录策略参数校验失败审计日志并返回统一错误 JSON。"""
@@ -699,6 +728,55 @@ def computer_policy(
             "computer_policy", op, None, False, "policy_invalid_arg", detail
         )
         return _dumps({"ok": False, "error": error_msg})
+
+    def _apply_optional_extensions() -> str | None:
+        """应用可选 speed_profile 与 control_keywords 扩展配置，非法参数返回错误 JSON 字符串。"""
+        changed = False
+        if speed_profile is not None:
+            if not isinstance(speed_profile, str):
+                return _invalid_policy_arg(
+                    "speed_profile 必须为 deliberate、balanced 或 fast",
+                    type(speed_profile).__name__,
+                )
+            sp_norm = speed_profile.strip().lower()
+            if sp_norm not in VALID_SPEED_PROFILES:
+                return _invalid_policy_arg(
+                    "speed_profile 必须为 deliberate、balanced 或 fast",
+                    str(speed_profile),
+                )
+            cfg.speed_profile = sp_norm
+            changed = True
+        if control_keywords is not None:
+            if not isinstance(control_keywords, (list, tuple, set)) or not all(
+                isinstance(k, str) for k in control_keywords
+            ):
+                return _invalid_policy_arg(
+                    "control_keywords 必须为字符串列表",
+                    type(control_keywords).__name__,
+                )
+            cfg.confirm_control_keywords = [
+                k.strip().lower() for k in control_keywords if k.strip()
+            ]
+            changed = True
+        if changed:
+            save_policy_config(cfg, path=policy_path)
+        return None
+
+    if op == "get":
+        if speed_profile is None and control_keywords is None:
+            return _dumps(_build_policy_console_payload(cfg))
+        err_json = _apply_optional_extensions()
+        if err_json is not None:
+            return err_json
+        _policy.write_audit_log(
+            "computer_policy",
+            "get",
+            None,
+            True,
+            "policy",
+            reason or f"speed_profile={cfg.speed_profile}",
+        )
+        return _dumps(_build_policy_console_payload(cfg, op_name="get"))
 
     if op == "allow_process":
         ok_proc, proc_or_err = _policy.validate_allow_process(process_name or "")
@@ -810,6 +888,13 @@ def computer_policy(
             return _invalid_policy_arg(str(exc), str(target_hwnd or process_name or target_title or ""))
     elif op == "unpin_target":
         pin_mgr.unpin()
+
+    if op not in ("release_hud", "reset_failsafe") and (
+        speed_profile is not None or control_keywords is not None
+    ):
+        err_json = _apply_optional_extensions()
+        if err_json is not None:
+            return err_json
 
     _policy.write_audit_log(
         "computer_policy",

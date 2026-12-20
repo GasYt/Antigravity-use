@@ -20,6 +20,38 @@ VK_ESCAPE = 0x1B
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 
+# 物理键盘接管探测覆盖的打字、编辑与导航键虚拟键码表（显式排除 VK_ESCAPE 与鼠标键）
+_TYPING_KEY_NAMES: dict[int, str] = {
+    0x08: "Backspace",
+    0x09: "Tab",
+    0x0D: "Enter",
+    0x20: "Space",
+    0x21: "PageUp",
+    0x22: "PageDown",
+    0x23: "End",
+    0x24: "Home",
+    0x25: "Left",
+    0x26: "Up",
+    0x27: "Right",
+    0x28: "Down",
+    0x2D: "Insert",
+    0x2E: "Delete",
+    **{vk: chr(vk) for vk in range(0x30, 0x3A)},
+    **{vk: chr(vk) for vk in range(0x41, 0x5B)},
+    **{vk: f"Num{vk - 0x60}" for vk in range(0x60, 0x6A)},
+    0xBA: ";",
+    0xBB: "=",
+    0xBC: ",",
+    0xBD: "-",
+    0xBE: ".",
+    0xBF: "/",
+    0xC0: "`",
+    0xDB: "[",
+    0xDC: "\\",
+    0xDD: "]",
+    0xDE: "'",
+}
+
 try:
     ctypes.windll.user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     ctypes.windll.user32.GetAsyncKeyState.restype = ctypes.c_short
@@ -43,6 +75,7 @@ class FailsafeMonitor:
         self._tripped = threading.Event()
         self._stop_thread = threading.Event()
         self._thread: threading.Thread | None = None
+        self._running: bool = False
         self._trip_reason: str = ""
         self._trip_time: str = ""
         # 避免 AGYUse 自身注入 VK_ESCAPE 时误触发 Failsafe
@@ -57,6 +90,8 @@ class FailsafeMonitor:
         self._agent_cursor_pos: tuple[int, int] | None = None
         self._agent_cursor_recorded_at: float = 0.0
         self._agent_cursor_grace_until: float = 0.0
+        self._agent_key_grace_until: float = 0.0
+        self._baseline_keys_down: set[int] = set()
         # 递增代数令牌：防止后台哨兵线程在 get_cursor_pos() 期间遭遇 clear/重新登记的 TOCTOU 竞态误报
         self._agent_cursor_epoch: int = 0
         self._human_yielded = threading.Event()
@@ -95,9 +130,11 @@ class FailsafeMonitor:
     def start(self) -> None:
         """启动后台哨兵线程（幂等）。"""
         if self._thread is not None and self._thread.is_alive():
+            self._running = True
             return
         self._drain_escape_latch()
         self._stop_thread.clear()
+        self._running = True
         self._thread = threading.Thread(
             target=self._watch_loop, name="AGYUseFailsafeMonitor", daemon=True
         )
@@ -105,6 +142,7 @@ class FailsafeMonitor:
 
     def stop(self) -> None:
         """停止后台哨兵线程。"""
+        self._running = False
         self._stop_thread.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.0)
@@ -125,13 +163,71 @@ class FailsafeMonitor:
                     self._self_escape_until, time.monotonic() + (grace_ms / 1000.0)
                 )
 
+    @staticmethod
+    def _sample_down_keys() -> set[int]:
+        """采样物理键盘实时按下状态（严格仅检测 0x8000 位，严禁读取 0x0001 历史锁存位）。"""
+        if sys.platform != "win32":
+            return set()
+        try:
+            windll = getattr(ctypes, "windll", None)
+            user32 = getattr(windll, "user32", None) if windll is not None else None
+            get_async = getattr(user32, "GetAsyncKeyState", None)
+            if not callable(get_async):
+                return set()
+            down: set[int] = set()
+            for vk in _TYPING_KEY_NAMES:
+                if int(get_async(vk)) & 0x8000:
+                    down.add(vk)
+            return down
+        except Exception:
+            return set()
+
+    def mark_agent_key_activity(self, grace_ms: int = 350) -> None:
+        """登记 Agent 按键活动抑制窗口并刷新按下键基线，避免自注入热键/文本误触发让权。"""
+        baseline = self._sample_down_keys()
+        now = time.monotonic()
+        with self._state_lock:
+            self._agent_key_grace_until = max(
+                self._agent_key_grace_until, now + max(0, int(grace_ms)) / 1000.0
+            )
+            self._baseline_keys_down = baseline
+
+    def _probe_physical_keyboard_typing(self) -> str:
+        """探测前台物理操控期内的物理键盘新按压上升沿（0x8000 False -> True）。"""
+        if not self._running:
+            return ""
+        if self._thread is not None and not self._thread.is_alive():
+            return ""
+
+        now = time.monotonic()
+        with self._state_lock:
+            if self._agent_cursor_pos is None:
+                return ""
+            if self._agent_cursor_recorded_at <= 0.0 or (now - self._agent_cursor_recorded_at) > 2.5:
+                return ""
+            if now < self._agent_cursor_grace_until or now < self._agent_key_grace_until:
+                return ""
+            captured_epoch = self._agent_cursor_epoch
+            baseline = set(self._baseline_keys_down)
+
+        current_down = self._sample_down_keys()
+        new_keys = current_down - baseline
+        with self._state_lock:
+            if self._agent_cursor_epoch == captured_epoch and self._agent_cursor_pos is not None:
+                self._baseline_keys_down = current_down
+        if not new_keys:
+            return ""
+        first_vk = min(new_keys)
+        return _TYPING_KEY_NAMES.get(first_vk, f"VK_{first_vk:02X}")
+
     def record_agent_cursor(self, x: int, y: int, grace_ms: int | None = None) -> None:
-        """登记 Agent 预期光标物理落点与移动宽限期，用于物理鼠标柔性让权比对。"""
+        """登记 Agent 预期光标物理落点与移动宽限期，用于物理键鼠柔性让权比对。"""
         if grace_ms is None:
             cfg = load_policy_config()
             resolved_grace_ms = int(getattr(cfg, "human_yield_grace_ms", 280))
         else:
             resolved_grace_ms = int(grace_ms)
+        baseline = self._sample_down_keys()
         now = time.monotonic()
         with self._state_lock:
             self._agent_cursor_epoch += 1
@@ -140,6 +236,7 @@ class FailsafeMonitor:
             self._agent_cursor_grace_until = max(
                 self._agent_cursor_grace_until, now + max(0, resolved_grace_ms) / 1000.0
             )
+            self._baseline_keys_down = baseline
 
     def clear_agent_cursor(self) -> None:
         """清除当前活跃 Agent 光标登记（单步/批处理结束后调用，避免空闲态误触发）。"""
@@ -148,6 +245,8 @@ class FailsafeMonitor:
             self._agent_cursor_pos = None
             self._agent_cursor_recorded_at = 0.0
             self._agent_cursor_grace_until = 0.0
+            self._agent_key_grace_until = 0.0
+            self._baseline_keys_down = set()
 
     @contextmanager
     def suppress_human_yield(self, grace_ms: int = 300):
@@ -168,7 +267,7 @@ class FailsafeMonitor:
                 )
 
     def check_human_yield(self, cfg: Any = None) -> bool:
-        """检查用户是否主动移动物理鼠标接管控制权；触发时仅记录柔性让权状态，绝不写磁盘死锁文件。"""
+        """检查用户是否主动移动物理鼠标或敲击物理键盘接管控制权；触发时仅记录柔性让权状态，绝不写磁盘死锁文件。"""
         if self._human_yielded.is_set():
             return True
         resolved_cfg = cfg if cfg is not None else load_policy_config()
@@ -187,13 +286,21 @@ class FailsafeMonitor:
             ax, ay = self._agent_cursor_pos
             captured_epoch = self._agent_cursor_epoch
             threshold = max(8, int(getattr(resolved_cfg, "human_yield_threshold_px", 32)))
+            kbd_window_ok = (
+                bool(getattr(resolved_cfg, "human_keyboard_yield_enabled", True))
+                and self._agent_cursor_recorded_at > 0.0
+                and (now - self._agent_cursor_recorded_at) <= 2.5
+                and now >= self._agent_key_grace_until
+            )
 
+        cx_cy: tuple[int, int] | None = None
         try:
             cx, cy = get_cursor_pos()
+            cx_cy = (int(cx), int(cy))
         except Exception:
-            return False
+            cx_cy = None
 
-        if math.hypot(cx - ax, cy - ay) >= float(threshold):
+        if cx_cy is not None and math.hypot(cx_cy[0] - ax, cx_cy[1] - ay) >= float(threshold):
             check_now = time.monotonic()
             with self._state_lock:
                 # 复核代数令牌、活跃状态与宽限期，杜绝释放锁期间 clear_agent_cursor 造成的跨调用误报
@@ -205,12 +312,34 @@ class FailsafeMonitor:
                     return False
                 if not self._human_yielded.is_set():
                     self._yield_reason = (
-                        f"检测到物理鼠标移动 ({cx},{cy}) 偏离 Agent 目标 ({ax},{ay}) 达到阈值 {threshold}px"
+                        f"检测到物理鼠标移动 ({cx_cy[0]},{cx_cy[1]}) 偏离 Agent 目标 ({ax},{ay}) 达到阈值 {threshold}px"
                     )
                     self._yield_time = datetime.now(timezone.utc).isoformat()
-                    self._yield_pos = (int(cx), int(cy))
+                    self._yield_pos = cx_cy
                     self._human_yielded.set()
             return True
+
+        if kbd_window_ok:
+            key_hit = self._probe_physical_keyboard_typing()
+            if key_hit:
+                check_now = time.monotonic()
+                with self._state_lock:
+                    if (
+                        self._agent_cursor_epoch != captured_epoch
+                        or self._agent_cursor_pos is None
+                        or check_now < self._agent_cursor_grace_until
+                        or check_now < self._agent_key_grace_until
+                    ):
+                        return False
+                    if not self._human_yielded.is_set():
+                        self._yield_reason = (
+                            f"检测到物理键盘输入 ({key_hit}) [keyboard]，AGYUse 已柔性让出控制权"
+                        )
+                        self._yield_time = datetime.now(timezone.utc).isoformat()
+                        self._yield_pos = cx_cy
+                        self._human_yielded.set()
+                return True
+
         return False
 
     def is_human_yielded(self) -> bool:
@@ -229,6 +358,8 @@ class FailsafeMonitor:
                 self._agent_cursor_pos = None
                 self._agent_cursor_recorded_at = 0.0
                 self._agent_cursor_grace_until = 0.0
+                self._agent_key_grace_until = 0.0
+                self._baseline_keys_down = set()
 
     def soft_interrupt(self, reason: str = "Single Esc pressed: soft interrupt") -> None:
         """触发单击 Esc 软中断（仅取消当前批次/等待，不写 failsafe.lock 全局锁死）。"""
@@ -397,31 +528,34 @@ class FailsafeMonitor:
         self.trip(f"Failsafe hotkey triggered ({hk})")
 
     def _watch_loop(self) -> None:
-        while not self._stop_thread.is_set():
-            try:
-                if not self._tripped.is_set():
-                    cfg = load_policy_config()
-                    if (
-                        sys.platform == "win32"
-                        and getattr(cfg, "failsafe_hotkey", "esc") == "esc"
-                        and not self._is_hotkey_method_patched()
-                    ):
-                        self._poll_win32_esc_edge(cfg)
-                    else:
-                        hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
-                        if hotkey_now and not self._prev_hotkey_down:
-                            self._process_hotkey_rising_edge(cfg)
-                        self._prev_hotkey_down = hotkey_now
-
-                    if cfg.failsafe_corner and not self._tripped.is_set():
-                        if self._is_in_corner():
-                            self.trip("Failsafe top-left screen corner triggered")
-
+        try:
+            while not self._stop_thread.is_set():
+                try:
                     if not self._tripped.is_set():
-                        self.check_human_yield(cfg)
-            except Exception:
-                pass
-            self._stop_thread.wait(self._poll_interval)
+                        cfg = load_policy_config()
+                        if (
+                            sys.platform == "win32"
+                            and getattr(cfg, "failsafe_hotkey", "esc") == "esc"
+                            and not self._is_hotkey_method_patched()
+                        ):
+                            self._poll_win32_esc_edge(cfg)
+                        else:
+                            hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
+                            if hotkey_now and not self._prev_hotkey_down:
+                                self._process_hotkey_rising_edge(cfg)
+                            self._prev_hotkey_down = hotkey_now
+
+                        if cfg.failsafe_corner and not self._tripped.is_set():
+                            if self._is_in_corner():
+                                self.trip("Failsafe top-left screen corner triggered")
+
+                        if not self._tripped.is_set():
+                            self.check_human_yield(cfg)
+                except Exception:
+                    pass
+                self._stop_thread.wait(self._poll_interval)
+        finally:
+            self._running = False
 
     def trip(self, reason: str) -> None:
         """触发急停，写入锁文件并释放潜在卡住的按键。"""
@@ -470,6 +604,8 @@ class FailsafeMonitor:
             self._agent_cursor_pos = None
             self._agent_cursor_recorded_at = 0.0
             self._agent_cursor_grace_until = 0.0
+            self._agent_key_grace_until = 0.0
+            self._baseline_keys_down = set()
             if self._lock_path.exists():
                 try:
                     self._lock_path.unlink()

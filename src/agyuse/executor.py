@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import inspect
 import math
@@ -16,6 +17,12 @@ from agyuse import policy as _policy_mod
 from agyuse.annotation_overlay import (
     DEFAULT_ANNOTATION_DURATION_MS,
     AnnotationStyle,
+)
+from agyuse.config import (
+    VALID_SPEED_PROFILES,
+    SpeedProfile,
+    get_speed_profile_params,
+    normalize_process_name,
 )
 from agyuse.dpi import Rect, get_cursor_pos, get_monitor_for_hwnd, norm_to_physical
 from agyuse.failsafe import FailsafeMonitor
@@ -214,6 +221,21 @@ class SelectorNotFoundError(RuntimeError):
         self.selector = selector or {}
 
 
+class AssertionFailedError(RuntimeError):
+    """O3 推测式步骤断言（expect_window_title / expect_node_name）未满足时抛出。"""
+
+
+def _matches_expectation(expected: str, actual: str) -> bool:
+    """支持大小写不敏感子串或 * / ? 通配符匹配。"""
+    pat = (expected or "").strip().lower()
+    if not pat:
+        return True
+    act_val = (actual or "").lower()
+    if "*" in pat or "?" in pat:
+        return fnmatch.fnmatchcase(act_val, pat)
+    return pat in act_val
+
+
 def _resolve_scroll_deltas(
     scroll_dy: int,
     scroll_dx: int,
@@ -272,6 +294,10 @@ class ActionRequest:
     match_role: str | None = None
     match_automation_id: str | None = None
     wait_appear_ms: int = 1200
+    # v0.8.2：O1 三档调速与 O3 推测式步骤预期断言
+    speed_profile: SpeedProfile | None = None
+    expect_window_title: str | None = None
+    expect_node_name: str | None = None
 
 
 def _resolve_macos_submod(name: str) -> Any:
@@ -328,14 +354,23 @@ def _call_macos_background_click_ax(
 
 
 def _call_macos_click(
-    macos_quartz: Any, px: int, py: int, *, button: str = "left", clicks: int = 1
+    macos_quartz: Any,
+    px: int,
+    py: int,
+    *,
+    button: str = "left",
+    clicks: int = 1,
+    speed_profile: str | None = None,
 ) -> None:
-    """兼容 clicks 与 double 两种签名的 macOS 前台点击。"""
+    """兼容 clicks 与 double 两种签名的 macOS 前台点击，并按需透传 speed_profile。"""
     fn = macos_quartz.click_physical_macos
+    extra: dict[str, Any] = {}
+    if speed_profile is not None and _supports_kwarg(fn, "speed_profile"):
+        extra["speed_profile"] = speed_profile
     if _supports_kwarg(fn, "clicks"):
-        fn(px, py, button=button, clicks=clicks)
+        fn(px, py, button=button, clicks=clicks, **extra)
     else:
-        fn(px, py, button=button, double=(clicks == 2))
+        fn(px, py, button=button, double=(clicks == 2), **extra)
 
 
 def _call_macos_send_hotkey(
@@ -384,6 +419,83 @@ class ActionExecutor:
         self._last_cursor_pos: tuple[int, int] | None = None
         # 写操作串行互斥锁，防止并发 execute_action / execute_batch 争抢鼠标与焦点
         self._exec_lock = threading.RLock()
+        # O4：线程安全动作执行耗时与吞吐率遥测统计
+        self._telemetry_lock = threading.Lock()
+        self._act_count: int = 0
+        self._total_act_ms: float = 0.0
+        self._last_act_ms: float = 0.0
+        self._peak_actions_per_min: float = 0.0
+
+    def _record_act_telemetry(self, elapsed_ms: float, action_count: int = 1) -> None:
+        """记录单步或批处理动作执行耗时与折算吞吐率（actions/min）。"""
+        count = max(1, int(action_count))
+        ms_val = max(0.0, float(elapsed_ms))
+        safe_sec = max(0.0001, ms_val / 1000.0)
+        apm = (float(count) / safe_sec) * 60.0
+        with self._telemetry_lock:
+            self._act_count += count
+            self._total_act_ms += ms_val
+            self._last_act_ms = ms_val
+            if apm > self._peak_actions_per_min:
+                self._peak_actions_per_min = apm
+
+    def get_telemetry(self) -> dict[str, Any]:
+        """返回动作执行耗时与峰值吞吐率遥测快照。"""
+        with self._telemetry_lock:
+            cnt = self._act_count
+            avg_ms = round(self._total_act_ms / cnt, 3) if cnt > 0 else 0.0
+            last_ms = round(self._last_act_ms, 3)
+            peak_apm = round(self._peak_actions_per_min, 1)
+        return {
+            "act_count": cnt,
+            "last_act_ms": last_ms,
+            "avg_act_ms": avg_ms,
+            "peak_actions_per_min": peak_apm,
+        }
+
+    def _resolve_speed_profile(self, req: ActionRequest | None = None) -> str:
+        """解析有效动作调速档位：步骤显式指定优先，否则继承策略配置（默认 balanced）。"""
+        if req is not None and isinstance(req.speed_profile, str):
+            cand = req.speed_profile.strip().lower()
+            if cand in VALID_SPEED_PROFILES:
+                return cand
+        raw_cfg_prof = getattr(self._policy.config, "speed_profile", "balanced")
+        cfg_prof = raw_cfg_prof.strip().lower() if isinstance(raw_cfg_prof, str) else "balanced"
+        return cfg_prof if cfg_prof in VALID_SPEED_PROFILES else "balanced"
+
+    def _resolve_speed_params(self, req: ActionRequest | None = None) -> dict[str, float | int]:
+        """获取有效动作调速档位对应的物理参数表。"""
+        return get_speed_profile_params(self._resolve_speed_profile(req))
+
+    def _resolve_inter_step_sec(self, req: ActionRequest | None = None) -> float:
+        """解析批处理步间停顿（秒）：balanced 严格保持既有 0.005s 基线，fast 收敛至 0.002s，deliberate 为 0.140s。"""
+        profile = self._resolve_speed_profile(req)
+        if profile == "balanced":
+            return 0.005
+        params = get_speed_profile_params(profile)
+        raw_sec = float(params.get("inter_step_sec", 0.005))
+        if profile == "fast":
+            return min(0.002, raw_sec)
+        return raw_sec
+
+    def _mark_agent_key_activity(self, grace_ms: int = 350) -> None:
+        """通知 Failsafe 哨兵进入 Agent 自发按键抑制窗口，避免误触发人类键盘让权。"""
+        mark_fn = getattr(self._failsafe, "mark_agent_key_activity", None)
+        if callable(mark_fn):
+            try:
+                mark_fn(grace_ms=grace_ms)
+            except Exception:
+                pass
+
+    def _human_yield_message(self) -> str:
+        """提取最新的人机共驾柔性让权原因文案（兼容鼠标位移与物理键盘接管）。"""
+        try:
+            reason = str(self._failsafe.status().get("yield_reason") or "").strip()
+            if reason:
+                return reason
+        except Exception:
+            pass
+        return "检测到用户物理键鼠接管，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
 
     def _notify_hud(self, proc: str | None, target_hwnd: int | None = None) -> None:
         cfg = self._policy.config
@@ -626,14 +738,29 @@ class ActionExecutor:
         except Exception:
             pass
 
-    def _settle_before_observe(self, snap: ObservationSnapshot, had_write: bool) -> None:
-        """在真实写操作后的 observe_after 之前执行轻量 UI 稳态等待。"""
+    def _settle_before_observe(
+        self,
+        snap: ObservationSnapshot,
+        had_write: bool,
+        speed_profile: str | None = None,
+    ) -> None:
+        """在真实写操作后的 observe_after 之前执行轻量 UI 稳态等待（受 speed_profile 调速缩放）。"""
         if not had_write:
             return
         cfg = self._policy.config
         if not bool(getattr(cfg, "ui_settle_enabled", True)):
             return
-        max_ms = max(25, min(int(getattr(cfg, "ui_settle_max_ms", 320)), 2000))
+        profile = speed_profile or str(getattr(cfg, "speed_profile", "balanced") or "balanced")
+        settle_scale = float(get_speed_profile_params(profile).get("settle_scale", 1.0))
+        base_max_ms = max(25, min(int(getattr(cfg, "ui_settle_max_ms", 320)), 2000))
+        if abs(settle_scale - 1.0) < 1e-6:
+            max_ms = base_max_ms
+            min_ms = 25
+            poll_ms = 45
+        else:
+            max_ms = max(20, min(int(round(base_max_ms * settle_scale)), 3000))
+            min_ms = max(10, int(round(25 * settle_scale)))
+            poll_ms = max(15, int(round(45 * settle_scale)))
 
         def _probe() -> str:
             fg = get_foreground_window_info()
@@ -657,9 +784,9 @@ class ActionExecutor:
             wait_for_ui_settle(
                 probe_fn=_probe,
                 failsafe=self._failsafe,
-                min_wait_ms=25,
+                min_wait_ms=min_ms,
                 max_wait_ms=max_ms,
-                poll_interval_ms=45,
+                poll_interval_ms=poll_ms,
                 stable_streak=2,
             )
         except Exception:
@@ -879,9 +1006,7 @@ class ActionExecutor:
                     tier="failsafe",
                 )
             if self._failsafe.check_human_yield():
-                raise _HumanYieldInterrupt(
-                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
-                )
+                raise _HumanYieldInterrupt(self._human_yield_message())
             if self._failsafe.is_soft_interrupted():
                 self._failsafe.consume_soft_interrupt()
                 raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
@@ -908,9 +1033,7 @@ class ActionExecutor:
                     tier="failsafe",
                 )
             if state == "yielded":
-                raise _HumanYieldInterrupt(
-                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
-                )
+                raise _HumanYieldInterrupt(self._human_yield_message())
             if state == "soft_interrupted":
                 self._failsafe.consume_soft_interrupt()
                 raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
@@ -1021,6 +1144,7 @@ class ActionExecutor:
         keys: list[str] | str | None = None,
         record_audit: bool = True,
         target_rect: Rect | None = None,
+        target_node_name: str | None = None,
     ) -> None:
         """统一策略校验、safety_decision 分级判定与 JSONL 审计；未放行时抛出 SafetyDecisionError。"""
         fs = self._failsafe.status()
@@ -1042,7 +1166,12 @@ class ActionExecutor:
         confirm_msg = ""
         req_confirm_fn = getattr(self._policy, "requires_confirmation", None)
         if callable(req_confirm_fn):
-            need_confirm, confirm_msg = req_confirm_fn(win, action_desc, keys=keys)
+            if _supports_kwarg(req_confirm_fn, "target_node_name"):
+                need_confirm, confirm_msg = req_confirm_fn(
+                    win, action_desc, keys=keys, target_node_name=target_node_name
+                )
+            else:
+                need_confirm, confirm_msg = req_confirm_fn(win, action_desc, keys=keys)
 
         if need_confirm:
             if not safety_acknowledgement:
@@ -1140,6 +1269,90 @@ class ActionExecutor:
             raise RuntimeError(f"无法将目标窗口 {bound_win.process} (hwnd={bound_win.hwnd}) 置前。")
         time.sleep(0.035)
 
+    def _verify_step_assertions(
+        self,
+        req: ActionRequest,
+        snap: ObservationSnapshot,
+        step_res: dict[str, Any],
+    ) -> None:
+        """O3：执行步骤后校验推测式界面预期断言（expect_window_title / expect_node_name）。"""
+        exp_title = req.expect_window_title
+        exp_node = req.expect_node_name
+        has_title_assert = isinstance(exp_title, str) and bool(exp_title.strip())
+        has_node_assert = isinstance(exp_node, str) and bool(exp_node.strip())
+        if not has_title_assert and not has_node_assert:
+            return
+
+        effective_snap = snap
+        if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
+            new_win = get_window_info(int(step_res["hwnd"]))
+            if new_win is not None:
+                effective_snap = replace(
+                    snap,
+                    foreground_hwnd=new_win.hwnd,
+                    foreground_process=new_win.process,
+                    foreground_title=new_win.title,
+                    target_hwnd=new_win.hwnd,
+                    target_pid=new_win.pid,
+                    target_process=new_win.process,
+                    target_title=new_win.title,
+                )
+
+        if has_title_assert:
+            assert exp_title is not None
+            target_win = self._get_bound_window(effective_snap) or get_foreground_window_info()
+            actual_title = target_win.title if target_win is not None else ""
+            if not _matches_expectation(exp_title, actual_title):
+                raise AssertionFailedError(
+                    f"步骤断言 expect_window_title={exp_title!r} 未满足"
+                    f"（实际窗口标题: {actual_title!r}）。"
+                )
+
+        if has_node_assert:
+            assert exp_node is not None
+            timeout_ms = max(
+                0,
+                min(MAX_WAIT_MS, int(req.wait_appear_ms if req.wait_appear_ms is not None else 1200)),
+            )
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            while True:
+                if self._failsafe.is_tripped():
+                    raise SafetyDecisionError(
+                        f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                        safety_decision="blocked",
+                        tier="failsafe",
+                    )
+                if self._failsafe.check_human_yield():
+                    raise _HumanYieldInterrupt(self._human_yield_message())
+                if self._failsafe.is_soft_interrupted():
+                    self._failsafe.consume_soft_interrupt()
+                    raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+
+                live_nodes = self._collect_live_nodes_for_selector(effective_snap)
+                if any(n.name and _matches_expectation(exp_node, n.name) for n in live_nodes):
+                    return
+
+                left = deadline - time.monotonic()
+                if left <= 0.0:
+                    break
+
+                state = self._failsafe.sleep_with_interrupts(min(0.06, left))
+                if state == "tripped":
+                    raise SafetyDecisionError(
+                        f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                        safety_decision="blocked",
+                        tier="failsafe",
+                    )
+                if state == "yielded":
+                    raise _HumanYieldInterrupt(self._human_yield_message())
+                if state == "soft_interrupted":
+                    self._failsafe.consume_soft_interrupt()
+                    raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+
+            raise AssertionFailedError(
+                f"在 {timeout_ms}ms 内未满足步骤断言 expect_node_name={exp_node!r}。"
+            )
+
     def _execute_single_step(
         self,
         req: ActionRequest,
@@ -1161,6 +1374,7 @@ class ActionExecutor:
                 self._hot_cache.invalidate(None)
             else:
                 self._invalidate_hot_cache(snap.target_hwnd, snap.foreground_hwnd)
+        self._verify_step_assertions(req, snap, res)
         return res
 
     def _execute_single_step_core(
@@ -1193,9 +1407,7 @@ class ActionExecutor:
                     tier="failsafe",
                 )
             if wait_state == "yielded":
-                raise _HumanYieldInterrupt(
-                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
-                )
+                raise _HumanYieldInterrupt(self._human_yield_message())
             if wait_state == "soft_interrupted":
                 self._failsafe.consume_soft_interrupt()
                 raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
@@ -1233,6 +1445,49 @@ class ActionExecutor:
                     safety_decision="blocked",
                     tier="hard_block",
                 )
+            # BUG-04：校验绑定目标窗口（或前台窗口）是否受宿主保护 / @App 靶向围栏限制，防止越界圈注或泄露节点
+            bound_ann = self._get_bound_window(snap)
+            candidate_ann = bound_ann if bound_ann is not None else fg_ann
+            if candidate_ann is not None:
+                cand_tier = self._policy.classify_process(
+                    candidate_ann.process, candidate_ann.is_elevated
+                )
+                if cand_tier in {"hard_block", "hard_block_elevated", "host_protected"}:
+                    reason_ann = (
+                        f"宿主保护已启用（protect_host_app=true），禁止圈注受保护窗口 {candidate_ann.process}。"
+                        if cand_tier == "host_protected"
+                        else f"目标窗口 {candidate_ann.process} 属于系统安全边界（{cand_tier}），禁止圈注。"
+                    )
+                    self._policy.write_audit_log(
+                        tool=tool_name,
+                        action="annotate",
+                        window=candidate_ann,
+                        allowed=False,
+                        tier=cand_tier,
+                        detail="annotate_security_boundary",
+                    )
+                    raise SafetyDecisionError(
+                        reason_ann, safety_decision="blocked", tier=cand_tier
+                    )
+                from agyuse.scope_pin import ScopePinManager
+
+                cfg_path = getattr(self._policy, "_config_path", None)
+                pin_path = (cfg_path.parent / "scope_pin.json") if cfg_path is not None else None
+                pin_ok, pin_reason = ScopePinManager(path=pin_path).check_window_allowed(
+                    candidate_ann
+                )
+                if not pin_ok:
+                    self._policy.write_audit_log(
+                        tool=tool_name,
+                        action="annotate",
+                        window=candidate_ann,
+                        allowed=False,
+                        tier="scope_pinned_out",
+                        detail="annotate_scope_pin",
+                    )
+                    raise SafetyDecisionError(
+                        pin_reason, safety_decision="blocked", tier="scope_pinned_out"
+                    )
             used_selector = self._has_dynamic_selector(req)
             rect, node = self._resolve_annotation_rect(req, snap)
             dur_ms = req.duration_ms if req.duration_ms is not None else DEFAULT_ANNOTATION_DURATION_MS
@@ -1261,19 +1516,32 @@ class ActionExecutor:
         if act == "focus_window":
             candidates = list_top_windows(include_minimized=True)
             chosen: WindowInfo | None = None
+            norm_proc = (
+                normalize_process_name(req.target_process)
+                if isinstance(req.target_process, str)
+                else ""
+            )
+            has_non_empty_proc = bool(norm_proc)
+            norm_title = (
+                req.target_title.strip().lower()
+                if isinstance(req.target_title, str)
+                else ""
+            )
             for w in candidates:
                 if req.target_hwnd and w.hwnd == req.target_hwnd:
                     chosen = w
                     break
-                if req.target_process and req.target_process.lower() in w.process:
-                    if not req.target_title or req.target_title.lower() in w.title.lower():
-                        chosen = w
-                        break
-                if (
-                    req.target_title
-                    and not req.target_process
-                    and req.target_title.lower() in w.title.lower()
-                ):
+                if has_non_empty_proc:
+                    w_proc = normalize_process_name(w.process)
+                    proc_matched = (
+                        norm_proc in w_proc
+                        or norm_proc.removesuffix(".exe") == w_proc.removesuffix(".exe")
+                    )
+                    if proc_matched:
+                        if not norm_title or norm_title in w.title.lower():
+                            chosen = w
+                            break
+                elif norm_title and norm_title in w.title.lower():
                     chosen = w
                     break
             self._check_window_and_audit(
@@ -1323,6 +1591,10 @@ class ActionExecutor:
             target_confirm_rect = (
                 node.physical_rect if node is not None else self._box_around_point(px, py)
             )
+            target_ctrl_name = (
+                node.name if (node is not None and node.name) else (req.match_name or None)
+            )
+            effective_profile = self._resolve_speed_profile(req)
             matched_meta = (
                 {"role": node.role, "name": node.name, "center": node.center}
                 if (used_selector and node is not None)
@@ -1339,6 +1611,7 @@ class ActionExecutor:
                     detail=f"({px},{py})",
                     safety_acknowledgement=safety_acknowledgement,
                     target_rect=target_confirm_rect,
+                    target_node_name=target_ctrl_name,
                 )
                 audited_hwnd = bound_win.hwnd
                 self._notify_hud(bound_win.process, target_hwnd=bound_win.hwnd)
@@ -1446,6 +1719,7 @@ class ActionExecutor:
                 safety_acknowledgement=safety_acknowledgement,
                 record_audit=(not audited_hwnd or (hit_win is not None and hit_win.hwnd != audited_hwnd)),
                 target_rect=target_confirm_rect,
+                target_node_name=target_ctrl_name,
             )
             self._notify_hud(
                 hit_win.process if hit_win else snap.target_process,
@@ -1513,13 +1787,21 @@ class ActionExecutor:
                 if act == "move":
                     macos_quartz.move_physical_macos(px, py)
                 elif act == "click":
-                    _call_macos_click(macos_quartz, px, py, button="left", clicks=1)
+                    _call_macos_click(
+                        macos_quartz, px, py, button="left", clicks=1, speed_profile=effective_profile
+                    )
                 elif act == "double_click":
-                    _call_macos_click(macos_quartz, px, py, button="left", clicks=2)
+                    _call_macos_click(
+                        macos_quartz, px, py, button="left", clicks=2, speed_profile=effective_profile
+                    )
                 elif act == "right_click":
-                    _call_macos_click(macos_quartz, px, py, button="right", clicks=1)
+                    _call_macos_click(
+                        macos_quartz, px, py, button="right", clicks=1, speed_profile=effective_profile
+                    )
                 elif act == "middle_click":
-                    _call_macos_click(macos_quartz, px, py, button="middle", clicks=1)
+                    _call_macos_click(
+                        macos_quartz, px, py, button="middle", clicks=1, speed_profile=effective_profile
+                    )
                 elif act == "long_press":
                     lp_fn = macos_quartz.long_press_physical_macos
                     lp_kwargs_mac: dict = {"duration_ms": req.duration_ms or 650}
@@ -1538,6 +1820,8 @@ class ActionExecutor:
                         )
                     if _supports_kwarg(drag_fn, "failsafe"):
                         drag_kwargs_mac["failsafe"] = self._failsafe
+                    if _supports_kwarg(drag_fn, "speed_profile"):
+                        drag_kwargs_mac["speed_profile"] = effective_profile
                     with self._failsafe.suppress_human_yield():
                         drag_fn(px, py, ex, ey, **drag_kwargs_mac)
                     self._record_agent_cursor_pos(ex, ey)
@@ -1555,21 +1839,28 @@ class ActionExecutor:
                         )
                     if _supports_kwarg(swipe_fn, "failsafe"):
                         swipe_kwargs_mac["failsafe"] = self._failsafe
+                    if _supports_kwarg(swipe_fn, "speed_profile"):
+                        swipe_kwargs_mac["speed_profile"] = effective_profile
                     with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 280) + 200):
                         swipe_fn(px, py, ex, ey, **swipe_kwargs_mac)
                     self._record_agent_cursor_pos(ex, ey)
                     self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
             else:
+                click_sp = (
+                    {"speed_profile": effective_profile}
+                    if _supports_kwarg(click_physical, "speed_profile")
+                    else {}
+                )
                 if act == "move":
                     move_physical(px, py)
                 elif act == "click":
-                    click_physical(px, py, button="left", clicks=1)
+                    click_physical(px, py, button="left", clicks=1, **click_sp)
                 elif act == "double_click":
-                    click_physical(px, py, button="left", clicks=2)
+                    click_physical(px, py, button="left", clicks=2, **click_sp)
                 elif act == "right_click":
-                    click_physical(px, py, button="right", clicks=1)
+                    click_physical(px, py, button="right", clicks=1, **click_sp)
                 elif act == "middle_click":
-                    click_physical(px, py, button="middle", clicks=1)
+                    click_physical(px, py, button="middle", clicks=1, **click_sp)
                 elif act == "long_press":
                     lp_kwargs: dict = {"duration_ms": req.duration_ms or 650}
                     if _supports_kwarg(long_press_physical, "failsafe"):
@@ -1586,6 +1877,8 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(drag_physical, "failsafe"):
                         drag_kwargs["failsafe"] = self._failsafe
+                    if _supports_kwarg(drag_physical, "speed_profile"):
+                        drag_kwargs["speed_profile"] = effective_profile
                     with self._failsafe.suppress_human_yield():
                         drag_physical(px, py, ex, ey, **drag_kwargs)
                     self._record_agent_cursor_pos(ex, ey)
@@ -1601,6 +1894,8 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(swipe_physical, "failsafe"):
                         swipe_kwargs["failsafe"] = self._failsafe
+                    if _supports_kwarg(swipe_physical, "speed_profile"):
+                        swipe_kwargs["speed_profile"] = effective_profile
                     with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 280) + 200):
                         swipe_physical(px, py, ex, ey, **swipe_kwargs)
                     self._record_agent_cursor_pos(ex, ey)
@@ -1648,6 +1943,10 @@ class ActionExecutor:
                 if node is not None
                 else (self._box_around_point(*click_pt) if click_pt is not None else None)
             )
+            type_ctrl_name = (
+                node.name if (node is not None and node.name) else (req.match_name or None)
+            )
+            effective_profile = self._resolve_speed_profile(req)
             pwd_tag = ", masked=true" if (node is not None and node.is_password) else ""
             type_audit_detail = f"len={len(req.text)}, method={req.input_method}{pwd_tag}"
             audited_hwnd = 0
@@ -1666,6 +1965,7 @@ class ActionExecutor:
                     detail=type_audit_detail,
                     safety_acknowledgement=safety_acknowledgement,
                     target_rect=type_confirm_rect or bound_win.rect,
+                    target_node_name=type_ctrl_name,
                 )
                 audited_hwnd = bound_win.hwnd
                 self._notify_hud(bound_win.process, target_hwnd=bound_win.hwnd)
@@ -1766,6 +2066,7 @@ class ActionExecutor:
                     safety_acknowledgement=safety_acknowledgement,
                     record_audit=(not audited_hwnd or (hit_win is not None and hit_win.hwnd != audited_hwnd)),
                     target_rect=type_confirm_rect,
+                    target_node_name=type_ctrl_name,
                 )
                 self._notify_hud(
                     hit_win.process if hit_win else snap.target_process,
@@ -1779,9 +2080,16 @@ class ActionExecutor:
                 if sys.platform == "darwin":
                     macos_quartz = _resolve_macos_submod("macos_quartz")
 
-                    _call_macos_click(macos_quartz, px, py, button="left", clicks=1)
+                    _call_macos_click(
+                        macos_quartz, px, py, button="left", clicks=1, speed_profile=effective_profile
+                    )
                 else:
-                    click_physical(px, py, button="left", clicks=1)
+                    click_sp_t = (
+                        {"speed_profile": effective_profile}
+                        if _supports_kwarg(click_physical, "speed_profile")
+                        else {}
+                    )
+                    click_physical(px, py, button="left", clicks=1, **click_sp_t)
                 time.sleep(0.01)
                 target_win = hit_win
             else:
@@ -1792,6 +2100,7 @@ class ActionExecutor:
                     detail=type_audit_detail,
                     safety_acknowledgement=safety_acknowledgement,
                     record_audit=(not audited_hwnd or (fg is not None and fg.hwnd != audited_hwnd)),
+                    target_node_name=type_ctrl_name,
                 )
                 self._notify_hud(
                     fg.process if fg else snap.target_process,
@@ -1806,6 +2115,9 @@ class ActionExecutor:
                 )
                 target_win = fg
 
+            # O2：前台键盘输入前开启抑制窗口，避免自注入字符/热键误触发人类键盘接管
+            key_grace_ms = max(350, min(2000, len(req.text) * 8 + 350))
+            self._mark_agent_key_activity(grace_ms=key_grace_ms)
             if sys.platform == "darwin":
                 macos_quartz = _resolve_macos_submod("macos_quartz")
 
@@ -1832,6 +2144,8 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(macos_quartz.type_text_macos, "failsafe"):
                         type_mac_kw["failsafe"] = self._failsafe
+                    if _supports_kwarg(macos_quartz.type_text_macos, "speed_profile"):
+                        type_mac_kw["speed_profile"] = effective_profile
                     used = macos_quartz.type_text_macos(**type_mac_kw)
                     if req.press_enter:
                         time.sleep(0.008)
@@ -1878,10 +2192,13 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(type_text, "failsafe"):
                         type_kw["failsafe"] = self._failsafe
+                    if _supports_kwarg(type_text, "speed_profile"):
+                        type_kw["speed_profile"] = effective_profile
                     used = type_text(**type_kw)
                     if req.press_enter:
                         time.sleep(0.008)
                         send_hotkey(["enter"], failsafe=self._failsafe)
+            self._mark_agent_key_activity(grace_ms=350)
             res_tfg: dict[str, Any] = {"ok": True, "action": "type", "method": used, "mode": "fg"}
             if matched_meta is not None:
                 res_tfg["matched_node"] = matched_meta
@@ -1937,12 +2254,14 @@ class ActionExecutor:
             )
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, nav_label, action_kind="nav", pulse=False, smooth=False)
+            self._mark_agent_key_activity(grace_ms=350)
             if sys.platform == "darwin":
                 macos_quartz = _resolve_macos_submod("macos_quartz")
 
                 _call_macos_send_hotkey(macos_quartz, nav_keys, self._failsafe)
             else:
                 send_hotkey(nav_keys, failsafe=self._failsafe)
+            self._mark_agent_key_activity(grace_ms=350)
             return {"ok": True, "action": act, "mode": "fg"}
 
         if act in {"key", "hotkey"}:
@@ -2001,12 +2320,14 @@ class ActionExecutor:
             )
             ax, ay = self._current_cursor_anchor(fg)
             self._show_cursor(ax, ay, key_label, action_kind=act, pulse=False, smooth=False)
+            self._mark_agent_key_activity(grace_ms=350)
             if sys.platform == "darwin":
                 macos_quartz = _resolve_macos_submod("macos_quartz")
 
                 _call_macos_send_hotkey(macos_quartz, keys, self._failsafe)
             else:
                 send_hotkey(keys, failsafe=self._failsafe)
+            self._mark_agent_key_activity(grace_ms=350)
             return {"ok": True, "action": act, "keys": keys, "mode": "fg"}
 
         raise ValueError(f"不支持的动作类型: {req.action!r}")
@@ -2029,7 +2350,7 @@ class ActionExecutor:
 
             self._failsafe.clear_human_yield()
             self._failsafe.clear_soft_interrupt()
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             try:
                 res = self._execute_single_step(
                     req,
@@ -2061,6 +2382,15 @@ class ActionExecutor:
                     "action": req.action,
                     "status": "soft_interrupted",
                     "completed_steps": 0,
+                    "message": str(exc),
+                }, None
+            except AssertionFailedError as exc:
+                self._release_hud()
+                self._record_act_telemetry((time.perf_counter() - t0) * 1000.0, action_count=1)
+                return {
+                    "ok": False,
+                    "action": req.action,
+                    "error": "assertion_failed",
                     "message": str(exc),
                 }, None
             except SelectorNotFoundError as exc:
@@ -2098,10 +2428,12 @@ class ActionExecutor:
             finally:
                 self._failsafe.clear_agent_cursor()
 
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._record_act_telemetry(elapsed_ms, action_count=1)
             compact_res: dict = {
                 "ok": True,
                 "action": res.get("action", req.action),
-                "ms": int(round((time.monotonic() - t0) * 1000)),
+                "ms": int(round(elapsed_ms)),
             }
             if "mode" in res:
                 compact_res["mode"] = res["mode"]
@@ -2117,7 +2449,9 @@ class ActionExecutor:
                 had_write = (
                     str(res.get("action", req.action)).strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS
                 )
-                self._settle_before_observe(snap, had_write)
+                self._settle_before_observe(
+                    snap, had_write, speed_profile=self._resolve_speed_profile(req)
+                )
                 obs_payload, jpeg_bytes = self._observer.observe(
                     target=snap.target,
                     include_screenshot=include_screenshot,
@@ -2153,15 +2487,17 @@ class ActionExecutor:
 
             self._failsafe.clear_human_yield()
             self._failsafe.clear_soft_interrupt()
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             completed = 0
             failed_step: dict | None = None
             safety_decision: str | None = None
             yield_result: dict | None = None
             soft_interrupt_result: dict | None = None
             selector_error_msg: str | None = None
+            assertion_error_msg: str | None = None
             matched_nodes_by_step: list[dict[str, Any]] = []
             had_write = False
+            last_speed_profile: str | None = None
             n_steps = len(steps)
 
             try:
@@ -2175,9 +2511,7 @@ class ActionExecutor:
                                 tier="failsafe",
                             )
                         if self._failsafe.check_human_yield():
-                            raise _HumanYieldInterrupt(
-                                "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
-                            )
+                            raise _HumanYieldInterrupt(self._human_yield_message())
                         if self._failsafe.is_soft_interrupted():
                             self._failsafe.consume_soft_interrupt()
                             raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
@@ -2192,6 +2526,7 @@ class ActionExecutor:
                                     tier="hard_block",
                                 )
 
+                        last_speed_profile = self._resolve_speed_profile(step)
                         step_res = self._execute_single_step(
                             step,
                             snap,
@@ -2213,23 +2548,30 @@ class ActionExecutor:
                             new_win = get_window_info(int(step_res["hwnd"]))
                             if new_win is not None:
                                 t_lower = (snap.target or "").strip().lower()
+                                is_win_scoped = t_lower.startswith(("hwnd:", "process:"))
                                 use_new_rect = (
                                     t_lower in {"active_window", "foreground"}
-                                    or t_lower.startswith(("hwnd:", "process:"))
+                                    or is_win_scoped
                                 ) and new_win.rect.width > 0 and new_win.rect.height > 0
                                 snap = replace(
                                     snap,
+                                    target=f"hwnd:{new_win.hwnd}" if is_win_scoped else snap.target,
                                     target_rect=new_win.rect if use_new_rect else snap.target_rect,
                                     foreground_hwnd=new_win.hwnd,
                                     foreground_process=new_win.process,
                                     foreground_title=new_win.title,
                                     target_hwnd=new_win.hwnd,
+                                    target_pid=new_win.pid,
                                     target_process=new_win.process,
                                     target_title=new_win.title,
                                     nodes={} if new_win.hwnd != snap.target_hwnd else snap.nodes,
                                 )
                         if idx + 1 < n_steps:
-                            state = self._failsafe.sleep_with_interrupts(0.005, slice_sec=0.005)
+                            inter_sec = self._resolve_inter_step_sec(step)
+                            slice_val = min(0.025, max(0.002, inter_sec))
+                            state = self._failsafe.sleep_with_interrupts(
+                                inter_sec, slice_sec=slice_val
+                            )
                             if state == "tripped":
                                 raise SafetyDecisionError(
                                     f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
@@ -2237,9 +2579,7 @@ class ActionExecutor:
                                     tier="failsafe",
                                 )
                             if state == "yielded":
-                                raise _HumanYieldInterrupt(
-                                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
-                                )
+                                raise _HumanYieldInterrupt(self._human_yield_message())
                             if state == "soft_interrupted":
                                 self._failsafe.consume_soft_interrupt()
                                 raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
@@ -2256,7 +2596,7 @@ class ActionExecutor:
                             "completed_steps": completed,
                             "total": n_steps,
                             "halted_at_index": idx,
-                            "ms": int(round((time.monotonic() - t0) * 1000)),
+                            "ms": int(round((time.perf_counter() - t0) * 1000)),
                             "message": str(exc),
                         }
                         break
@@ -2272,7 +2612,19 @@ class ActionExecutor:
                             "completed_steps": completed,
                             "total": n_steps,
                             "halted_at_index": idx,
-                            "ms": int(round((time.monotonic() - t0) * 1000)),
+                            "ms": int(round((time.perf_counter() - t0) * 1000)),
+                            "message": str(exc),
+                        }
+                        break
+                    except AssertionFailedError as exc:
+                        self._release_hud()
+                        if step.action.strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS:
+                            had_write = True
+                        assertion_error_msg = str(exc)
+                        failed_step = {
+                            "i": idx,
+                            "action": step.action,
+                            "error": "assertion_failed",
                             "message": str(exc),
                         }
                         break
@@ -2332,19 +2684,25 @@ class ActionExecutor:
                     soft_interrupt_result["matched_nodes"] = matched_nodes_by_step
                 return soft_interrupt_result, None
 
+            elapsed_batch_ms = (time.perf_counter() - t0) * 1000.0
+            if completed > 0:
+                self._record_act_telemetry(elapsed_batch_ms, action_count=completed)
             ok = failed_step is None
             out: dict = {
                 "ok": ok,
                 "done": completed,
                 "total": n_steps,
-                "ms": int(round((time.monotonic() - t0) * 1000)),
+                "ms": int(round(elapsed_batch_ms)),
             }
             if matched_nodes_by_step:
                 out["matched_nodes"] = matched_nodes_by_step
             if failed_step is not None:
                 out["failed_step"] = failed_step
                 out["halted_at_index"] = failed_step["i"]
-                if selector_error_msg is not None:
+                if assertion_error_msg is not None:
+                    out["error"] = "assertion_failed"
+                    out["message"] = assertion_error_msg
+                elif selector_error_msg is not None:
                     out["error"] = "selector_not_found"
                     out["message"] = selector_error_msg
             if safety_decision is not None:
@@ -2352,7 +2710,7 @@ class ActionExecutor:
 
             jpeg_bytes: bytes | None = None
             if observe_after:
-                self._settle_before_observe(snap, had_write)
+                self._settle_before_observe(snap, had_write, speed_profile=last_speed_profile)
                 obs_payload, jpeg_bytes = self._observer.observe(
                     target=snap.target,
                     include_screenshot=include_screenshot,

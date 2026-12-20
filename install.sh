@@ -103,6 +103,7 @@ ITEMS_TO_COPY=(
   "uv.lock"
   "README.md"
   "README_EN.md"
+  "SECURITY.md"
   "CHANGELOG.md"
   "CONTRIBUTING.md"
   "LICENSE"

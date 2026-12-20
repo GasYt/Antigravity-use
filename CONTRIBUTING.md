@@ -10,11 +10,12 @@ cd Antigravity-use
 uv sync --python 3.12 --extra dev
 ```
 
-## 运行测试
+## 运行测试与静态检查
 
-在提交 Pull Request 前，请确保全部单元测试通过：
+在提交 Pull Request 前，请确保全量静态检查与单元测试通过：
 
 ```powershell
+uv run --no-sync --python 3.12 ruff check src hooks tests
 uv run --no-sync --python 3.12 pytest -v
 ```
 

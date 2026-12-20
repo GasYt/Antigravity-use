@@ -108,6 +108,55 @@ DEFAULT_CONFIRM_TITLE_KEYWORDS: list[str] = [
     "授权登录",
 ]
 
+DEFAULT_CONFIRM_CONTROL_KEYWORDS: list[str] = [
+    "永久删除",
+    "清空回收站",
+    "格式化磁盘",
+    "确认支付",
+    "立即转账",
+    "permanently delete",
+    "empty recycle bin",
+    "format disk",
+    "confirm payment",
+]
+
+SpeedProfile = Literal["deliberate", "balanced", "fast"]
+VALID_SPEED_PROFILES: frozenset[str] = frozenset({"deliberate", "balanced", "fast"})
+SPEED_PROFILE_PARAMS: dict[str, dict[str, float | int]] = {
+    "deliberate": {
+        "drag_steps": 18,
+        "swipe_steps": 24,
+        "step_sleep_sec": 0.008,
+        "double_click_gap_sec": 0.030,
+        "inter_step_sec": 0.140,
+        "settle_scale": 1.5,
+    },
+    "balanced": {
+        "drag_steps": 10,
+        "swipe_steps": 16,
+        "step_sleep_sec": 0.004,
+        "double_click_gap_sec": 0.015,
+        "inter_step_sec": 0.050,
+        "settle_scale": 1.0,
+    },
+    "fast": {
+        "drag_steps": 4,
+        "swipe_steps": 8,
+        "step_sleep_sec": 0.002,
+        "double_click_gap_sec": 0.008,
+        "inter_step_sec": 0.008,
+        "settle_scale": 0.4,
+    },
+}
+
+
+def get_speed_profile_params(profile: str | None) -> dict[str, float | int]:
+    """根据调速档位名称返回对应的物理动作节奏参数表（非法值安全回退 balanced）。"""
+    key = profile.strip().lower() if isinstance(profile, str) else ""
+    if key not in VALID_SPEED_PROFILES:
+        key = "balanced"
+    return dict(SPEED_PROFILE_PARAMS[key])
+
 
 def normalize_process_name(name: str) -> str:
     """将进程名或完整可执行文件路径归一化为纯基名小写（兼容 Windows .exe 与 macOS .app）。"""
@@ -189,6 +238,12 @@ class PolicyConfig:
     ui_settle_enabled: bool = True
     ui_settle_max_ms: int = 320
     pip_preview: bool = True
+    # v0.8.2：Skydive Action Speed 三档调速、高危控件语义检查点与物理键盘接管让权
+    speed_profile: str = "balanced"
+    confirm_control_keywords: list[str] = field(
+        default_factory=lambda: list(DEFAULT_CONFIRM_CONTROL_KEYWORDS)
+    )
+    human_keyboard_yield_enabled: bool = True
 
     def normalized(self) -> PolicyConfig:
         """统一小写基名规范化进程名列表与热键名称。"""
@@ -242,7 +297,66 @@ class PolicyConfig:
         except (TypeError, ValueError):
             self.ui_settle_max_ms = 320
         self.pip_preview = bool(self.pip_preview)
+        norm_profile = (
+            self.speed_profile.strip().lower() if isinstance(self.speed_profile, str) else ""
+        )
+        self.speed_profile = norm_profile if norm_profile in VALID_SPEED_PROFILES else "balanced"
+        self.confirm_control_keywords = [
+            str(k).strip().lower() for k in self.confirm_control_keywords if str(k).strip()
+        ]
+        self.human_keyboard_yield_enabled = bool(self.human_keyboard_yield_enabled)
         return self
+
+    def to_dict(self) -> dict[str, Any]:
+        """转换为可 JSON 序列化的字典副本。"""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> PolicyConfig:
+        """从字典安全反序列化为 PolicyConfig（缺省字段自动回退默认值）。"""
+        if not isinstance(raw, dict):
+            return cls().normalized()
+        raw_ctrl = raw.get("confirm_control_keywords", DEFAULT_CONFIRM_CONTROL_KEYWORDS)
+        ctrl_list = (
+            list(raw_ctrl)
+            if isinstance(raw_ctrl, (list, tuple, set))
+            else list(DEFAULT_CONFIRM_CONTROL_KEYWORDS)
+        )
+        raw_speed = raw.get("speed_profile", "balanced")
+        speed_profile = raw_speed if isinstance(raw_speed, str) else "balanced"
+        return cls(
+            allowlist=list(raw.get("allowlist", DEFAULT_ALLOWLIST)),
+            confirm_required=list(raw.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)),
+            host_processes=list(raw.get("host_processes", DEFAULT_HOST_PROCESSES)),
+            protect_host_app=bool(raw.get("protect_host_app", True)),
+            auto_approve_confirm_tier=bool(raw.get("auto_approve_confirm_tier", False)),
+            confirm_mode=raw.get("confirm_mode", "balanced"),
+            confirm_hotkeys=list(raw.get("confirm_hotkeys", [])),
+            confirm_title_keywords=list(
+                raw.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
+            ),
+            visual_indicator=bool(raw.get("visual_indicator", True)),
+            ambient_hud=bool(raw.get("ambient_hud", True)),
+            cursor_smooth_move=bool(raw.get("cursor_smooth_move", True)),
+            cursor_idle_sec=float(raw.get("cursor_idle_sec", 2.0)),
+            auto_focus_target=bool(raw.get("auto_focus_target", True)),
+            failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
+            failsafe_corner=bool(raw.get("failsafe_corner", True)),
+            human_yield_enabled=bool(raw.get("human_yield_enabled", True)),
+            human_yield_threshold_px=int(raw.get("human_yield_threshold_px", 32)),
+            human_yield_grace_ms=int(raw.get("human_yield_grace_ms", 280)),
+            failsafe_esc_mode=raw.get("failsafe_esc_mode", "double_lock"),
+            esc_double_tap_ms=int(raw.get("esc_double_tap_ms", 450)),
+            ocr_fallback=raw.get("ocr_fallback", "auto"),
+            hot_cache_enabled=bool(raw.get("hot_cache_enabled", True)),
+            hot_cache_max_age_sec=float(raw.get("hot_cache_max_age_sec", 2.0)),
+            ui_settle_enabled=bool(raw.get("ui_settle_enabled", True)),
+            ui_settle_max_ms=int(raw.get("ui_settle_max_ms", 320)),
+            pip_preview=bool(raw.get("pip_preview", True)),
+            speed_profile=speed_profile,
+            confirm_control_keywords=ctrl_list,
+            human_keyboard_yield_enabled=bool(raw.get("human_keyboard_yield_enabled", True)),
+        ).normalized()
 
 
 DEFAULT_POLICY: dict[str, Any] = asdict(PolicyConfig().normalized())
@@ -297,36 +411,7 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
             if not isinstance(raw, dict):
                 cfg = PolicyConfig().normalized()
             else:
-                cfg = PolicyConfig(
-                    allowlist=list(raw.get("allowlist", DEFAULT_ALLOWLIST)),
-                    confirm_required=list(raw.get("confirm_required", DEFAULT_CONFIRM_REQUIRED)),
-                    host_processes=list(raw.get("host_processes", DEFAULT_HOST_PROCESSES)),
-                    protect_host_app=bool(raw.get("protect_host_app", True)),
-                    auto_approve_confirm_tier=bool(raw.get("auto_approve_confirm_tier", False)),
-                    confirm_mode=raw.get("confirm_mode", "balanced"),
-                    confirm_hotkeys=list(raw.get("confirm_hotkeys", [])),
-                    confirm_title_keywords=list(
-                        raw.get("confirm_title_keywords", DEFAULT_CONFIRM_TITLE_KEYWORDS)
-                    ),
-                    visual_indicator=bool(raw.get("visual_indicator", True)),
-                    ambient_hud=bool(raw.get("ambient_hud", True)),
-                    cursor_smooth_move=bool(raw.get("cursor_smooth_move", True)),
-                    cursor_idle_sec=float(raw.get("cursor_idle_sec", 2.0)),
-                    auto_focus_target=bool(raw.get("auto_focus_target", True)),
-                    failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
-                    failsafe_corner=bool(raw.get("failsafe_corner", True)),
-                    human_yield_enabled=bool(raw.get("human_yield_enabled", True)),
-                    human_yield_threshold_px=int(raw.get("human_yield_threshold_px", 32)),
-                    human_yield_grace_ms=int(raw.get("human_yield_grace_ms", 280)),
-                    failsafe_esc_mode=raw.get("failsafe_esc_mode", "double_lock"),
-                    esc_double_tap_ms=int(raw.get("esc_double_tap_ms", 450)),
-                    ocr_fallback=raw.get("ocr_fallback", "auto"),
-                    hot_cache_enabled=bool(raw.get("hot_cache_enabled", True)),
-                    hot_cache_max_age_sec=float(raw.get("hot_cache_max_age_sec", 2.0)),
-                    ui_settle_enabled=bool(raw.get("ui_settle_enabled", True)),
-                    ui_settle_max_ms=int(raw.get("ui_settle_max_ms", 320)),
-                    pip_preview=bool(raw.get("pip_preview", True)),
-                ).normalized()
+                cfg = PolicyConfig.from_dict(raw)
         except Exception:
             cfg = PolicyConfig().normalized()
 

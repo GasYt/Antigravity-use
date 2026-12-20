@@ -35,6 +35,14 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """安全将值转换为浮点数。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _read_tail_audit_entries(
     audit_log_path: Path | None,
     max_audit_entries: int = 25,
@@ -148,6 +156,10 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
     if confirm_mode not in ("balanced", "strict"):
         confirm_mode = "balanced"
 
+    speed_profile = str(raw.get("speed_profile", "balanced") or "balanced").strip().lower()
+    if speed_profile not in ("deliberate", "balanced", "fast"):
+        speed_profile = "balanced"
+
     result = {
         "platform": str(raw.get("platform", ""))[:32],
         "allowlist": allowlist,
@@ -156,6 +168,7 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
         "protect_host_app": bool(raw.get("protect_host_app", True)),
         "auto_approve_confirm_tier": bool(raw.get("auto_approve_confirm_tier", False)),
         "confirm_mode": confirm_mode,
+        "speed_profile": speed_profile,
         "visual_indicator": bool(raw.get("visual_indicator", True)),
         "ambient_hud": bool(raw.get("ambient_hud", True)),
         "pip_preview": bool(raw.get("pip_preview", True)),
@@ -163,6 +176,7 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
         "failsafe_hotkey": str(raw.get("failsafe_hotkey", "esc"))[:32],
         "failsafe_corner": bool(raw.get("failsafe_corner", True)),
         "human_yield_enabled": bool(raw.get("human_yield_enabled", True)),
+        "human_keyboard_yield_enabled": bool(raw.get("human_keyboard_yield_enabled", True)),
         "human_yield_threshold_px": _safe_int(raw.get("human_yield_threshold_px", 32), 32),
         "human_yield_grace_ms": _safe_int(raw.get("human_yield_grace_ms", 280), 280),
         "failsafe_esc_mode": str(raw.get("failsafe_esc_mode", "double_lock"))[:32],
@@ -202,6 +216,30 @@ def _sanitize_pin(pin_status: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sanitize_telemetry(telemetry_data: Any) -> dict[str, Any]:
+    """清洗感知/执行耗时与热缓存命中率遥测摘要。"""
+    raw = telemetry_data if isinstance(telemetry_data, dict) else {}
+    hc_raw = raw.get("hot_cache") if isinstance(raw.get("hot_cache"), dict) else {}
+    return {
+        "observe_count": max(0, _safe_int(raw.get("observe_count", 0))),
+        "last_observe_ms": round(max(0.0, _safe_float(raw.get("last_observe_ms", 0.0))), 3),
+        "avg_observe_ms": round(max(0.0, _safe_float(raw.get("avg_observe_ms", 0.0))), 3),
+        "act_count": max(0, _safe_int(raw.get("act_count", 0))),
+        "last_act_ms": round(max(0.0, _safe_float(raw.get("last_act_ms", 0.0))), 3),
+        "avg_act_ms": round(max(0.0, _safe_float(raw.get("avg_act_ms", 0.0))), 3),
+        "peak_actions_per_min": round(
+            max(0.0, _safe_float(raw.get("peak_actions_per_min", 0.0))), 1
+        ),
+        "hot_cache": {
+            "hits": max(0, _safe_int(hc_raw.get("hits", 0))),
+            "misses": max(0, _safe_int(hc_raw.get("misses", 0))),
+            "invalidations": max(0, _safe_int(hc_raw.get("invalidations", 0))),
+            "hit_rate": round(max(0.0, min(1.0, _safe_float(hc_raw.get("hit_rate", 0.0)))), 4),
+            "entries": max(0, _safe_int(hc_raw.get("entries", 0))),
+        },
+    }
+
+
 def build_console_state(
     *,
     policy_data: dict[str, Any],
@@ -210,6 +248,7 @@ def build_console_state(
     windows: list[dict[str, Any]],
     audit_log_path: Path | None = None,
     max_audit_entries: int = 25,
+    telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """组装供 MCP App 控制台渲染的结构化状态载荷（严格控制体积并二次脱敏）。"""
     audit_entries = _read_tail_audit_entries(
@@ -226,6 +265,7 @@ def build_console_state(
         "windows": clean_windows,
         "audit_entries": audit_entries,
         "audit_count": len(audit_entries),
+        "telemetry": _sanitize_telemetry(telemetry),
     }
 
 
@@ -702,6 +742,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
             <span>AGYUse 安全与工作台控制中心</span>
             <span id="failsafeBadge" class="badge ok">护栏正常</span>
             <span id="yieldBadge" class="badge">人机共驾待命</span>
+            <span id="speedProfileBadge" class="badge info">节奏: balanced</span>
           </div>
           <div id="bannerSub" class="banner-sub">正在等待宿主握手与初始状态...</div>
         </div>
@@ -768,7 +809,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
             <div class="toggle-label">画中画后台小窗</div>
             <div class="toggle-desc">后台窗口操控实时缩略预览</div>
           </div>
-          <button id="tglPipPreview" type="button">关闭</button>
+          <button id="tglPipPreview" type="button">开启</button>
         </div>
         <div class="toggle-item">
           <div>
@@ -802,6 +843,22 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
 
     <div class="card">
       <div class="card-header">
+        <div class="card-title">⚡ 感知与执行性能遥测</div>
+        <span id="telemetrySpeedBadge" class="badge info">speed_profile: balanced</span>
+      </div>
+      <div id="telemetrySummary" class="win-meta">
+        <span>观测均耗时: 0.0 ms (0 次)</span>
+        <span>·</span>
+        <span>热缓存命中率: 0.0%</span>
+        <span>·</span>
+        <span>动作均耗时: 0.0 ms (0 次)</span>
+        <span>·</span>
+        <span>峰值吞吐: 0.0 actions/min</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <div class="card-title">📜 实时脱敏审计轨迹流</div>
         <span id="auditCountBadge" class="badge">0 条</span>
       </div>
@@ -826,10 +883,22 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       host_processes: [],
       protect_host_app: true,
       confirm_mode: "balanced",
+      speed_profile: "balanced",
       visual_indicator: true,
       ambient_hud: true,
       pip_preview: true,
-      human_yield_enabled: true
+      human_yield_enabled: true,
+      human_keyboard_yield_enabled: true
+    },
+    telemetry: {
+      observe_count: 0,
+      last_observe_ms: 0,
+      avg_observe_ms: 0,
+      act_count: 0,
+      last_act_ms: 0,
+      avg_act_ms: 0,
+      peak_actions_per_min: 0,
+      hot_cache: { hits: 0, misses: 0, invalidations: 0, hit_rate: 0, entries: 0 }
     },
     failsafe: {
       tripped: false,
@@ -927,14 +996,17 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     } else {
       var directPolicyKeys = [
         "platform", "macos_permissions", "allowlist", "confirm_required", "host_processes",
-        "protect_host_app", "confirm_mode", "visual_indicator", "ambient_hud",
-        "pip_preview", "human_yield_enabled"
+        "protect_host_app", "confirm_mode", "speed_profile", "visual_indicator", "ambient_hud",
+        "pip_preview", "human_yield_enabled", "human_keyboard_yield_enabled"
       ];
       directPolicyKeys.forEach(function (k) {
         if (Object.prototype.hasOwnProperty.call(payload, k)) {
           state.policy[k] = payload[k];
         }
       });
+    }
+    if (payload.telemetry && typeof payload.telemetry === "object") {
+      state.telemetry = Object.assign({}, state.telemetry, payload.telemetry);
     }
     if (payload.failsafe && typeof payload.failsafe === "object") {
       state.failsafe = Object.assign({}, state.failsafe, payload.failsafe);
@@ -1048,6 +1120,34 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       yieldBadge.className = "badge";
       yieldBadge.textContent = "人机共驾: 已关闭";
     }
+
+    var spBadge = el("speedProfileBadge");
+    if (spBadge) {
+      var spVal = String(p.speed_profile || "balanced");
+      spBadge.textContent = "节奏: " + spVal;
+    }
+  }
+
+  function renderTelemetry() {
+    var p = state.policy || {};
+    var t = state.telemetry || {};
+    var hc = (t.hot_cache && typeof t.hot_cache === "object") ? t.hot_cache : {};
+    var spVal = String(p.speed_profile || "balanced");
+    var tBadge = el("telemetrySpeedBadge");
+    if (tBadge) tBadge.textContent = "speed_profile: " + spVal;
+    var box = el("telemetrySummary");
+    if (!box) return;
+    var avgObs = Number(t.avg_observe_ms || 0).toFixed(1);
+    var obsCnt = Number(t.observe_count || 0);
+    var hitPct = (Number(hc.hit_rate || 0) * 100).toFixed(1);
+    var avgAct = Number(t.avg_act_ms || 0).toFixed(1);
+    var actCnt = Number(t.act_count || 0);
+    var peakApm = Number(t.peak_actions_per_min || 0).toFixed(1);
+    box.textContent =
+      "观测均耗时: " + avgObs + " ms (" + obsCnt + " 次) · " +
+      "热缓存命中率: " + hitPct + "% · " +
+      "动作均耗时: " + avgAct + " ms (" + actCnt + " 次) · " +
+      "峰值吞吐: " + peakApm + " actions/min";
   }
 
   function renderPinAndWindows() {
@@ -1337,6 +1437,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     renderMacosPermBanner();
     renderPinAndWindows();
     renderToggles();
+    renderTelemetry();
     renderAllowlist();
     renderAudit();
   }

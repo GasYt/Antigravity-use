@@ -106,12 +106,15 @@ EXTENDED_VKS: frozenset[int] = frozenset(
 _CLASSIC_EDIT_PREFIXES = ("edit", "richedit", "scintilla")
 _EDIT_CLASS_HINTS = _CLASSIC_EDIT_PREFIXES
 
-# 现代框架非焦点不响应 PostMessage 的窗口类名/前缀集合（Chromium/Electron/UWP）
+# 现代框架非焦点不响应 PostMessage 的窗口类名/前缀集合（Chromium/Electron/UWP/WPF/WinUI）
 MODERN_NON_POSTMESSAGE_PREFIXES = (
     "chrome_widgetwin_",
     "chrome_renderwidgethosthwnd",
     "applicationframewindow",
     "windows.ui.core.corewindow",
+    "windows.ui.composition.",
+    "microsoft.ui.content.",
+    "hwndwrapper",
 )
 
 
@@ -753,6 +756,10 @@ def _find_edit_child_hwnd(hwnd: int) -> int:
     if _is_classic_edit_class(_get_class_name(hwnd)):
         return hwnd
 
+    enum_fn = getattr(user32, "EnumChildWindows", None)
+    if not callable(enum_fn):
+        return hwnd
+
     found: list[int] = []
 
     def _cb(child_hwnd: int, _lparam: int) -> bool:
@@ -762,7 +769,10 @@ def _find_edit_child_hwnd(hwnd: int) -> int:
                 return False
         return True
 
-    user32.EnumChildWindows(hwnd, WNDENUMPROC(_cb), 0)
+    try:
+        enum_fn(hwnd, WNDENUMPROC(_cb), 0)
+    except Exception:
+        return hwnd
     return found[0] if found else hwnd
 
 
@@ -885,10 +895,22 @@ def background_type(
 def background_key(hwnd: int, vk: int) -> bool:
     """通过 PostMessageW(WM_KEYDOWN / WM_KEYUP) 向后台窗口发送单个虚拟键。"""
     enable_dpi_awareness()
-    if not _is_valid_window(hwnd):
+    if not _is_valid_window(hwnd) or _is_hung_window(hwnd):
         return False
     if not isinstance(vk, int) or vk <= 0 or vk > 0xFF:
         return False
+    if _is_modern_non_postmessage_class(_get_class_name(hwnd)):
+        return False
+
+    target_hwnd = hwnd
+    # 浏览器前进/后退导航键（VK_BROWSER_BACK=0xA6 / VK_BROWSER_FORWARD=0xA7）直达容器窗口；
+    # 其余按键在经典 Win32 容器下优先定位内部可编辑子控件（并二次校验子句柄非 modern 类）。
+    if vk not in (0xA6, 0xA7):
+        resolved = _find_edit_child_hwnd(hwnd)
+        if resolved and resolved != hwnd:
+            if _is_modern_non_postmessage_class(_get_class_name(resolved)):
+                return False
+            target_hwnd = resolved
 
     user32 = ctypes.windll.user32
     scan = int(user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) & 0xFF
@@ -896,9 +918,9 @@ def background_key(hwnd: int, vk: int) -> bool:
     lparam_down = 1 | (scan << 16) | (ext << 24)
     lparam_up = 1 | (scan << 16) | (ext << 24) | (1 << 30) | (1 << 31)
 
-    ok_down = bool(user32.PostMessageW(hwnd, WM_KEYDOWN, vk, lparam_down))
+    ok_down = bool(user32.PostMessageW(target_hwnd, WM_KEYDOWN, vk, lparam_down))
     time.sleep(0.01)
-    ok_up = bool(user32.PostMessageW(hwnd, WM_KEYUP, vk, lparam_up))
+    ok_up = bool(user32.PostMessageW(target_hwnd, WM_KEYUP, vk, lparam_up))
     return ok_down and ok_up
 
 

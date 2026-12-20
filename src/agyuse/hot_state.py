@@ -584,6 +584,10 @@ class HotObservationCache:
         self._foreground_generation: int = 0
         self._hwnd_generations: dict[int, int] = {}
         self._last_event_mono: float = 0.0
+        # O4：线程安全热感知缓存性能遥测计数
+        self._hits: int = 0
+        self._misses: int = 0
+        self._invalidations: int = 0
 
         self._lease_until: float = 0.0
         self._closed: bool = False
@@ -634,6 +638,44 @@ class HotObservationCache:
     def lease_remaining_sec(self) -> float:
         with self._lock:
             return max(0.0, self._lease_until - time.monotonic())
+
+    @property
+    def hits(self) -> int:
+        """返回热缓存命中总次数。"""
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        """返回热缓存未命中总次数。"""
+        with self._lock:
+            return self._misses
+
+    @property
+    def invalidations(self) -> int:
+        """返回热缓存主动失效总次数。"""
+        with self._lock:
+            return self._invalidations
+
+    @property
+    def hit_rate(self) -> float:
+        """返回热缓存命中率（0.0..1.0）。"""
+        with self._lock:
+            total = self._hits + self._misses
+            return round(self._hits / total, 4) if total > 0 else 0.0
+
+    def telemetry(self) -> dict[str, Any]:
+        """返回热感知缓存的线程安全遥测统计快照。"""
+        with self._lock:
+            total = self._hits + self._misses
+            rate = round(self._hits / total, 4) if total > 0 else 0.0
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "invalidations": self._invalidations,
+                "hit_rate": rate,
+                "entries": len(self._entries),
+            }
 
     def get_hwnd_generation(self, hwnd: int) -> int:
         with self._lock:
@@ -781,6 +823,8 @@ class HotObservationCache:
     ) -> tuple[list[UiaNode], bool] | None:
         """若缓存未过期、矩形一致且自写入以来未发生前台切换或关联脏事件，则返回安全副本。"""
         if max_age_sec <= 0.0:
+            with self._lock:
+                self._misses += 1
             return None
         now = time.monotonic()
         norm_hwnd = int(hwnd) if hwnd is not None else None
@@ -789,20 +833,27 @@ class HotObservationCache:
         with self._lock:
             entry = self._entries.get(str(target_key))
             if entry is None:
+                self._misses += 1
                 return None
             if (now - entry.created_mono) > float(max_age_sec):
                 del self._entries[entry.target_key]
+                self._misses += 1
                 return None
             if entry.hwnd != norm_hwnd or entry.target_rect != rect_norm:
+                self._misses += 1
                 return None
             if self._foreground_generation != entry.foreground_generation:
+                self._misses += 1
                 return None
             if norm_hwnd is not None:
                 if self._hwnd_generations.get(norm_hwnd, 0) != entry.hwnd_generation:
+                    self._misses += 1
                     return None
             else:
                 if self._dirty_generation != entry.dirty_generation:
+                    self._misses += 1
                     return None
+            self._hits += 1
             nodes_snapshot = entry.nodes
             truncated = entry.truncated
 
@@ -812,6 +863,7 @@ class HotObservationCache:
         """主动失效指定 hwnd 或全部缓存（通常在执行器点击/输入后立即调用）。"""
         norm_hwnd = int(hwnd) if hwnd is not None else None
         with self._lock:
+            self._invalidations += 1
             self._dirty_generation += 1
             if norm_hwnd is None:
                 self._entries.clear()

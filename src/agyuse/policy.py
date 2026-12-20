@@ -62,6 +62,21 @@ _HOTKEY_ALIASES: dict[str, str] = {
     "delete": "del",
 }
 _MODIFIER_ORDER: dict[str, int] = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3, "cmd": 4}
+_CONTROL_CHECK_ACTIONS: frozenset[str] = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "middle_click",
+        "long_press",
+        "long_press_at",
+        "drag",
+        "swipe",
+        "type",
+        "type_text_at",
+        "invoke",
+    }
+)
 
 if sys.platform == "win32":
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -509,6 +524,16 @@ class PolicyEngine:
                 return kw
         return None
 
+    def matches_confirm_control(self, node_name: str) -> str | None:
+        """检查目标 UIA/AX 控件名称是否命中高危不可逆关键词（不区分大小写），命中返回关键词。"""
+        if not node_name:
+            return None
+        lower_name = str(node_name).lower()
+        for kw in self.config.confirm_control_keywords:
+            if kw and kw.lower() in lower_name:
+                return kw
+        return None
+
     def matches_confirm_hotkey(self, keys: list[str] | str) -> str | None:
         """检查组合键是否命中敏感确认热键列表（归一化键序与大小写），命中返回配置项。"""
         target_sig = _normalize_hotkey(keys)
@@ -535,6 +560,8 @@ class PolicyEngine:
         window: WindowInfo | None,
         action_desc: str,
         keys: list[str] | str | None = None,
+        *,
+        target_node_name: str | None = None,
     ) -> tuple[bool, str]:
         """判定已放行的写入动作是否需要用户显式确认（safety_acknowledgement）。"""
         if window is not None:
@@ -552,10 +579,23 @@ class PolicyEngine:
                     f"快捷键命中受控热键 '{matched_hk}'，执行前必须由用户确认并携带 safety_acknowledgement=true。",
                 )
 
+        cfg = self.config
+        act_norm = (action_desc or "").strip().lower()
+        if (
+            target_node_name
+            and act_norm in _CONTROL_CHECK_ACTIONS
+            and not cfg.auto_approve_confirm_tier
+        ):
+            matched_ctrl = self.matches_confirm_control(target_node_name)
+            if matched_ctrl is not None:
+                return (
+                    True,
+                    f"目标控件命中高危关键词 '{matched_ctrl}'，执行 {action_desc} 前必须由用户确认并携带 safety_acknowledgement=true。",
+                )
+
         if window is None:
             return False, ""
 
-        cfg = self.config
         tier = self.classify_process(window.process, window.is_elevated)
         if tier == "confirm_required" and not cfg.auto_approve_confirm_tier:
             return (
