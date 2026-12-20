@@ -818,18 +818,123 @@ class ActionExecutor:
             except Exception:
                 pass
 
+    @staticmethod
+    def _has_explicit_focus_target(req: ActionRequest) -> bool:
+        """判断动作是否为带显式目标的 focus_window。"""
+        if req.action.strip().lower() != "focus_window":
+            return False
+        has_hwnd = req.target_hwnd is not None and int(req.target_hwnd) > 0
+        has_proc = isinstance(req.target_process, str) and bool(req.target_process.strip())
+        has_title = isinstance(req.target_title, str) and bool(req.target_title.strip())
+        return has_hwnd or has_proc or has_title
+
+    @classmethod
+    def _is_lease_exempt_action(cls, req: ActionRequest) -> bool:
+        """判断单步动作是否允许豁免 observation_id 租约过期/淘汰校验。"""
+        act = req.action.strip().lower()
+        if act in {"wait", "clear_annotations"}:
+            return True
+        return cls._has_explicit_focus_target(req)
+
+    def _build_fallback_snapshot(
+        self, observation_id: str, req: ActionRequest | None = None
+    ) -> ObservationSnapshot:
+        """为豁免租约的恢复/置前操作构造最小可用兜底快照。"""
+        fg = get_foreground_window_info()
+        now = time.monotonic()
+        target = "active_window"
+        target_hwnd = fg.hwnd if fg else 0
+        target_pid = fg.pid if fg else 0
+        target_process = fg.process if fg else ""
+        target_title = fg.title if fg else ""
+        target_rect = fg.rect if fg else Rect(0, 0, 1, 1)
+
+        if req is not None and req.target_hwnd is not None and int(req.target_hwnd) > 0:
+            target = f"hwnd:{int(req.target_hwnd)}"
+            win = get_window_info(int(req.target_hwnd))
+            if win is not None:
+                target_hwnd = win.hwnd
+                target_pid = win.pid
+                target_process = win.process
+                target_title = win.title
+                if win.rect.width > 0 and win.rect.height > 0:
+                    target_rect = win.rect
+        elif req is not None and isinstance(req.target_process, str) and req.target_process.strip():
+            target = f"process:{req.target_process.strip()}"
+
+        return ObservationSnapshot(
+            observation_id=observation_id or "obs_fallback",
+            created_at=now,
+            expires_at=now + 30.0,
+            target=target,
+            target_rect=target_rect,
+            foreground_hwnd=fg.hwnd if fg else 0,
+            foreground_process=fg.process if fg else "",
+            foreground_title=fg.title if fg else "",
+            target_hwnd=target_hwnd,
+            target_pid=target_pid,
+            target_process=target_process,
+            target_title=target_title,
+            obs_signature="",
+            nodes={},
+        )
+
+    def _recalibrate_norm_point_after_focus(
+        self,
+        req: ActionRequest,
+        snap: ObservationSnapshot,
+        bound_win: WindowInfo,
+        used_selector: bool,
+    ) -> tuple[int, int] | None:
+        """后台窗口置前后重查窗口矩形，对 norm_1000 坐标执行重校准以防尺寸变化或最小化恢复导致点偏。"""
+        if (
+            req.ref_id
+            or used_selector
+            or req.x is None
+            or req.y is None
+            or req.coord_space != "norm_1000"
+        ):
+            return None
+        if (snap.target or "").strip().lower() == "screen":
+            return None
+        new_win = get_window_info(bound_win.hwnd)
+        if (
+            new_win is not None
+            and new_win.rect.width > 0
+            and new_win.rect.height > 0
+            and new_win.rect != snap.target_rect
+        ):
+            return norm_to_physical(req.x, req.y, new_win.rect)
+        return None
+
     def _validate_lease(
-        self, observation_id: str, allow_focus_change: bool
+        self,
+        observation_id: str,
+        allow_focus_change: bool,
+        *,
+        exempt_lease: bool = False,
+        fallback_req: ActionRequest | None = None,
     ) -> tuple[ObservationSnapshot | None, str | None]:
+        if exempt_lease and self._failsafe.is_tripped():
+            return None, f"Failsafe 急停已激活: {self._failsafe.status()['reason']}"
+
         if not observation_id:
+            if exempt_lease:
+                return self._build_fallback_snapshot(observation_id, fallback_req), None
             return None, "缺少 observation_id，请先调用 computer_observe 获取最新桌面感知。"
+
         snap = self._store.get(observation_id)
         if snap is None:
+            if exempt_lease:
+                return self._build_fallback_snapshot(observation_id, fallback_req), None
             return None, f"无效或已被淘汰的 observation_id: {observation_id}，请重新观测。"
+
         if snap.is_expired():
+            if exempt_lease:
+                return snap, None
             return None, f"observation_id ({observation_id}) 已超过 30 秒租约有效期，请重新观测。"
 
-        if not allow_focus_change and snap.foreground_hwnd:
+        if not exempt_lease and not allow_focus_change and snap.foreground_hwnd:
             fg = get_foreground_window_info()
             if fg and fg.hwnd != snap.foreground_hwnd:
                 if self._policy.config.auto_focus_target and snap.target_hwnd:
@@ -1707,6 +1812,12 @@ class ActionExecutor:
                         raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
 
                 self._try_auto_focus(bound_win)
+                recal_pt = self._recalibrate_norm_point_after_focus(
+                    req, snap, bound_win, used_selector
+                )
+                if recal_pt is not None:
+                    px, py = recal_pt
+                    target_confirm_rect = self._box_around_point(px, py)
 
             px, py, hit_win = self._clamp_foreground_point_and_window(px, py, req.coord_space)
             if hit_win is None:
@@ -2049,6 +2160,12 @@ class ActionExecutor:
                         raise RuntimeError(f"后台无焦点输入失败 ({used_bg})。")
 
                 self._try_auto_focus(bound_win)
+                recal_pt = self._recalibrate_norm_point_after_focus(
+                    req, snap, bound_win, used_selector
+                )
+                if recal_pt is not None:
+                    click_pt = recal_pt
+                    type_confirm_rect = self._box_around_point(*click_pt)
 
             fg = get_foreground_window_info()
             if click_pt is not None:
@@ -2237,6 +2354,12 @@ class ActionExecutor:
                 if background_mode == "background":
                     raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
                 self._try_auto_focus(bound_win)
+                recal_pt = self._recalibrate_norm_point_after_focus(
+                    req, snap, bound_win, used_selector
+                )
+                if recal_pt is not None:
+                    click_pt = recal_pt
+                    type_confirm_rect = self._box_around_point(*click_pt)
 
             fg = get_foreground_window_info()
             self._check_window_and_audit(
@@ -2303,6 +2426,12 @@ class ActionExecutor:
                     raise RuntimeError(f"按键 {keys} 不支持后台无焦点模式。")
 
                 self._try_auto_focus(bound_win)
+                recal_pt = self._recalibrate_norm_point_after_focus(
+                    req, snap, bound_win, used_selector
+                )
+                if recal_pt is not None:
+                    click_pt = recal_pt
+                    type_confirm_rect = self._box_around_point(*click_pt)
 
             fg = get_foreground_window_info()
             self._check_window_and_audit(
@@ -2344,7 +2473,13 @@ class ActionExecutor:
     ) -> tuple[dict, bytes | None]:
         """执行单步操作并可选返回紧凑新观测。"""
         with self._exec_lock:
-            snap, err = self._validate_lease(observation_id, allow_focus_change)
+            exempt = self._is_lease_exempt_action(req)
+            snap, err = self._validate_lease(
+                observation_id,
+                allow_focus_change,
+                exempt_lease=exempt,
+                fallback_req=req,
+            )
             if err or snap is None:
                 return {"ok": False, "error": err}, None
 
@@ -2446,6 +2581,14 @@ class ActionExecutor:
 
             jpeg_bytes: bytes | None = None
             if observe_after:
+                observe_target = snap.target
+                if res.get("action") == "focus_window" and res.get("hwnd"):
+                    t_lower = (snap.target or "").strip().lower()
+                    if t_lower.startswith(("hwnd:", "process:")) or t_lower in {
+                        "active_window",
+                        "foreground",
+                    }:
+                        observe_target = f"hwnd:{int(res['hwnd'])}"
                 had_write = (
                     str(res.get("action", req.action)).strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS
                 )
@@ -2453,7 +2596,7 @@ class ActionExecutor:
                     snap, had_write, speed_profile=self._resolve_speed_profile(req)
                 )
                 obs_payload, jpeg_bytes = self._observer.observe(
-                    target=snap.target,
+                    target=observe_target,
                     include_screenshot=include_screenshot,
                     compact=True,
                     diff=True,
@@ -2481,7 +2624,17 @@ class ActionExecutor:
             }, None
 
         with self._exec_lock:
-            snap, err = self._validate_lease(observation_id, allow_focus_change)
+            exempt = self._has_explicit_focus_target(steps[0])
+            existing_snap = self._store.get(observation_id) if observation_id else None
+            was_expired_or_missing = exempt and (
+                existing_snap is None or existing_snap.is_expired()
+            )
+            snap, err = self._validate_lease(
+                observation_id,
+                allow_focus_change,
+                exempt_lease=exempt,
+                fallback_req=steps[0],
+            )
             if err or snap is None:
                 return {"ok": False, "error": err}, None
 
@@ -2564,7 +2717,11 @@ class ActionExecutor:
                                     target_pid=new_win.pid,
                                     target_process=new_win.process,
                                     target_title=new_win.title,
-                                    nodes={} if new_win.hwnd != snap.target_hwnd else snap.nodes,
+                                    nodes=(
+                                        {}
+                                        if (was_expired_or_missing or new_win.hwnd != snap.target_hwnd)
+                                        else snap.nodes
+                                    ),
                                 )
                         if idx + 1 < n_steps:
                             inter_sec = self._resolve_inter_step_sec(step)

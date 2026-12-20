@@ -106,7 +106,7 @@ EXTENDED_VKS: frozenset[int] = frozenset(
 _CLASSIC_EDIT_PREFIXES = ("edit", "richedit", "scintilla")
 _EDIT_CLASS_HINTS = _CLASSIC_EDIT_PREFIXES
 
-# 现代框架非焦点不响应 PostMessage 的窗口类名/前缀集合（Chromium/Electron/UWP/WPF/WinUI）
+# 现代框架非焦点不响应 PostMessage 的窗口类名/前缀集合（Chromium/Electron/UWP/WPF/WinUI/Qt/微信/Flutter/SDL）
 MODERN_NON_POSTMESSAGE_PREFIXES = (
     "chrome_widgetwin_",
     "chrome_renderwidgethosthwnd",
@@ -115,6 +115,13 @@ MODERN_NON_POSTMESSAGE_PREFIXES = (
     "windows.ui.composition.",
     "microsoft.ui.content.",
     "hwndwrapper",
+    "qt5",
+    "qt6",
+    "qwidget",
+    "wechat",
+    "weixin",
+    "flutterview",
+    "sdl_app",
 )
 
 

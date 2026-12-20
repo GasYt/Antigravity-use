@@ -587,6 +587,43 @@ def _merge_popup_and_main_nodes(
     return merged, truncated
 
 
+_SPARSE_SEMANTIC_ROLES: frozenset[str] = frozenset(
+    {"Edit", "Document", "Text", "ListItem", "MenuItem", "TreeItem"}
+)
+
+
+def _has_sparse_content_area(nodes: list[UiaNode], target_rect: Rect) -> bool:
+    """判定窗口是否属于外框有 UIA 但内部核心内容区全自绘的稀疏空洞窗口。
+
+    仅在窗口尺寸达到主窗口量级（width >= 300 且 height >= 250）时进行空洞判定，
+    避免对仅有 1~2 个按钮的小型弹窗误触发 OCR 冷启动。
+    """
+    if target_rect.width < 300 or target_rect.height < 250:
+        return False
+    if len(nodes) <= 2:
+        return True
+    # 3~4 个节点的小型测试/工具栏窗口不按“外框空洞”误判，外框 >= 5 节点时才检测核心内容区空洞
+    if len(nodes) < 5:
+        return False
+
+    core_left = target_rect.left + target_rect.width * 0.10
+    core_right = target_rect.right - target_rect.width * 0.10
+    core_top = target_rect.top + target_rect.height * 0.08
+    core_bottom = target_rect.bottom - target_rect.height * 0.08
+
+    core_count = 0
+    semantic_count = 0
+    for node in nodes:
+        if node.role in _SPARSE_SEMANTIC_ROLES:
+            semantic_count += 1
+        cx = (node.physical_rect.left + node.physical_rect.right) / 2.0
+        cy = (node.physical_rect.top + node.physical_rect.bottom) / 2.0
+        if core_left <= cx <= core_right and core_top <= cy <= core_bottom:
+            core_count += 1
+
+    return core_count <= 2 and semantic_count == 0
+
+
 def _finalize_jpeg_image(
     img: Image.Image,
     *,
@@ -978,7 +1015,8 @@ class Observer:
                             pass
 
                     need_ocr = (effective_ocr == "always") or (
-                        effective_ocr == "auto" and len(nodes) == 0
+                        effective_ocr == "auto"
+                        and (len(nodes) == 0 or _has_sparse_content_area(nodes, target_rect))
                     )
                     ocr_ready = is_native_ocr_available() or (
                         recognize_image_ocr is not _DEFAULT_RECOGNIZE_IMAGE_OCR

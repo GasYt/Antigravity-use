@@ -270,7 +270,13 @@ async def _lifespan(_server: MCPServer):
 
 mcp = MCPServer(
     name="agyuse_mcp",
-    instructions="AGYUse MCP (Windows & macOS): 先 computer_observe(紧凑差分)，多步用 computer_batch；支持 hwnd:N/process:app 后台操控；遇 UAC/锁屏/Failsafe 立即停止。",
+    instructions=(
+        "AGYUse 极速桌面操控 (Win/Mac): "
+        "1) 起手同回合并行调 computer_windows(include_minimized=True) 与目标 computer_observe；"
+        "2) 凡 ≥2 步操作必须合并为单次 computer_batch(speed_profile='fast', observe_after=True, include_screenshot=True)，严禁拆成多次 computer_act；"
+        "3) 自绘/IM窗口(如微信/Qt)用 ocr_fallback='always' 并置前(foreground)或用 Ctrl+F 搜索直达；"
+        "4) 汇报前必须核验截图确认真实生效，结束调 computer_policy(op='release_hud')。"
+    ),
     lifespan=_lifespan,
 )
 
@@ -352,7 +358,7 @@ def computer_observe(
         ),
     ] = None,
 ) -> Any:
-    """观测桌面/窗口（支持 hwnd:N/process:app、crop_box 局部原图与 diff 增量差分），返回紧凑 UIA 与 observation_id。"""
+    """观测桌面/窗口（支持 hwnd:N / process:app.exe / active_window / screen、crop_box 局部裁剪与 diff 差分）。对微信/QQ/飞书/Qt/Canvas 等外框有 UIA 但内部自绘的应用，请传 ocr_fallback='always' 与 include_screenshot=True；观测系统托盘请用 target='screen' 配合右下角 crop_box。"""
     clamped_dim = max(240, min(1920, int(image_max_dim)))
     payload, jpeg_bytes = _observer.observe(
         target=target,
@@ -419,7 +425,7 @@ def computer_act(
     background_mode: Literal["auto", "background", "foreground"] = "auto",
     safety_acknowledgement: bool = False,
 ) -> Any:
-    """单步操作（原子输入、长按/滑屏/导航、极光圈注、动态选择器、后台无焦点及 safety_decision）。"""
+    """[单步微调工具] 执行单个原子动作。注意：若后续有紧邻步骤（如点击后立即输入发送、展开菜单后点击子项），请改用 computer_batch 一次完成。"""
     req = ActionRequest(
         action=action,
         ref_id=ref_id,
@@ -487,7 +493,7 @@ def computer_batch(
     background_mode: Literal["auto", "background", "foreground"] = "auto",
     safety_acknowledgement: bool = False,
 ) -> Any:
-    """批执行 ≤12 步，返回精简回执与增量差分观测。"""
+    """[首选主力工具] 单批顺序执行 1–12 步桌面操作（推荐多步连招如 focus_window + 点击/快捷键搜索 + type_text_at + 回车一次性完成，设 speed_profile='fast' 与 include_screenshot=True 闭环校验，消除多轮往返延迟）。"""
     reqs = [
         ActionRequest(
             action=s.action,
@@ -866,7 +872,13 @@ def computer_policy(
     elif op == "reset_failsafe":
         res = _failsafe.reset(reason or "manual reset via computer_policy")
         _policy.write_audit_log("computer_policy", "reset_failsafe", None, True, "policy", reason or "")
-        return _dumps(_build_policy_console_payload(cfg, op_name="reset_failsafe", extra=res))
+        compact_reset: dict[str, Any] = {
+            "ok": True,
+            "op": "reset_failsafe",
+            **res,
+            "failsafe": _failsafe.status(),
+        }
+        return _dumps(compact_reset)
     elif op == "pin_target":
         resolved_win = None
         if target_hwnd is not None and int(target_hwnd) > 0:
@@ -904,6 +916,20 @@ def computer_policy(
         "policy",
         reason or (process_name or (f"hwnd:{target_hwnd}" if target_hwnd else (target_title or ""))),
     )
+    if op in ("allow_process", "remove_process"):
+        norm_proc = normalize_process_name(process_name or "")
+        compact_proc: dict[str, Any] = {
+            "ok": True,
+            "op": op,
+            "process_name": norm_proc,
+            "allowlist": cfg.allowlist,
+            "failsafe": {"tripped": _failsafe.is_tripped()},
+        }
+        if speed_profile is not None:
+            compact_proc["speed_profile"] = cfg.speed_profile
+        if control_keywords is not None:
+            compact_proc["confirm_control_keywords"] = cfg.confirm_control_keywords
+        return _dumps(compact_proc)
     return _dumps(_build_policy_console_payload(cfg, op_name=op))
 
 
