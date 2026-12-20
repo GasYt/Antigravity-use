@@ -2,12 +2,12 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
   <p><strong>Native Windows &amp; macOS Computer Use Plugin for Google Antigravity</strong></p>
-  <p>Incremental UIA Diff (94%+ Smaller Multi-Turn Context) · Millisecond Batching · Background Control · Google/Claude Computer Use Alignment · Antigravity Aurora HUD</p>
+  <p>Incremental UIA Diff (94%+ Smaller Multi-Turn Context) · Dynamic Selector Combos · Soft Human Yield · Aurora Annotations · Antigravity Aurora HUD</p>
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
+    <img src="https://img.shields.io/badge/Tests-169%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 169 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.6.0-6366F1?style=flat-square" alt="Version v0.6.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -61,9 +61,9 @@
 | :--- | :--- | :--- |
 | **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL + Incremental Diff (94%+ smaller multi-turn context) + on-demand HD `crop_box`** |
 | **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` / macOS `Quartz CGWindow` background capture + focus-free UIA Pattern / `PostMessageW` / `AXUIElement`**, smooth-focusing allowlisted windows only when needed |
-| **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Google Computer Use**: atomic `type_text_at` (`clear_before_typing`/`press_enter`), `long_press`, `swipe`, `go_back`/`go_forward` |
+| **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, plus **local dynamic semantic selectors** (`match_name`/`match_role`) for millisecond popup-menu combos |
 | **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → non-text-safe clipboard restore** |
-| **Visual Feedback & Guardrails** | No status visibility or brittle hard blocks | **Aurora vignette + Obsidian Glass HUD + native-Hz virtual cursor**; physical `Esc` Failsafe + sensitive title/hotkey gating + `safety_decision` |
+| **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor**; **Soft Yield** on physical mouse move (no deadlock) + **Single/Double `Esc` graded control** + `safety_decision` |
 
 ---
 
@@ -194,19 +194,20 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 | Tool | Purpose | Key Parameters |
 | :--- | :--- | :--- |
 | **`computer_observe`** | Capture incremental-diff (`diff=true`) compact UIA DSL + optional `PrintWindow` / `crop_box` HD JPEG screenshot, issuing an `observation_id` | `target`, `compact`, `diff`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
-| **`computer_act`** | Execute atomic `type_text_at` (`clear_before_typing`/`press_enter`), `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, click/drag/hotkey with background mode & `safety_decision` | `observation_id`, `action`, `ref_id` or `(x, y)`, `background_mode`, `safety_acknowledgement` |
-| **`computer_batch`** | Execute up to 12 steps atomically, aborting immediately on safety blocks and returning a unified compact incremental-diff post-batch observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_act`** | Execute atomic `type_text_at`, `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, On-Screen Aurora Annotations (`annotate`/`clear_annotations`), dynamic selectors, & `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms`), soft yield, & unified post-batch diff observation | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | Read-only enumeration of monitors (resolution, DPI scale, refresh rate) and visible top-level windows | `include_minimized`, `process_filter` |
-| **`computer_policy`** | Manage 13 policy & overlay ops: allowlist (`allow_process`/`remove_process`), host protection, confirm mode/title keywords, virtual cursor & Aurora HUD (`release_hud`), auto-focus, and Failsafe hotkey/reset | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | Manage 13 policy & overlay ops: allowlist (`allow_process`/`remove_process`), host protection, confirm mode/title keywords, virtual cursor, annotations & Aurora HUD (`release_hud`), auto-focus, and Failsafe hotkey/reset | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
-<summary>Click to expand all 19 <code>computer_act</code> actions &amp; 13 <code>computer_policy</code> operations</summary>
+<summary>Click to expand all 21 <code>computer_act</code> actions &amp; 13 <code>computer_policy</code> operations</summary>
 
 - **`computer_act` Actions (`action`)**:
   - **Mouse**: `click`, `double_click`, `right_click`, `middle_click`, `move`, `drag`, `scroll`
   - **Text & Keyboard**: `type`, `type_text_at` (atomic `clear_before_typing` & `press_enter`), `key`, `hotkey`
   - **Mobile / Touch Semantics**: `long_press`, `long_press_at`, `swipe`, `go_back`, `go_forward`
-  - **Window & Flow**: `focus_window`, `wait` (interruptible in milliseconds via physical `Esc`)
+  - **On-Screen Aurora Annotations**: `annotate` (`aurora` / `step` / `confirm` / `laser_ring` with `annotate_box`), `clear_annotations`
+  - **Window & Flow**: `focus_window`, `wait` (interruptible in milliseconds via soft yield or single/double `Esc`)
 - **`computer_policy` Operations (`op`)**:
   - **Query & Allowlist**: `get`, `allow_process`, `remove_process`
   - **Safety Gating**: `set_confirm_mode` (`balanced` / `strict`), `set_protect_host_app`, `set_auto_approve_confirm_tier`, `set_confirm_title_keywords`
@@ -234,7 +235,8 @@ flowchart TD
 ```
 
 ### Key Safeguards
-- **Physical Failsafe**: Pressing physical **`Esc`** or moving the cursor into the primary screen's top-left 4px corner immediately locks execution (self-invoked `key("esc")` is masked to prevent false triggers).
+- **Soft Human Yield & Single/Double `Esc` Graded Control**: When the user moves the physical mouse away from the agent's registered point (`human_yield_threshold_px: 32`, `human_yield_grace_ms: 280`), AGYUse gracefully yields control (`status: "yielded_to_user"`) without writing a deadlock file. Under the default `failsafe_esc_mode: "double_lock"`, a single `Esc` triggers a lightweight soft interrupt (`soft_interrupted`), while a double-tap `Esc` within `450ms` (or moving into the top-left 4px corner) engages the hard `failsafe.lock` (`"single_lock"` mode is also supported).
+- **Automatic Amber Confirm Pre-Highlight**: Any action returning `safety_decision: "require_confirmation"` automatically highlights the target region with an amber `confirm` overlay (`"⚠ 待确认操作"`) and updates the HUD status.
 - **Host Protection**: `protect_host_app` is enabled by default so the agent cannot click permission prompts inside `Antigravity.exe` itself.
 - **Confirmation Tier**: Terminals and IDEs trigger Antigravity's native `ask` confirmation rather than hard-blocking, or can be tuned via `auto_approve_confirm_tier: true`.
 
@@ -267,7 +269,12 @@ Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json`
   "cursor_idle_sec": 2.0,
   "auto_focus_target": true,
   "failsafe_hotkey": "esc",
-  "failsafe_corner": true
+  "failsafe_corner": true,
+  "human_yield_enabled": true,
+  "human_yield_threshold_px": 32,
+  "human_yield_grace_ms": 280,
+  "failsafe_esc_mode": "double_lock",
+  "esc_double_tap_ms": 450
 }
 ```
 
@@ -317,9 +324,10 @@ See [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md), and [Security Po
 ## FAQ
 
 <details>
-<summary>1. How do I recover after triggering the Failsafe lock with Esc?</summary>
+<summary>1. How do I recover after triggering the Failsafe lock, or after Soft Yield / single Esc?</summary>
 
-Pressing physical `Esc` or moving the cursor into the top-left 4px corner immediately halts all write actions and writes a lock file. Ask the agent to invoke (or approve) `computer_policy(op="reset_failsafe")` to unlock.
+- **Moving the mouse (Soft Yield) or single-tapping `Esc` (Soft Interrupt)**: Does NOT write a lock file; the HUD shows that control was yielded or paused, and you can immediately continue instructing the agent.
+- **Double-tapping `Esc` or moving into the top-left 4px corner (Hard Lock)**: Halts all write actions and writes `failsafe.lock`. Ask the agent to invoke (or approve) `computer_policy(op="reset_failsafe")` to unlock.
 
 </details>
 

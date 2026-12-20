@@ -2,10 +2,11 @@
 
 ## 四层安全模型
 
-1. **Failsafe 硬急停（Layer 1）**
-   - 默认热键：`esc`（物理 `Esc` 键，程序自身注入 `VK_ESCAPE` 期间自动屏蔽防误触），可选 `ctrl+alt+esc` 或 `none`。
+1. **Failsafe 硬急停、软中断与柔性让权（Layer 1）**
+   - 默认热键：`esc`（支持 `failsafe_esc_mode`: `"double_lock"` 默认 450ms 内双击硬锁 / 单击软中断暂停当前批次；或 `"single_lock"` 单击硬锁），可选 `ctrl+alt+esc` 或 `none`（程序自身注入 `VK_ESCAPE` 期间自动屏蔽防误触）。
+   - 人机共驾柔性让权：`human_yield_enabled: true`（阈值 `32px`，宽限期 `280ms`），检测到用户物理移动鼠标时立即优雅中止并返还控制权（`status: "yielded_to_user"`），绝不写入 `failsafe.lock` 死锁文件。
    - 屏幕热区：虚拟桌面外角 `4x4` 物理像素区域（需鼠标先离开热区后再次移入触发）。
-   - 触发后立即写入 `failsafe.lock`、释放按键并收起 HUD 与虚拟小鼠标，阻断一切写入操作；需人工确认后调用 `computer_policy(op="reset_failsafe")` 解锁。
+   - 硬锁定触发后立即写入 `failsafe.lock`、释放按键并收起 HUD、圈注层与虚拟小鼠标，阻断一切写入操作；需人工确认后调用 `computer_policy(op="reset_failsafe")` 解锁。
 
 2. **进程分级、敏感标题/热键与 `safety_decision` 协议（Layer 2 & Layer 3）**
    - **`allowlist`（默认 10 个，自动放行）**：`notepad.exe`, `calc.exe`, `mspaint.exe`, `explorer.exe`, `msedge.exe`, `chrome.exe`, `firefox.exe`, `winword.exe`, `excel.exe`, `powerpnt.exe`。

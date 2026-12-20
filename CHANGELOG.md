@@ -1,5 +1,19 @@
 # 更新日志 (Changelog)
 
+## [v0.6.0] - 2026-12-20
+
+### 对标 OpenAI Skydive & Codex Computer Use 的三大核心升级
+- **人机共驾柔性让权（Soft Yield）+ 单/双击 Esc 分级控制**（`config.py`, `failsafe.py`, `executor.py`, `server.py`）：
+  - 新增 `human_yield_enabled`（默认 `True`）、`human_yield_threshold_px`（默认 `32px`）与 `human_yield_grace_ms`（默认 `280ms`）；Agent 执行前台鼠标操作时登记预期落点与宽限期，一旦检测到用户主动移动物理鼠标偏离达阈值，立即优雅中止当前批处理（返回 `status: "yielded_to_user"`, `yielded: True`），HUD 更新为 `"检测到手动接管 · 已自动让出鼠标"`，**绝不写入 `failsafe.lock` 死锁文件**，可随时继续下一轮操作；
+  - 新增 `failsafe_esc_mode`（默认 `"double_lock"`，兼容 `"single_lock"`）与 `esc_double_tap_ms`（默认 `450ms`）：单击 `Esc` 触发轻量软中断（`soft_interrupted`，仅暂停当前批次/等待并提示 `"已暂停当前操作 · 双击 Esc 全局锁定"`），`450ms` 内双击 `Esc` 方才触发全局 `failsafe.lock` 急停锁定。
+- **屏幕极光圈注高亮层（On-Screen Aurora Annotations）与高危动作琥珀预确认**（`annotation_overlay.py`, `macos_overlay.py`, `observer.py`, `executor.py`, `server.py`）：
+  - 新增透明点击穿透的屏幕极光圈注图层（Windows `UpdateLayeredWindow` 32-bit Premultiplied BGRA + 常驻单 UI 线程；macOS `MacOSAnnotationOverlay` 原生 `NSWindow` + 非目标平台 `_NoopOverlay` 安全降级），默认启用 `WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone` 并接入 `observer.py` 截屏挂起恢复兜底；
+  - 支持 `aurora`（四色极光框 + 自适应边缘翻转黑曜石微胶囊）、`step`（多步教学导览：同画布累积步骤序号徽章与引导连线）、`confirm`（琥珀金 `#F59E0B` 双层警示框 + `"⚠ 待确认点击"`）、`laser_ring`（Skydive 风格双圈流光椭圆）4 种渲染风格；
+  - `ActionType` 新增 `annotate` 与 `clear_annotations`（支持 `annotate_box`、`ref_id`、`(x, y)` 与动态选择器），`computer_policy(op="release_hud")` 同步释放圈注层；任意动作触发 `safety_decision="require_confirmation"` 时自动在目标区域渲染 `confirm` 琥珀金预警框并将 HUD 更新为 `"AGYUse 等待安全确认 · Esc 退出"`。
+- **`computer_batch` 动态语义选择器毫秒级连招（Local Dynamic Selector & Auto-Wait）**（`uia.py`, `executor.py`, `server.py`）：
+  - `computer_act` 与 `computer_batch` 步骤新增 `match_name`（大小写不敏感精确 > `*` 通配符 > 包含匹配）、`match_role`、`match_automation_id` 与 `wait_appear_ms`（默认 `1200ms`，本地 ~70ms 轮询并实时响应 Failsafe 与柔性让权）；
+  - 无需回传大模型 RTT 即可在本地自动穿透目标窗口与同进程新弹出的菜单/对话框窗口命中新出现控件（如点击 `"文件(F)"` 后直接动态命中 `"另存为*"`），回执附带 `matched_node`，超时未命中立即中止批次并返回 `error: "selector_not_found"`。
+
 ## [v0.5.0] - 2026-12-18
 
 ### 极致省上下文与毫秒级提速（借鉴 Gemini & Claude Computer Use 最新实践）

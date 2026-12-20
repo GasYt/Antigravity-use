@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from agyuse.dpi import get_cursor_pos, get_monitor_for_hwnd, norm_to_physical
+from agyuse import policy as _policy_mod
+from agyuse.annotation_overlay import (
+    DEFAULT_ANNOTATION_DURATION_MS,
+    AnnotationStyle,
+)
+from agyuse.dpi import Rect, get_cursor_pos, get_monitor_for_hwnd, norm_to_physical
 from agyuse.failsafe import FailsafeMonitor
 from agyuse.observer import ObservationSnapshot, ObservationStore, Observer
 from agyuse.policy import (
@@ -22,9 +28,15 @@ from agyuse.policy import (
     list_top_windows,
     redact_sensitive_text,
 )
-from agyuse.uia import UiaNode
+from agyuse.uia import (
+    UiaNode,
+    capture_same_pid_popup_nodes,
+    capture_uia_tree,
+    find_matching_uia_node,
+)
 
 if sys.platform == "win32":
+    from agyuse.annotation_overlay import AnnotationOverlay
     from agyuse.background_win32 import (
         background_click_postmessage,
         background_click_uia,
@@ -67,6 +79,7 @@ else:
     type_text = None  # type: ignore[assignment]
     DesktopOverlayHUD = Any  # type: ignore[assignment,misc]
     AgentCursorOverlay = Any  # type: ignore[assignment,misc]
+    AnnotationOverlay = Any  # type: ignore[assignment,misc]
     hide_agent_cursor = None  # type: ignore[assignment]
     move_agent_cursor_immediate = None  # type: ignore[assignment]
     show_agent_cursor = None  # type: ignore[assignment]
@@ -93,6 +106,8 @@ _CURSOR_ACTION_LABELS: dict[str, str] = {
     "go_back": "后退",
     "go_forward": "前进",
     "focus_window": "切换窗口",
+    "annotate": "圈注",
+    "clear_annotations": "清除圈注",
 }
 
 
@@ -145,10 +160,33 @@ def _format_type_cursor_label(
 class SafetyDecisionError(PermissionError):
     """携带结构化 safety_decision（blocked / require_confirmation）的安全拦截异常。"""
 
-    def __init__(self, reason: str, safety_decision: str = "blocked", tier: str = "unknown") -> None:
+    def __init__(
+        self,
+        reason: str,
+        safety_decision: str = "blocked",
+        tier: str = "unknown",
+        target_rect: Rect | None = None,
+    ) -> None:
         super().__init__(reason)
         self.safety_decision = safety_decision
         self.tier = tier
+        self.target_rect = target_rect
+
+
+class _HumanYieldInterrupt(Exception):
+    """检测到用户物理鼠标移动接管时触发的柔性让权中断（非异常错误）。"""
+
+
+class _SoftInterrupt(Exception):
+    """检测到单击 Esc 时触发的软中断（仅取消当前批次/等待，不触发死锁）。"""
+
+
+class SelectorNotFoundError(RuntimeError):
+    """本地动态语义选择器在 wait_appear_ms 内未命中可见启用控件时抛出。"""
+
+    def __init__(self, message: str, selector: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.selector = selector or {}
 
 
 def _resolve_scroll_deltas(
@@ -199,6 +237,16 @@ class ActionRequest:
     duration_ms: int | None = None
     direction: Direction | None = None
     magnitude: int | None = None
+    # v0.6.0：屏幕极光圈注高亮参数
+    annotate_style: AnnotationStyle = "aurora"
+    annotate_label: str | None = None
+    annotate_step: int | None = None
+    annotate_box: list[float] | None = None
+    # v0.6.0：本地动态语义选择器参数
+    match_name: str | None = None
+    match_role: str | None = None
+    match_automation_id: str | None = None
+    wait_appear_ms: int = 1200
 
 
 def _supports_kwarg(fn: object, name: str) -> bool:
@@ -224,6 +272,7 @@ class ActionExecutor:
         failsafe: FailsafeMonitor,
         hud: DesktopOverlayHUD | None = None,
         cursor_overlay: AgentCursorOverlay | None = None,
+        annotation_overlay: AnnotationOverlay | None = None,
     ) -> None:
         self._store = store
         self._observer = observer
@@ -231,6 +280,7 @@ class ActionExecutor:
         self._failsafe = failsafe
         self._hud = hud
         self._cursor = cursor_overlay
+        self._annotation = annotation_overlay
         self._last_cursor_pos: tuple[int, int] | None = None
         # 写操作串行互斥锁，防止并发 execute_action / execute_batch 争抢鼠标与焦点
         self._exec_lock = threading.RLock()
@@ -248,6 +298,12 @@ class ActionExecutor:
         else:
             suffix = ""
         text = f"AGYUse 正在操作 {label}{suffix}"
+        self._show_or_update_hud(text, target_hwnd=target_hwnd)
+
+    def _show_or_update_hud(self, text: str, target_hwnd: int | None = None) -> None:
+        cfg = self._policy.config
+        if self._hud is None or not cfg.ambient_hud:
+            return
         if target_hwnd:
             try:
                 mon = get_monitor_for_hwnd(int(target_hwnd))
@@ -257,7 +313,36 @@ class ActionExecutor:
                 pass
             except Exception:
                 pass
+        if hasattr(self._hud, "is_visible") and hasattr(self._hud, "update_status"):
+            try:
+                if self._hud.is_visible():
+                    self._hud.update_status(text)
+                    return
+            except Exception:
+                pass
         self._hud.show(text)
+
+    def _hide_cursor_only(self) -> None:
+        if self._cursor is not None:
+            if hasattr(self._cursor, "release"):
+                self._cursor.release()
+            else:
+                self._cursor.hide()
+        else:
+            if sys.platform == "darwin":
+                try:
+                    from agyuse import macos_overlay
+
+                    macos_overlay.hide_agent_cursor_macos()
+                except Exception:
+                    pass
+            elif hide_agent_cursor is not None:
+                hide_agent_cursor()
+
+    def _record_agent_cursor_pos(self, px: int, py: int) -> None:
+        cfg = self._policy.config
+        grace_ms = int(getattr(cfg, "human_yield_grace_ms", 280))
+        self._failsafe.record_agent_cursor(px, py, grace_ms=grace_ms)
 
     def _current_cursor_anchor(self, fallback_win: WindowInfo | None = None) -> tuple[int, int]:
         if self._last_cursor_pos is not None:
@@ -371,18 +456,12 @@ class ActionExecutor:
                 )
 
     def _release_hud(self) -> None:
-        if self._cursor is not None:
-            self._cursor.release()
-        else:
-            if sys.platform == "darwin":
-                try:
-                    from agyuse import macos_overlay
-
-                    macos_overlay.hide_agent_cursor_macos()
-                except Exception:
-                    pass
-            elif hide_agent_cursor is not None:
-                hide_agent_cursor()
+        self._hide_cursor_only()
+        if self._annotation is not None:
+            if hasattr(self._annotation, "release"):
+                self._annotation.release()
+            elif hasattr(self._annotation, "clear"):
+                self._annotation.clear()
         if self._hud is not None:
             if hasattr(self._hud, "release"):
                 self._hud.release()
@@ -413,6 +492,201 @@ class ActionExecutor:
                 )
         return snap, None
 
+    @staticmethod
+    def _has_dynamic_selector(req: ActionRequest) -> bool:
+        if req.ref_id or (req.x is not None and req.y is not None):
+            return False
+        name_ok = isinstance(req.match_name, str) and bool(req.match_name.strip())
+        aid_ok = isinstance(req.match_automation_id, str) and bool(req.match_automation_id.strip())
+        return name_ok or aid_ok
+
+    def _is_window_safe_to_inspect(self, win: WindowInfo | None) -> bool:
+        """判断候选窗口是否允许进行动态选择器 UIA 节点采集（阻断硬边界/提权/宿主保护窗口）。"""
+        if win is None:
+            return False
+        tier = self._policy.classify_process(win.process, win.is_elevated)
+        return tier not in {"hard_block", "hard_block_elevated", "host_protected"}
+
+    def _precheck_selector_target(
+        self,
+        snap: ObservationSnapshot,
+        action_desc: str,
+        tool_name: str,
+        safety_acknowledgement: bool = False,
+    ) -> None:
+        """在动态选择器轮询 UIA 树之前预检目标窗口硬拦截/宿主/未授权边界，防止越界读取与信息泄漏。"""
+        fs = self._failsafe.status()
+        bound_win = self._get_bound_window(snap)
+        candidate = bound_win if bound_win is not None else get_foreground_window_info()
+        allowed, tier, reason = self._policy.check_write_permission(
+            candidate,
+            action_desc,
+            failsafe_tripped=fs["tripped"],
+            failsafe_reason=fs["reason"],
+        )
+        if not allowed:
+            self._policy.write_audit_log(
+                tool=tool_name,
+                action=action_desc,
+                window=candidate,
+                allowed=False,
+                tier=tier,
+                detail=f"selector_precheck: {reason}",
+            )
+            raise SafetyDecisionError(reason, safety_decision="blocked", tier=tier)
+        _ = safety_acknowledgement  # confirm_required 留待命中控件后带精确 target_rect 统一门禁
+
+    def _should_route_popup_to_foreground(
+        self,
+        bound_win: WindowInfo | None,
+        is_bg: bool,
+        px: int,
+        py: int,
+    ) -> bool:
+        """动态选择器命中同进程前台弹出菜单/对话框时，避免误向后台主窗点击或强行置前主窗关掉菜单。"""
+        if not is_bg or bound_win is None:
+            return False
+        node_win = get_window_at_point(px, py)
+        if node_win is None or node_win.hwnd == bound_win.hwnd:
+            return False
+        same_proc = (
+            (bound_win.pid > 0 and node_win.pid == bound_win.pid)
+            or (bool(bound_win.process) and node_win.process == bound_win.process)
+        )
+        return bool(same_proc and node_win.is_foreground)
+
+    def _collect_live_nodes_for_selector(self, snap: ObservationSnapshot) -> list[UiaNode]:
+        """快速采集当前目标窗口及同进程前台弹出菜单/对话框的 UIA / AX 节点列表（含安全边界过滤）。"""
+        desk_ok, _ = _policy_mod.is_default_input_desktop()
+        if not desk_ok:
+            return []
+
+        collected: list[UiaNode] = []
+        bound_win = self._get_bound_window(snap)
+        fg = get_foreground_window_info()
+
+        safe_bound = self._is_window_safe_to_inspect(bound_win)
+        safe_fg = self._is_window_safe_to_inspect(fg)
+        target_pid = bound_win.pid if safe_bound and bound_win else (fg.pid if safe_fg and fg else 0)
+        target_proc = (
+            bound_win.process
+            if safe_bound and bound_win
+            else (snap.target_process or (fg.process if safe_fg and fg else ""))
+        )
+
+        # 1. 若前台切换为同进程弹出的菜单/对话框窗口，优先采集前台窗口节点（严禁跨越安全边界）
+        if safe_fg and fg is not None and fg.hwnd and fg.hwnd != snap.target_hwnd:
+            same_proc = (
+                (target_pid > 0 and fg.pid == target_pid)
+                or (bool(target_proc) and fg.process == target_proc)
+                or not snap.target_hwnd
+            )
+            if same_proc and fg.rect.width > 0 and fg.rect.height > 0:
+                fg_nodes, _ = capture_uia_tree(
+                    target_hwnd=fg.hwnd,
+                    target_rect=fg.rect,
+                    max_nodes=120,
+                    time_budget_sec=0.45,
+                )
+                collected.extend(fg_nodes)
+
+        # 2. 同进程顶层弹出菜单（如 Win32 #32768 菜单）
+        if target_pid > 0:
+            popup_nodes = capture_same_pid_popup_nodes(
+                target_pid,
+                exclude_hwnd=snap.target_hwnd or 0,
+                max_nodes=80,
+                time_budget_sec=0.35,
+            )
+            if popup_nodes:
+                collected.extend(popup_nodes)
+
+        # 3. 绑定目标窗口（或当前观测矩形，若目标窗口不安全则跳过）
+        if bound_win is not None:
+            if not safe_bound:
+                return collected
+            q_hwnd: int | None = bound_win.hwnd
+            q_rect = (
+                bound_win.rect
+                if bound_win.rect.width > 0 and bound_win.rect.height > 0
+                else snap.target_rect
+            )
+        elif safe_fg and fg is not None:
+            q_hwnd = snap.target_hwnd or fg.hwnd
+            q_rect = snap.target_rect
+        else:
+            return collected
+
+        main_nodes, _ = capture_uia_tree(
+            target_hwnd=q_hwnd,
+            target_rect=q_rect,
+            max_nodes=120,
+            time_budget_sec=0.45,
+        )
+        collected.extend(main_nodes)
+        return collected
+
+    def _resolve_dynamic_selector(self, req: ActionRequest, snap: ObservationSnapshot) -> UiaNode:
+        """在 wait_appear_ms 窗口内本地轮询匹配可见启用控件，期间响应急停、软中断与柔性让权。"""
+        timeout_ms = max(0, min(MAX_WAIT_MS, int(req.wait_appear_ms if req.wait_appear_ms is not None else 1200)))
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        selector_meta = {
+            "match_name": req.match_name,
+            "match_role": req.match_role,
+            "match_automation_id": req.match_automation_id,
+            "wait_appear_ms": timeout_ms,
+        }
+
+        while True:
+            if self._failsafe.is_tripped():
+                raise SafetyDecisionError(
+                    f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                    safety_decision="blocked",
+                    tier="failsafe",
+                )
+            if self._failsafe.check_human_yield():
+                raise _HumanYieldInterrupt(
+                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
+                )
+            if self._failsafe.is_soft_interrupted():
+                self._failsafe.consume_soft_interrupt()
+                raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+
+            nodes = self._collect_live_nodes_for_selector(snap)
+            matched = find_matching_uia_node(
+                nodes,
+                match_name=req.match_name,
+                match_role=req.match_role,
+                match_automation_id=req.match_automation_id,
+            )
+            if matched is not None:
+                return matched
+
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                break
+
+            state = self._failsafe.sleep_with_interrupts(min(0.07, left))
+            if state == "tripped":
+                raise SafetyDecisionError(
+                    f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                    safety_decision="blocked",
+                    tier="failsafe",
+                )
+            if state == "yielded":
+                raise _HumanYieldInterrupt(
+                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
+                )
+            if state == "soft_interrupted":
+                self._failsafe.consume_soft_interrupt()
+                raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+
+        raise SelectorNotFoundError(
+            f"在 {timeout_ms}ms 内未找到匹配动态选择器的控件 "
+            f"(match_name={req.match_name!r}, match_role={req.match_role!r}, match_automation_id={req.match_automation_id!r})",
+            selector=selector_meta,
+        )
+
     def _resolve_point(
         self,
         req: ActionRequest,
@@ -426,12 +700,63 @@ class ActionExecutor:
             py = (node.physical_rect.top + node.physical_rect.bottom) // 2
             return px, py, node
 
+        if self._has_dynamic_selector(req):
+            node = self._resolve_dynamic_selector(req, snap)
+            px = (node.physical_rect.left + node.physical_rect.right) // 2
+            py = (node.physical_rect.top + node.physical_rect.bottom) // 2
+            return px, py, node
+
         if req.x is None or req.y is None:
-            raise ValueError("坐标类动作必须提供 ref_id 或 (x, y)。")
+            raise ValueError("坐标类动作必须提供 ref_id、(x, y) 或动态选择器 (match_name/match_automation_id)。")
         if req.coord_space == "physical":
             return int(round(req.x)), int(round(req.y)), None
         px, py = norm_to_physical(req.x, req.y, snap.target_rect)
         return px, py, None
+
+    @staticmethod
+    def _box_around_point(px: int, py: int, half_w: int = 36, half_h: int = 24) -> Rect:
+        return Rect(int(px) - half_w, int(py) - half_h, int(px) + half_w, int(py) + half_h)
+
+    def _resolve_annotation_rect(
+        self, req: ActionRequest, snap: ObservationSnapshot
+    ) -> tuple[Rect, UiaNode | None]:
+        """解析 annotate 动作的目标物理矩形（支持 annotate_box / ref_id / 动态选择器 / (x, y)）。"""
+        if req.annotate_box is not None:
+            if not isinstance(req.annotate_box, (list, tuple)) or len(req.annotate_box) != 4:
+                raise ValueError("annotate_box 必须为包含 4 个数值的数组 [x1, y1, x2, y2]。")
+            try:
+                x1, y1, x2, y2 = (float(v) for v in req.annotate_box)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("annotate_box 必须为 4 个有效有限数值 [x1, y1, x2, y2]。") from exc
+            if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+                raise ValueError("annotate_box 不允许包含 NaN 或 Inf。")
+            if req.coord_space == "physical":
+                left, top = int(round(min(x1, x2))), int(round(min(y1, y2)))
+                right, bottom = int(round(max(x1, x2))), int(round(max(y1, y2)))
+            else:
+                p1x, p1y = norm_to_physical(min(x1, x2), min(y1, y2), snap.target_rect)
+                p2x, p2y = norm_to_physical(max(x1, x2), max(y1, y2), snap.target_rect)
+                left, top, right, bottom = p1x, p1y, p2x, p2y
+            return Rect(left, top, max(left + 8, right), max(top + 8, bottom)), None
+
+        if req.ref_id:
+            node = snap.nodes.get(req.ref_id)
+            if node is None:
+                raise ValueError(f"在观测 {snap.observation_id} 中未找到 ref_id={req.ref_id}")
+            return node.physical_rect, node
+
+        if self._has_dynamic_selector(req):
+            node = self._resolve_dynamic_selector(req, snap)
+            return node.physical_rect, node
+
+        if req.x is not None and req.y is not None:
+            if req.coord_space == "physical":
+                px, py = int(round(req.x)), int(round(req.y))
+            else:
+                px, py = norm_to_physical(req.x, req.y, snap.target_rect)
+            return self._box_around_point(px, py), None
+
+        raise ValueError("annotate 动作必须提供 annotate_box、ref_id、(x, y) 或动态选择器。")
 
     def _resolve_end_point(self, req: ActionRequest, snap: ObservationSnapshot) -> tuple[int, int]:
         if req.to_x is not None and req.to_y is not None:
@@ -461,6 +786,7 @@ class ActionExecutor:
         safety_acknowledgement: bool = False,
         keys: list[str] | str | None = None,
         record_audit: bool = True,
+        target_rect: Rect | None = None,
     ) -> None:
         """统一策略校验、safety_decision 分级判定与 JSONL 审计；未放行时抛出 SafetyDecisionError。"""
         fs = self._failsafe.status()
@@ -494,10 +820,12 @@ class ActionExecutor:
                     tier=tier,
                     detail=f"require_confirmation: {detail}",
                 )
+                resolved_rect = target_rect or (win.rect if win is not None else None)
                 raise SafetyDecisionError(
                     confirm_msg or "该高风险动作需要人工确认后携带 safety_acknowledgement=true 重试。",
                     safety_decision="require_confirmation",
                     tier=tier,
+                    target_rect=resolved_rect,
                 )
             detail = f"[safety_acknowledged] {detail}".strip()
 
@@ -510,6 +838,28 @@ class ActionExecutor:
                 tier=tier,
                 detail=detail,
             )
+
+    def _handle_require_confirmation_visual(
+        self, exc: SafetyDecisionError, snap: ObservationSnapshot
+    ) -> None:
+        """当动作触发 require_confirmation 时，自动在目标区域渲染琥珀金警示框并更新 HUD。"""
+        self._hide_cursor_only()
+        rect = exc.target_rect
+        if rect is None or rect.width <= 0 or rect.height <= 0:
+            rect = snap.target_rect
+        if self._annotation is not None and rect is not None and rect.width > 0 and rect.height > 0:
+            try:
+                self._annotation.show(
+                    rect,
+                    style="confirm",
+                    label="⚠ 待确认操作",
+                    duration_ms=5000,
+                )
+            except Exception:
+                pass
+        self._show_or_update_hud(
+            "AGYUse 等待安全确认 · Esc 退出", target_hwnd=snap.target_hwnd or None
+        )
 
     def _get_bound_window(self, snap: ObservationSnapshot) -> WindowInfo | None:
         if snap.target_hwnd:
@@ -562,13 +912,78 @@ class ActionExecutor:
                     tier="failsafe",
                 )
             ms = max(0, min(MAX_WAIT_MS, int(req.wait_ms)))
-            if not self._failsafe.sleep_unless_tripped(ms / 1000.0):
+            wait_state = self._failsafe.sleep_with_interrupts(ms / 1000.0)
+            if wait_state == "tripped":
                 raise SafetyDecisionError(
                     f"Failsafe 已激活: {self._failsafe.status()['reason']}",
                     safety_decision="blocked",
                     tier="failsafe",
                 )
+            if wait_state == "yielded":
+                raise _HumanYieldInterrupt(
+                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
+                )
+            if wait_state == "soft_interrupted":
+                self._failsafe.consume_soft_interrupt()
+                raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
             return {"ok": True, "action": "wait", "ms": ms}
+
+        if act == "clear_annotations":
+            if self._failsafe.is_tripped():
+                raise SafetyDecisionError(
+                    f"Failsafe 已激活: {self._failsafe.status()['reason']}",
+                    safety_decision="blocked",
+                    tier="failsafe",
+                )
+            if self._annotation is not None:
+                self._annotation.clear()
+            return {"ok": True, "action": "clear_annotations"}
+
+        if act == "annotate":
+            if self._failsafe.is_tripped():
+                raise SafetyDecisionError(
+                    f"Failsafe 已激活: {self._failsafe.status()['reason']}",
+                    safety_decision="blocked",
+                    tier="failsafe",
+                )
+            desk_ok, desk_name = _policy_mod.is_default_input_desktop()
+            if not desk_ok:
+                raise SafetyDecisionError(
+                    f"当前处于非默认输入桌面（{desk_name}，如锁屏/UAC），拒绝渲染圈注。",
+                    safety_decision="blocked",
+                    tier="hard_block_desktop",
+                )
+            fg_ann = get_foreground_window_info()
+            if fg_ann is not None and self._policy.classify_process(fg_ann.process, fg_ann.is_elevated) == "hard_block":
+                raise SafetyDecisionError(
+                    f"当前前台窗口 {fg_ann.process} 属于系统安全边界（UAC/锁屏），禁止圈注。",
+                    safety_decision="blocked",
+                    tier="hard_block",
+                )
+            used_selector = self._has_dynamic_selector(req)
+            rect, node = self._resolve_annotation_rect(req, snap)
+            dur_ms = req.duration_ms if req.duration_ms is not None else DEFAULT_ANNOTATION_DURATION_MS
+            if self._annotation is not None:
+                self._annotation.show(
+                    rect,
+                    style=req.annotate_style,
+                    label=req.annotate_label or "",
+                    step=req.annotate_step,
+                    duration_ms=dur_ms,
+                )
+            out_ann: dict[str, Any] = {
+                "ok": True,
+                "action": "annotate",
+                "style": req.annotate_style,
+                "rect": rect.to_list(),
+            }
+            if used_selector and node is not None:
+                out_ann["matched_node"] = {
+                    "role": node.role,
+                    "name": node.name,
+                    "center": node.center,
+                }
+            return out_ann
 
         if act == "focus_window":
             candidates = list_top_windows(include_minimized=True)
@@ -589,7 +1004,11 @@ class ActionExecutor:
                     chosen = w
                     break
             self._check_window_and_audit(
-                chosen, "focus_window", tool_name, safety_acknowledgement=safety_acknowledgement
+                chosen,
+                "focus_window",
+                tool_name,
+                safety_acknowledgement=safety_acknowledgement,
+                target_rect=chosen.rect if chosen is not None else None,
             )
             assert chosen is not None
             self._notify_hud(chosen.process, target_hwnd=chosen.hwnd)
@@ -621,17 +1040,32 @@ class ActionExecutor:
             "long_press",
             "swipe",
         }:
+            used_selector = self._has_dynamic_selector(req)
+            if used_selector:
+                self._precheck_selector_target(snap, act, tool_name, safety_acknowledgement)
             px, py, node = self._resolve_point(req, snap)
+            effective_bg = is_bg and not (
+                used_selector and node is not None and self._should_route_popup_to_foreground(bound_win, is_bg, px, py)
+            )
+            target_confirm_rect = (
+                node.physical_rect if node is not None else self._box_around_point(px, py)
+            )
+            matched_meta = (
+                {"role": node.role, "name": node.name, "center": node.center}
+                if (used_selector and node is not None)
+                else None
+            )
             cursor_shown = False
             audited_hwnd = 0
 
-            if is_bg and bound_win is not None:
+            if effective_bg and bound_win is not None:
                 self._check_window_and_audit(
                     bound_win,
                     act,
                     tool_name,
                     detail=f"({px},{py})",
                     safety_acknowledgement=safety_acknowledgement,
+                    target_rect=target_confirm_rect,
                 )
                 audited_hwnd = bound_win.hwnd
                 self._notify_hud(bound_win.process, target_hwnd=bound_win.hwnd)
@@ -648,11 +1082,17 @@ class ActionExecutor:
                                 from agyuse import macos_ax
 
                                 if macos_ax.background_click_ax(bound_win.hwnd, node):
-                                    return {"ok": True, "action": act, "at": [px, py], "mode": "bg_ax"}
+                                    res_ax: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_ax"}
+                                    if matched_meta is not None:
+                                        res_ax["matched_node"] = matched_meta
+                                    return res_ax
                             except ImportError:
                                 pass
                         elif background_click_uia is not None and background_click_uia(bound_win.hwnd, node):
-                            return {"ok": True, "action": act, "at": [px, py], "mode": "bg_uia"}
+                            res_uia: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_uia"}
+                            if matched_meta is not None:
+                                res_uia["matched_node"] = matched_meta
+                            return res_uia
                     if act in {"click", "right_click", "middle_click"}:
                         if not cursor_shown:
                             self._show_cursor(
@@ -665,7 +1105,10 @@ class ActionExecutor:
                             and background_click_postmessage is not None
                             and background_click_postmessage(bound_win.hwnd, px, py, button=btn)
                         ):
-                            return {"ok": True, "action": act, "at": [px, py], "mode": "bg_msg"}
+                            res_msg: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_msg"}
+                            if matched_meta is not None:
+                                res_msg["matched_node"] = matched_meta
+                            return res_msg
                     if background_mode == "background":
                         raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
 
@@ -679,6 +1122,7 @@ class ActionExecutor:
                 detail=f"({px},{py})",
                 safety_acknowledgement=safety_acknowledgement,
                 record_audit=(not audited_hwnd or (hit_win is not None and hit_win.hwnd != audited_hwnd)),
+                target_rect=target_confirm_rect,
             )
             self._notify_hud(
                 hit_win.process if hit_win else snap.target_process,
@@ -703,13 +1147,17 @@ class ActionExecutor:
                         px, py, _format_scroll_label(dy, dx), action_kind="scroll", pulse=False
                     )
                     cursor_shown = True
+                self._record_agent_cursor_pos(px, py)
                 if sys.platform == "darwin":
                     from agyuse import macos_quartz
 
                     macos_quartz.scroll_physical_macos(px, py, dy=dy, dx=dx)
                 else:
                     scroll_physical(px, py, dy=dy, dx=dx)
-                return {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
+                res_scroll: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
+                if matched_meta is not None:
+                    res_scroll["matched_node"] = matched_meta
+                return res_scroll
 
             end_pt: tuple[int, int] | None = None
             if act in {"drag", "swipe"}:
@@ -724,6 +1172,7 @@ class ActionExecutor:
                         detail=f"({px},{py})->({ex},{ey})",
                         safety_acknowledgement=safety_acknowledgement,
                         record_audit=False,
+                        target_rect=self._box_around_point(ex, ey),
                     )
 
             act_kind = "drag" if act == "swipe" else act
@@ -732,6 +1181,7 @@ class ActionExecutor:
                 self._show_cursor(px, py, act_label, action_kind=act_kind, pulse=is_click_like)
                 cursor_shown = True
 
+            self._record_agent_cursor_pos(px, py)
             if sys.platform == "darwin":
                 from agyuse import macos_quartz
 
@@ -750,7 +1200,8 @@ class ActionExecutor:
                     lp_kwargs_mac: dict = {"duration_ms": req.duration_ms or 650}
                     if _supports_kwarg(lp_fn, "failsafe"):
                         lp_kwargs_mac["failsafe"] = self._failsafe
-                    lp_fn(px, py, **lp_kwargs_mac)
+                    with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 650) + 200):
+                        lp_fn(px, py, **lp_kwargs_mac)
                 elif act == "drag":
                     assert end_pt is not None
                     ex, ey = end_pt
@@ -762,7 +1213,9 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(drag_fn, "failsafe"):
                         drag_kwargs_mac["failsafe"] = self._failsafe
-                    drag_fn(px, py, ex, ey, **drag_kwargs_mac)
+                    with self._failsafe.suppress_human_yield():
+                        drag_fn(px, py, ex, ey, **drag_kwargs_mac)
+                    self._record_agent_cursor_pos(ex, ey)
                     self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
                 elif act == "swipe":
                     assert end_pt is not None
@@ -776,7 +1229,9 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(swipe_fn, "failsafe"):
                         swipe_kwargs_mac["failsafe"] = self._failsafe
-                    swipe_fn(px, py, ex, ey, **swipe_kwargs_mac)
+                    with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 280) + 200):
+                        swipe_fn(px, py, ex, ey, **swipe_kwargs_mac)
+                    self._record_agent_cursor_pos(ex, ey)
                     self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
             else:
                 if act == "move":
@@ -793,7 +1248,8 @@ class ActionExecutor:
                     lp_kwargs: dict = {"duration_ms": req.duration_ms or 650}
                     if _supports_kwarg(long_press_physical, "failsafe"):
                         lp_kwargs["failsafe"] = self._failsafe
-                    long_press_physical(px, py, **lp_kwargs)
+                    with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 650) + 200):
+                        long_press_physical(px, py, **lp_kwargs)
                 elif act == "drag":
                     assert end_pt is not None
                     ex, ey = end_pt
@@ -804,7 +1260,9 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(drag_physical, "failsafe"):
                         drag_kwargs["failsafe"] = self._failsafe
-                    drag_physical(px, py, ex, ey, **drag_kwargs)
+                    with self._failsafe.suppress_human_yield():
+                        drag_physical(px, py, ex, ey, **drag_kwargs)
+                    self._record_agent_cursor_pos(ex, ey)
                     self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
                 elif act == "swipe":
                     assert end_pt is not None
@@ -817,20 +1275,33 @@ class ActionExecutor:
                     }
                     if _supports_kwarg(swipe_physical, "failsafe"):
                         swipe_kwargs["failsafe"] = self._failsafe
-                    swipe_physical(px, py, ex, ey, **swipe_kwargs)
+                    with self._failsafe.suppress_human_yield(grace_ms=(req.duration_ms or 280) + 200):
+                        swipe_physical(px, py, ex, ey, **swipe_kwargs)
+                    self._record_agent_cursor_pos(ex, ey)
                     self._show_cursor_immediate(ex, ey, act_label, action_kind="drag")
 
-            return {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
+            res_fg: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "fg"}
+            if matched_meta is not None:
+                res_fg["matched_node"] = matched_meta
+            return res_fg
 
         if act == "type":
             if req.text is None:
                 raise ValueError("type 动作必须提供 text 参数。")
             node: UiaNode | None = None
             click_pt: tuple[int, int] | None = None
+            used_selector = self._has_dynamic_selector(req)
             if req.ref_id:
                 node = snap.nodes.get(req.ref_id)
                 if node is None:
                     raise ValueError(f"在观测 {snap.observation_id} 中未找到 ref_id={req.ref_id}")
+                click_pt = (
+                    (node.physical_rect.left + node.physical_rect.right) // 2,
+                    (node.physical_rect.top + node.physical_rect.bottom) // 2,
+                )
+            elif used_selector:
+                self._precheck_selector_target(snap, "type", tool_name, safety_acknowledgement)
+                node = self._resolve_dynamic_selector(req, snap)
                 click_pt = (
                     (node.physical_rect.left + node.physical_rect.right) // 2,
                     (node.physical_rect.top + node.physical_rect.bottom) // 2,
@@ -841,17 +1312,33 @@ class ActionExecutor:
                 else:
                     click_pt = norm_to_physical(req.x, req.y, snap.target_rect)
 
+            matched_meta = (
+                {"role": node.role, "name": node.name, "center": node.center}
+                if (used_selector and node is not None)
+                else None
+            )
+            type_confirm_rect = (
+                node.physical_rect
+                if node is not None
+                else (self._box_around_point(*click_pt) if click_pt is not None else None)
+            )
             pwd_tag = ", masked=true" if (node is not None and node.is_password) else ""
             type_audit_detail = f"len={len(req.text)}, method={req.input_method}{pwd_tag}"
             audited_hwnd = 0
+            effective_type_bg = is_bg and not (
+                used_selector
+                and click_pt is not None
+                and self._should_route_popup_to_foreground(bound_win, is_bg, click_pt[0], click_pt[1])
+            )
 
-            if is_bg and bound_win is not None:
+            if effective_type_bg and bound_win is not None:
                 self._check_window_and_audit(
                     bound_win,
                     "type",
                     tool_name,
                     detail=type_audit_detail,
                     safety_acknowledgement=safety_acknowledgement,
+                    target_rect=type_confirm_rect or bound_win.rect,
                 )
                 audited_hwnd = bound_win.hwnd
                 self._notify_hud(bound_win.process, target_hwnd=bound_win.hwnd)
@@ -903,7 +1390,10 @@ class ActionExecutor:
                     else:
                         ok_bg, used_bg = False, "unsupported_platform"
                     if ok_bg:
-                        return {"ok": True, "action": "type", "method": used_bg, "mode": "bg"}
+                        res_tbg: dict[str, Any] = {"ok": True, "action": "type", "method": used_bg, "mode": "bg"}
+                        if matched_meta is not None:
+                            res_tbg["matched_node"] = matched_meta
+                        return res_tbg
                     if background_mode == "background":
                         raise RuntimeError(f"后台无焦点输入失败 ({used_bg})。")
 
@@ -920,6 +1410,7 @@ class ActionExecutor:
                     detail=type_audit_detail,
                     safety_acknowledgement=safety_acknowledgement,
                     record_audit=(not audited_hwnd or (hit_win is not None and hit_win.hwnd != audited_hwnd)),
+                    target_rect=type_confirm_rect,
                 )
                 self._notify_hud(
                     hit_win.process if hit_win else snap.target_process,
@@ -929,6 +1420,7 @@ class ActionExecutor:
                     req.text, node, hit_win, self._policy.config.confirm_title_keywords
                 )
                 self._show_cursor(px, py, type_label, action_kind="type", pulse=True)
+                self._record_agent_cursor_pos(px, py)
                 if sys.platform == "darwin":
                     from agyuse import macos_quartz
 
@@ -995,7 +1487,10 @@ class ActionExecutor:
                 if req.press_enter:
                     time.sleep(0.008)
                     send_hotkey(["enter"], failsafe=self._failsafe)
-            return {"ok": True, "action": "type", "method": used, "mode": "fg"}
+            res_tfg: dict[str, Any] = {"ok": True, "action": "type", "method": used, "mode": "fg"}
+            if matched_meta is not None:
+                res_tfg["matched_node"] = matched_meta
+            return res_tfg
 
         if act in {"go_back", "go_forward"}:
             nav_vk = 0xA6 if act == "go_back" else 0xA7
@@ -1135,6 +1630,8 @@ class ActionExecutor:
             if err or snap is None:
                 return {"ok": False, "error": err}, None
 
+            self._failsafe.clear_human_yield()
+            self._failsafe.clear_soft_interrupt()
             t0 = time.monotonic()
             try:
                 res = self._execute_single_step(
@@ -1144,8 +1641,45 @@ class ActionExecutor:
                     background_mode=background_mode,
                     safety_acknowledgement=safety_acknowledgement,
                 )
-            except SafetyDecisionError as exc:
+            except _HumanYieldInterrupt as exc:
+                self._hide_cursor_only()
+                self._show_or_update_hud(
+                    "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
+                )
+                return {
+                    "ok": False,
+                    "action": req.action,
+                    "status": "yielded_to_user",
+                    "yielded": True,
+                    "completed_steps": 0,
+                    "message": str(exc),
+                }, None
+            except _SoftInterrupt as exc:
+                self._hide_cursor_only()
+                self._show_or_update_hud(
+                    "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
+                )
+                return {
+                    "ok": False,
+                    "action": req.action,
+                    "status": "soft_interrupted",
+                    "completed_steps": 0,
+                    "message": str(exc),
+                }, None
+            except SelectorNotFoundError as exc:
                 self._release_hud()
+                return {
+                    "ok": False,
+                    "action": req.action,
+                    "error": "selector_not_found",
+                    "message": str(exc),
+                    "selector": exc.selector,
+                }, None
+            except SafetyDecisionError as exc:
+                if exc.safety_decision == "require_confirmation":
+                    self._handle_require_confirmation_visual(exc, snap)
+                else:
+                    self._release_hud()
                 return {
                     "ok": False,
                     "action": req.action,
@@ -1164,6 +1698,8 @@ class ActionExecutor:
                         "tier": "failsafe",
                     }, None
                 return {"ok": False, "action": req.action, "error": str(exc)}, None
+            finally:
+                self._failsafe.clear_agent_cursor()
 
             compact_res: dict = {
                 "ok": True,
@@ -1172,6 +1708,12 @@ class ActionExecutor:
             }
             if "mode" in res:
                 compact_res["mode"] = res["mode"]
+            if "matched_node" in res:
+                compact_res["matched_node"] = res["matched_node"]
+            if "style" in res:
+                compact_res["style"] = res["style"]
+            if "rect" in res:
+                compact_res["rect"] = res["rect"]
 
             jpeg_bytes: bytes | None = None
             if observe_after:
@@ -1208,88 +1750,179 @@ class ActionExecutor:
             if err or snap is None:
                 return {"ok": False, "error": err}, None
 
+            self._failsafe.clear_human_yield()
+            self._failsafe.clear_soft_interrupt()
             t0 = time.monotonic()
             completed = 0
             failed_step: dict | None = None
             safety_decision: str | None = None
+            yield_result: dict | None = None
+            soft_interrupt_result: dict | None = None
+            selector_error_msg: str | None = None
+            matched_nodes_by_step: list[dict[str, Any]] = []
             n_steps = len(steps)
 
-            for idx, step in enumerate(steps):
-                try:
-                    # 每步执行前强制复检 Failsafe 状态与前台系统安全边界
-                    if self._failsafe.is_tripped():
-                        raise SafetyDecisionError(
-                            f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
-                            safety_decision="blocked",
-                            tier="failsafe",
-                        )
-                    fg_check = get_foreground_window_info()
-                    if fg_check is not None:
-                        fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
-                        if fg_tier == "hard_block":
+            try:
+                for idx, step in enumerate(steps):
+                    try:
+                        # 每步执行前强制复检 Failsafe、柔性让权、单击软中断与前台系统安全边界
+                        if self._failsafe.is_tripped():
                             raise SafetyDecisionError(
-                                f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                                f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
                                 safety_decision="blocked",
-                                tier="hard_block",
+                                tier="failsafe",
                             )
+                        if self._failsafe.check_human_yield():
+                            raise _HumanYieldInterrupt(
+                                "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
+                            )
+                        if self._failsafe.is_soft_interrupted():
+                            self._failsafe.consume_soft_interrupt()
+                            raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
 
-                    step_res = self._execute_single_step(
-                        step,
-                        snap,
-                        tool_name="computer_batch",
-                        background_mode=background_mode,
-                        safety_acknowledgement=safety_acknowledgement,
-                    )
-                    completed += 1
-                    if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
-                        new_win = get_window_info(int(step_res["hwnd"]))
-                        if new_win is not None:
-                            t_lower = (snap.target or "").strip().lower()
-                            use_new_rect = (
-                                t_lower in {"active_window", "foreground"}
-                                or t_lower.startswith(("hwnd:", "process:"))
-                            ) and new_win.rect.width > 0 and new_win.rect.height > 0
-                            snap = replace(
-                                snap,
-                                target_rect=new_win.rect if use_new_rect else snap.target_rect,
-                                foreground_hwnd=new_win.hwnd,
-                                foreground_process=new_win.process,
-                                foreground_title=new_win.title,
-                                target_hwnd=new_win.hwnd,
-                                target_process=new_win.process,
-                                target_title=new_win.title,
+                        fg_check = get_foreground_window_info()
+                        if fg_check is not None:
+                            fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
+                            if fg_tier == "hard_block":
+                                raise SafetyDecisionError(
+                                    f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                                    safety_decision="blocked",
+                                    tier="hard_block",
+                                )
+
+                        step_res = self._execute_single_step(
+                            step,
+                            snap,
+                            tool_name="computer_batch",
+                            background_mode=background_mode,
+                            safety_acknowledgement=safety_acknowledgement,
+                        )
+                        completed += 1
+                        if "matched_node" in step_res:
+                            matched_nodes_by_step.append(
+                                {"i": idx, "action": step.action, "matched_node": step_res["matched_node"]}
                             )
-                    if idx + 1 < n_steps:
-                        time.sleep(0.005)
-                except SafetyDecisionError as exc:
-                    self._release_hud()
-                    safety_decision = exc.safety_decision
-                    failed_step = {
-                        "i": idx,
-                        "action": step.action,
-                        "error": str(exc),
-                        "safety_decision": exc.safety_decision,
-                        "tier": exc.tier,
-                    }
-                    break
-                except Exception as exc:
-                    self._release_hud()
-                    if self._failsafe.is_tripped():
-                        safety_decision = "blocked"
+                        if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
+                            new_win = get_window_info(int(step_res["hwnd"]))
+                            if new_win is not None:
+                                t_lower = (snap.target or "").strip().lower()
+                                use_new_rect = (
+                                    t_lower in {"active_window", "foreground"}
+                                    or t_lower.startswith(("hwnd:", "process:"))
+                                ) and new_win.rect.width > 0 and new_win.rect.height > 0
+                                snap = replace(
+                                    snap,
+                                    target_rect=new_win.rect if use_new_rect else snap.target_rect,
+                                    foreground_hwnd=new_win.hwnd,
+                                    foreground_process=new_win.process,
+                                    foreground_title=new_win.title,
+                                    target_hwnd=new_win.hwnd,
+                                    target_process=new_win.process,
+                                    target_title=new_win.title,
+                                )
+                        if idx + 1 < n_steps:
+                            state = self._failsafe.sleep_with_interrupts(0.005, slice_sec=0.005)
+                            if state == "tripped":
+                                raise SafetyDecisionError(
+                                    f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                                    safety_decision="blocked",
+                                    tier="failsafe",
+                                )
+                            if state == "yielded":
+                                raise _HumanYieldInterrupt(
+                                    "检测到用户移动物理鼠标，AGYUse 已柔性让出控制权（未触发死锁，可随时继续）"
+                                )
+                            if state == "soft_interrupted":
+                                self._failsafe.consume_soft_interrupt()
+                                raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+                    except _HumanYieldInterrupt as exc:
+                        self._hide_cursor_only()
+                        self._show_or_update_hud(
+                            "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
+                        )
+                        yield_result = {
+                            "ok": False,
+                            "status": "yielded_to_user",
+                            "yielded": True,
+                            "done": completed,
+                            "completed_steps": completed,
+                            "total": n_steps,
+                            "halted_at_index": idx,
+                            "ms": int(round((time.monotonic() - t0) * 1000)),
+                            "message": str(exc),
+                        }
+                        break
+                    except _SoftInterrupt as exc:
+                        self._hide_cursor_only()
+                        self._show_or_update_hud(
+                            "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
+                        )
+                        soft_interrupt_result = {
+                            "ok": False,
+                            "status": "soft_interrupted",
+                            "done": completed,
+                            "completed_steps": completed,
+                            "total": n_steps,
+                            "halted_at_index": idx,
+                            "ms": int(round((time.monotonic() - t0) * 1000)),
+                            "message": str(exc),
+                        }
+                        break
+                    except SelectorNotFoundError as exc:
+                        self._release_hud()
+                        selector_error_msg = str(exc)
+                        failed_step = {
+                            "i": idx,
+                            "action": step.action,
+                            "error": "selector_not_found",
+                            "message": str(exc),
+                            "selector": exc.selector,
+                        }
+                        break
+                    except SafetyDecisionError as exc:
+                        if exc.safety_decision == "require_confirmation":
+                            self._handle_require_confirmation_visual(exc, snap)
+                        else:
+                            self._release_hud()
+                        safety_decision = exc.safety_decision
                         failed_step = {
                             "i": idx,
                             "action": step.action,
                             "error": str(exc),
-                            "safety_decision": "blocked",
-                            "tier": "failsafe",
+                            "safety_decision": exc.safety_decision,
+                            "tier": exc.tier,
                         }
-                    else:
-                        failed_step = {
-                            "i": idx,
-                            "action": step.action,
-                            "error": str(exc),
-                        }
-                    break
+                        break
+                    except Exception as exc:
+                        self._release_hud()
+                        if self._failsafe.is_tripped():
+                            safety_decision = "blocked"
+                            failed_step = {
+                                "i": idx,
+                                "action": step.action,
+                                "error": str(exc),
+                                "safety_decision": "blocked",
+                                "tier": "failsafe",
+                            }
+                        else:
+                            failed_step = {
+                                "i": idx,
+                                "action": step.action,
+                                "error": str(exc),
+                            }
+                        break
+            finally:
+                self._failsafe.clear_agent_cursor()
+
+            if yield_result is not None:
+                if matched_nodes_by_step:
+                    yield_result["matched_nodes"] = matched_nodes_by_step
+                return yield_result, None
+
+            if soft_interrupt_result is not None:
+                if matched_nodes_by_step:
+                    soft_interrupt_result["matched_nodes"] = matched_nodes_by_step
+                return soft_interrupt_result, None
 
             ok = failed_step is None
             out: dict = {
@@ -1298,9 +1931,14 @@ class ActionExecutor:
                 "total": n_steps,
                 "ms": int(round((time.monotonic() - t0) * 1000)),
             }
+            if matched_nodes_by_step:
+                out["matched_nodes"] = matched_nodes_by_step
             if failed_step is not None:
                 out["failed_step"] = failed_step
                 out["halted_at_index"] = failed_step["i"]
+                if selector_error_msg is not None:
+                    out["error"] = "selector_not_found"
+                    out["message"] = selector_error_msg
             if safety_decision is not None:
                 out["safety_decision"] = safety_decision
 

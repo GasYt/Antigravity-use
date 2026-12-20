@@ -298,6 +298,25 @@ def _matches_host_process(target_process: object, host_procs: set[str]) -> bool:
     return any(tproc in hp for hp in host_procs if hp)
 
 
+_VISUAL_ONLY_ACTIONS = frozenset({"annotate", "clear_annotations"})
+
+
+def _is_visual_only_annotation(tool_name: str, args: dict) -> bool:
+    """判断请求是否仅包含不注入任何键鼠输入的纯视觉圈注动作。"""
+    if tool_name == "computer_act":
+        return str(args.get("action") or "").strip().lower() in _VISUAL_ONLY_ACTIONS
+    if tool_name == "computer_batch":
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return False
+        return all(
+            isinstance(s, dict)
+            and str(s.get("action") or "").strip().lower() in _VISUAL_ONLY_ACTIONS
+            for s in steps
+        )
+    return False
+
+
 def _targets_host_focus(tool_name: str, args: dict, host_procs: set[str]) -> bool:
     if tool_name == "computer_act":
         if str(args.get("action") or "").strip().lower() == "focus_window":
@@ -411,6 +430,11 @@ def evaluate(
                 "decision": "deny",
                 "reason": f"宿主保护已启用（protect_host_app=true），禁止直接操控 {proc}。",
             }
+
+    # 纯视觉圈注导览不注入任何键鼠输入（安全等级对齐只读观测）：
+    # 已通过 failsafe.lock / hard_block / 宿主前台保护校验后，不再对 confirm_required/unlisted/strict 弹确认框。
+    if _is_visual_only_annotation(tool_name, args):
+        return {"decision": "allow"}
 
     if confirm_hotkeys:
         for hk in _extract_hotkeys(tool_name, args):

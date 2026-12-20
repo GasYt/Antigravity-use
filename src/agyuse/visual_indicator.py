@@ -26,6 +26,8 @@ from PIL import Image, ImageDraw, ImageFilter
 from . import dpi as _dpi
 from .dpi import MonitorInfo, Rect, enable_dpi_awareness, get_primary_monitor
 from .overlay_hud import (
+    _MSG,
+    _WNDCLASSEXW,
     HTTRANSPARENT,
     HUD_EX_STYLE,
     MA_NOACTIVATE,
@@ -40,8 +42,6 @@ from .overlay_hud import (
     WM_TIMER,
     WNDPROC,
     WS_POPUP,
-    _MSG,
-    _WNDCLASSEXW,
     _apply_capture_exclusion,
     _get_api,
     _load_ui_font,

@@ -24,6 +24,13 @@ from typing import Any
 
 from PIL import Image
 
+from .annotation_overlay import (
+    DEFAULT_ANNOTATION_DURATION_MS,
+    AnnotationItem,
+    _normalize_style,
+    build_annotation_canvas_image,
+    compute_annotation_canvas_bounds,
+)
 from .dpi import Rect
 from .overlay_hud import (
     DEFAULT_GLOW_PX,
@@ -824,3 +831,231 @@ def resume_cursor_after_capture_macos() -> None:
 
 
 atexit.register(close_agent_cursor_macos)
+
+
+class MacOSAnnotationOverlay:
+    """macOS 原生穿透屏幕极光圈注高亮层（对齐 Windows ``AnnotationOverlay`` 契约）。
+
+    在非 macOS 或无 WindowServer GUI 会话环境下自动静默降级为空操作（No-Op）。
+    """
+
+    def __init__(
+        self,
+        default_duration_ms: int = DEFAULT_ANNOTATION_DURATION_MS,
+        exclude_from_capture: bool = True,
+    ) -> None:
+        self._default_duration_ms = max(200, int(default_duration_ms))
+        self._exclude_from_capture = bool(exclude_from_capture)
+        self._lock = threading.RLock()
+
+        self._items: list[AnnotationItem] = []
+        self._target_rect: Any = None
+        self._visible: bool = False
+        self._suspended: bool = False
+        self._suspended_was_visible: bool = False
+        self._closed: bool = False
+        self._capture_excluded: bool = False
+        self._idle_timer: threading.Timer | None = None
+        self._ann_window: tuple[Any, Any] | None = None
+
+    @property
+    def items(self) -> list[AnnotationItem]:
+        with self._lock:
+            return list(self._items)
+
+    def is_visible(self) -> bool:
+        with self._lock:
+            return bool(self._visible and not self._suspended and not self._closed)
+
+    def is_capture_excluded(self) -> bool:
+        with self._lock:
+            return bool(self._capture_excluded)
+
+    def _cancel_idle_timer_locked(self) -> None:
+        if self._idle_timer is not None:
+            try:
+                self._idle_timer.cancel()
+            except Exception:
+                pass
+            self._idle_timer = None
+
+    def _arm_idle_timer_locked(self, duration_ms: int) -> None:
+        self._cancel_idle_timer_locked()
+        sec = max(0.2, duration_ms / 1000.0)
+        if self._closed:
+            return
+        timer = threading.Timer(sec, self.clear)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def show(
+        self,
+        rect: Rect,
+        *,
+        style: str = "aurora",
+        label: str = "",
+        step: int | None = None,
+        duration_ms: int | None = None,
+        monitor: Any = None,
+    ) -> None:
+        """非阻塞显示或更新 macOS 极光圈注高亮框。"""
+        norm_style = _normalize_style(style)
+        dur_ms = max(200, min(60000, int(duration_ms or self._default_duration_ms)))
+        clean_label = str(label or "").strip()
+        resolved_target = getattr(monitor, "physical_rect", None) if monitor is not None else None
+
+        with self._lock:
+            self._closed = False
+            self._suspended = False
+            self._suspended_was_visible = False
+            if norm_style == "step":
+                existing = [it for it in self._items if it.style == "step"]
+                step_no = int(step) if step is not None else (len(existing) + 1)
+                new_item = AnnotationItem(rect=rect, style="step", label=clean_label, step=step_no)
+                updated = [it for it in existing if it.step != step_no]
+                updated.append(new_item)
+                updated.sort(key=lambda it: it.step or 0)
+                self._items = updated
+            else:
+                self._items = [
+                    AnnotationItem(rect=rect, style=norm_style, label=clean_label, step=step)
+                ]
+            if resolved_target is not None:
+                self._target_rect = resolved_target
+            elif norm_style != "step":
+                self._target_rect = None
+            self._visible = True
+            self._arm_idle_timer_locked(dur_ms)
+
+        backend = _get_macos_backend()
+        if backend is None:
+            return
+        _dispatch_main(backend, self._ui_sync_and_show, backend)
+
+    def clear(self) -> None:
+        """清空圈注条目并隐藏原生窗口。"""
+        with self._lock:
+            self._items.clear()
+            self._visible = False
+            self._suspended = False
+            self._suspended_was_visible = False
+            self._cancel_idle_timer_locked()
+
+        backend = _get_macos_backend()
+        if backend is None:
+            return
+        _dispatch_main(backend, self._ui_hide_window)
+
+    def hide(self) -> None:
+        self.clear()
+
+    def release(self) -> None:
+        self.clear()
+
+    def suspend_for_capture(self) -> None:
+        with self._lock:
+            if self._capture_excluded or not self._visible or self._suspended or self._closed:
+                return
+            self._suspended = True
+            self._suspended_was_visible = True
+            self._cancel_idle_timer_locked()
+
+        backend = _get_macos_backend()
+        if backend is None:
+            return
+        _dispatch_main(backend, self._ui_hide_window)
+
+    def resume_after_capture(self) -> None:
+        with self._lock:
+            if not self._suspended:
+                return
+            restore = self._suspended_was_visible and self._visible and not self._closed
+            self._suspended = False
+            self._suspended_was_visible = False
+            if restore:
+                self._arm_idle_timer_locked(self._default_duration_ms)
+
+        if not restore:
+            return
+        backend = _get_macos_backend()
+        if backend is None:
+            return
+        _dispatch_main(backend, self._ui_sync_and_show, backend)
+
+    def close(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._visible = False
+            self._suspended = False
+            self._suspended_was_visible = False
+            self._closed = True
+            self._capture_excluded = False
+            self._cancel_idle_timer_locked()
+
+        backend = _get_macos_backend()
+        if backend is None:
+            with self._lock:
+                self._ann_window = None
+            return
+        _dispatch_main(backend, self._ui_close_window)
+
+    def _ui_sync_and_show(self, backend: _MacOSBackend) -> None:
+        try:
+            with self._lock:
+                if self._closed or not self._visible or self._suspended or not self._items:
+                    self._ui_hide_window()
+                    return
+                items = list(self._items)
+                raw_target = self._target_rect
+
+            appkit = backend.appkit
+            mon_rect, _backing_scale = _resolve_rect(raw_target, backend)
+            screen_h = _screen_height_for_flip(appkit, mon_rect)
+            # macOS 窗口与 Quartz 均使用 logical points 坐标系，按 1.0 绘制避免 2x Retina 屏上边距与字号膨胀两倍
+            logical_scale = 1.0
+            canvas_rect = compute_annotation_canvas_bounds(items, mon_rect, scale=logical_scale)
+            img = build_annotation_canvas_image(
+                items, canvas_rect=canvas_rect, scale=logical_scale, monitor_rect=mon_rect
+            )
+
+            win_x = float(canvas_rect.left)
+            win_y = _to_cocoa_y(canvas_rect.top, canvas_rect.height, screen_h)
+            w = float(canvas_rect.width)
+            h = float(canvas_rect.height)
+
+            if self._ann_window is None:
+                awin, aiv, excluded = _create_transparent_nswindow(appkit, win_x, win_y, w, h)
+                self._ann_window = (awin, aiv)
+                with self._lock:
+                    self._capture_excluded = excluded
+            else:
+                awin, aiv = self._ann_window
+                awin.setFrame_display_(appkit.NSMakeRect(win_x, win_y, w, h), True)
+                aiv.setFrame_(appkit.NSMakeRect(0.0, 0.0, w, h))
+
+            ns_img = _pil_image_to_nsimage(appkit, img)
+            if ns_img is not None:
+                aiv.setImage_(ns_img)
+            awin.orderFrontRegardless()
+        except Exception:
+            pass
+
+    def _ui_hide_window(self) -> None:
+        try:
+            if self._ann_window is not None:
+                self._ann_window[0].orderOut_(None)
+        except Exception:
+            pass
+
+    def _ui_close_window(self) -> None:
+        try:
+            if self._ann_window is not None:
+                try:
+                    self._ann_window[0].orderOut_(None)
+                    self._ann_window[0].close()
+                except Exception:
+                    pass
+                self._ann_window = None
+        except Exception:
+            pass

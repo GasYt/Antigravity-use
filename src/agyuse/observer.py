@@ -47,11 +47,16 @@ except Exception:  # pragma: no cover - 兼容降级
 
 
 @contextmanager
-def _suspend_overlays_if_needed(hud: Any = None, cursor_overlay: Any = None):
-    """在 mss 截屏前检查 HUD/小鼠标是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
+def _suspend_overlays_if_needed(
+    hud: Any = None,
+    cursor_overlay: Any = None,
+    annotation_overlay: Any = None,
+):
+    """在 mss 截屏前检查 HUD/小鼠标/圈注层是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
     suspended_hud = False
     suspended_cursor_obj = False
     suspended_cursor_global = False
+    suspended_ann = False
 
     if hud is not None:
         try:
@@ -83,9 +88,25 @@ def _suspend_overlays_if_needed(hud: Any = None, cursor_overlay: Any = None):
         except Exception:
             pass
 
+    if annotation_overlay is not None:
+        try:
+            if (
+                hasattr(annotation_overlay, "is_capture_excluded")
+                and not annotation_overlay.is_capture_excluded()
+            ):
+                annotation_overlay.suspend_for_capture()
+                suspended_ann = True
+        except Exception:
+            pass
+
     try:
         yield
     finally:
+        if suspended_ann and annotation_overlay is not None:
+            try:
+                annotation_overlay.resume_after_capture()
+            except Exception:
+                pass
         if suspended_cursor_obj and cursor_overlay is not None:
             try:
                 cursor_overlay.resume_after_capture()
@@ -454,6 +475,7 @@ def _capture_jpeg(
     crop_box: list[float] | None = None,
     hud: Any = None,
     cursor_overlay: Any = None,
+    annotation_overlay: Any = None,
 ) -> tuple[bytes, list[int]]:
     """抓取目标画面：指定 hwnd 时优先 capture_window_image（零二次编解码），支持密码遮罩、先缩放再标注与截屏防污染兜底。"""
     enable_dpi_awareness()
@@ -534,7 +556,9 @@ def _capture_jpeg(
     if grab_rect is None:
         grab_rect = rect
 
-    with _suspend_overlays_if_needed(hud=hud, cursor_overlay=cursor_overlay):
+    with _suspend_overlays_if_needed(
+        hud=hud, cursor_overlay=cursor_overlay, annotation_overlay=annotation_overlay
+    ):
         with mss.MSS() as sct:
             shot = sct.grab(
                 {
@@ -565,11 +589,13 @@ class Observer:
         failsafe: FailsafeMonitor,
         hud: Any = None,
         cursor_overlay: Any = None,
+        annotation_overlay: Any = None,
     ) -> None:
         self._store = store
         self._failsafe = failsafe
         self._hud = hud
         self._cursor_overlay = cursor_overlay
+        self._annotation_overlay = annotation_overlay
 
     def observe(
         self,
@@ -633,6 +659,7 @@ class Observer:
                 crop_box=norm_crop,
                 hud=self._hud,
                 cursor_overlay=self._cursor_overlay,
+                annotation_overlay=self._annotation_overlay,
             )
 
         snap = self._store.create(

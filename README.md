@@ -2,12 +2,12 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
   <p><strong>原生 Google Antigravity Windows &amp; macOS 双平台桌面 Computer Use 插件</strong></p>
-  <p>增量 UIA 差分（多轮省 94%+ 上下文）· 毫秒级批处理 · 后台无焦点操控 · Google/Claude Computer Use 对齐 · Antigravity 极光 HUD</p>
+  <p>增量 UIA 差分（多轮省 94%+ 上下文）· 毫秒级动态选择器连招 · 人机共驾柔性让权 · 极光圈注高亮层 · Antigravity 极光 HUD</p>
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Tests-136%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 136 passed" />
-    <img src="https://img.shields.io/badge/Version-v0.5.0-6366F1?style=flat-square" alt="Version v0.5.0" />
+    <img src="https://img.shields.io/badge/Tests-169%20passed-10B981?style=flat-square&logo=pytest&logoColor=white" alt="Tests 169 passed" />
+    <img src="https://img.shields.io/badge/Version-v0.6.0-6366F1?style=flat-square" alt="Version v0.6.0" />
     <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B-0078D6?style=flat-square" alt="Windows 10/11 | macOS 13+" />
     <img src="https://img.shields.io/badge/MCP-2.x%20Stdio-6366F1?style=flat-square" alt="MCP 2.x" />
@@ -61,9 +61,9 @@
 | :--- | :--- | :--- |
 | **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL + 增量差分（多轮省 94%+）+ 按需 `crop_box` 局部高清裁剪** |
 | **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow` / macOS `Quartz CGWindow` 后台抓屏 + UIA Pattern / `PostMessage` / `AXUIElement` 无焦点操控**，必要时平滑聚焦白名单窗口 |
-| **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Google Computer Use**：原子 `type_text_at`（`clear_before_typing`/`press_enter`）、`long_press`、`swipe`、`go_back`/`go_forward` |
+| **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对齐 Skydive / Codex / Google Computer Use**：原子 `type_text_at`、`long_press`、`swipe`、`go_back`/`go_forward`，以及 **`match_name`/`match_role` 本地动态选择器**实现弹出菜单毫秒级连招 |
 | **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 剪贴板无损恢复** |
-| **视觉反馈与安全护栏** | 无状态感知或硬阻断缺乏协议 | **极光柔雾 + 黑曜石毛玻璃 HUD + 原生刷新率虚拟小鼠标**；物理 `Esc` Failsafe + 敏感标题/热键 + `safety_decision` 协议 |
+| **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**；**物理鼠标柔性让权**（`yielded_to_user` 不写死锁）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
 
 ---
 
@@ -194,19 +194,20 @@ chmod +x install.sh && ./install.sh
 | 工具 | 职责 | 关键参数 |
 | :--- | :--- | :--- |
 | **`computer_observe`** | 采集增量差分紧凑 UIA DSL（多轮省 94%+ 上下文）并按需 `PrintWindow` / `crop_box` 局部高清截屏 | `target`, `compact`, `diff`, `include_screenshot`, `auto_screenshot_on_sparse_uia`, `annotate_uia`, `crop_box` |
-| **`computer_act`** | 单步受控交互：原子输入（`type_text_at` 含 `clear_before_typing`/`press_enter`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、后台无焦点与 `safety_decision` | `observation_id`, `action`, `ref_id` 或 `(x, y)`, `background_mode`, `safety_acknowledgement` |
-| **`computer_batch`** | 顺序执行最多 12 步动作，遇安全拦截立即中止，末步统一返回增量差分观测 | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
+| **`computer_act`** | 单步受控交互：原子输入（`type_text_at`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、屏幕极光圈注（`annotate`/`clear_annotations`）、动态选择器与 `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
+| **`computer_batch`** | 顺序执行最多 12 步动作，支持本地动态语义选择器（`match_name`/`match_role`/`wait_appear_ms`）毫秒级连招、柔性让权与末步增量差分观测 | `observation_id`, `steps[]`, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放、刷新率）与可见顶层窗口 | `include_minimized`, `process_filter` |
-| **`computer_policy`** | 13 项策略与覆盖层管理：白名单（`allow_process`/`remove_process`）、宿主保护、确认模式/标题关键词、虚拟小鼠标与 HUD（含免确认 `release_hud`）、自动聚焦、Failsafe 热键与解锁 | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | 13 项策略与覆盖层管理：白名单（`allow_process`/`remove_process`）、宿主保护、确认模式/标题关键词、虚拟小鼠标/圈注层与 HUD（含免确认 `release_hud`）、自动聚焦、Failsafe 热键与解锁 | `op`, `process_name`, `enabled`, `confirm_mode`, `keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
-<summary>点击展开 <code>computer_act</code> 全部 19 种动作与 <code>computer_policy</code> 13 项操作清单</summary>
+<summary>点击展开 <code>computer_act</code> 全部 21 种动作与 <code>computer_policy</code> 13 项操作清单</summary>
 
 - **`computer_act` 支持的动作（`action`）**：
   - **鼠标交互**：`click`、`double_click`、`right_click`、`middle_click`、`move`、`drag`、`scroll`
   - **文本与键盘**：`type`、`type_text_at`（支持 `clear_before_typing` 与 `press_enter` 原子组合）、`key`、`hotkey`
   - **移动端投屏 / 触控语义**：`long_press`、`long_press_at`、`swipe`、`go_back`、`go_forward`
-  - **窗口与流控**：`focus_window`、`wait`（支持物理 `Esc` 毫秒级提前中断）
+  - **屏幕极光圈注**：`annotate`（支持 `aurora` / `step` / `confirm` / `laser_ring` 4 种风格与 `annotate_box`）、`clear_annotations`
+  - **窗口与流控**：`focus_window`、`wait`（支持物理鼠标柔性让权与单/双击 `Esc` 毫秒级中断）
 - **`computer_policy` 支持的操作（`op`）**：
   - **查询与白名单**：`get`、`allow_process`、`remove_process`
   - **安全门控**：`set_confirm_mode`（`balanced` / `strict`）、`set_protect_host_app`、`set_auto_approve_confirm_tier`、`set_confirm_title_keywords`
@@ -234,7 +235,8 @@ flowchart TD
 ```
 
 ### 核心安全机制
-- **Failsafe 急停**：默认按下物理 **`Esc` 键** 或将鼠标移入主屏左上角 4px 热区立即触发锁定（AGYUse 自身执行 `key("esc")` 时自动屏蔽防误触）。
+- **人机共驾柔性让权（Soft Yield）与单/双击 `Esc` 分级控制**：执行前台鼠标操作期间若用户主动移动物理鼠标偏离目标（默认阈值 `32px`、宽限期 `280ms`），AGYUse 立即优雅让出控制权（`status: "yielded_to_user"`，绝不写死锁文件）；默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次，**`450ms` 内双击 `Esc`** 或移入虚拟桌面外角 4px 热区方才触发全局 `failsafe.lock` 硬锁定（也支持配置为 `"single_lock"`）。
+- **高危预确认自动琥珀圈注**：当动作触发 `safety_decision: "require_confirmation"` 时，自动在目标区域绘制 `confirm` 琥珀金警示框（`"⚠ 待确认操作"`）并将 HUD 切换为等待确认提示。
 - **宿主保护**：`protect_host_app` 默认开启，防止 Agent 操控 `Antigravity.exe` 自己点击权限确认按钮；可按需手动关闭。
 - **需确认层**：终端与 IDE 不再硬阻断，写入时默认唤醒 Antigravity `ask` 确认（支持一次允许或“始终允许”），也可配置 `auto_approve_confirm_tier: true`。
 
@@ -267,7 +269,12 @@ flowchart TD
   "cursor_idle_sec": 2.0,
   "auto_focus_target": true,
   "failsafe_hotkey": "esc",
-  "failsafe_corner": true
+  "failsafe_corner": true,
+  "human_yield_enabled": true,
+  "human_yield_threshold_px": 32,
+  "human_yield_grace_ms": 280,
+  "failsafe_esc_mode": "double_lock",
+  "esc_double_tap_ms": 450
 }
 ```
 
@@ -317,9 +324,10 @@ uv run --no-sync --python 3.12 pytest -v
 ## 常见问题 (FAQ)
 
 <details>
-<summary>1. 按下 Esc 触发 Failsafe 急停锁定后如何恢复？</summary>
+<summary>1. 双击 Esc 触发 Failsafe 急停锁定后如何恢复？如果只是移动鼠标或单击 Esc 呢？</summary>
 
-触发物理 `Esc` 或鼠标移入主屏左上角 4px 热区后，AGYUse 会立即熔断所有写操作并写入锁定文件。只需在对话中让 Agent 调用或由用户批准执行 `computer_policy(op="reset_failsafe")` 即可解除锁定。
+- **移动鼠标（柔性让权）或单击 `Esc`（软中断）**：不会写入死锁文件，HUD 会提示已自动让出控制权或暂停当前操作，你可直接继续对话让 Agent 执行下一轮操作。
+- **双击 `Esc` 或移入主屏左上角 4px 热区（硬锁定）**：AGYUse 会熔断所有写操作并写入锁定文件。只需让 Agent 调用或由用户批准执行 `computer_policy(op="reset_failsafe")` 即可解除锁定。
 
 </details>
 

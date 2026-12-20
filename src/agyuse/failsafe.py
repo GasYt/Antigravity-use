@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from agyuse.config import get_failsafe_lock_path, load_policy_config
 from agyuse.dpi import get_cursor_pos, get_virtual_screen_rect
@@ -48,6 +49,20 @@ class FailsafeMonitor:
         self._self_escape_until: float = 0.0
         self._prev_hotkey_down: bool = False
         self._corner_armed: bool = False
+        # 单/双击 Esc 分级控制与软中断状态（不写磁盘锁）
+        self._soft_interrupted = threading.Event()
+        self._soft_interrupt_reason: str = ""
+        self._last_esc_tap_ts: float = 0.0
+        # 人机共驾柔性让权（Soft Yield）状态（绝不写 failsafe.lock）
+        self._agent_cursor_pos: tuple[int, int] | None = None
+        self._agent_cursor_recorded_at: float = 0.0
+        self._agent_cursor_grace_until: float = 0.0
+        # 递增代数令牌：防止后台哨兵线程在 get_cursor_pos() 期间遭遇 clear/重新登记的 TOCTOU 竞态误报
+        self._agent_cursor_epoch: int = 0
+        self._human_yielded = threading.Event()
+        self._yield_reason: str = ""
+        self._yield_time: str = ""
+        self._yield_pos: tuple[int, int] | None = None
         # 缓存虚拟桌面物理矩形（每 5 秒刷新一次，避免 25ms 轮询频繁查询）
         self._cached_virtual_rect = None
         self._virtual_rect_expires_at: float = 0.0
@@ -107,6 +122,137 @@ class FailsafeMonitor:
                     self._self_escape_until, time.monotonic() + (grace_ms / 1000.0)
                 )
 
+    def record_agent_cursor(self, x: int, y: int, grace_ms: int | None = None) -> None:
+        """登记 Agent 预期光标物理落点与移动宽限期，用于物理鼠标柔性让权比对。"""
+        if grace_ms is None:
+            cfg = load_policy_config()
+            resolved_grace_ms = int(getattr(cfg, "human_yield_grace_ms", 280))
+        else:
+            resolved_grace_ms = int(grace_ms)
+        now = time.monotonic()
+        with self._state_lock:
+            self._agent_cursor_epoch += 1
+            self._agent_cursor_pos = (int(x), int(y))
+            self._agent_cursor_recorded_at = now
+            self._agent_cursor_grace_until = max(
+                self._agent_cursor_grace_until, now + max(0, resolved_grace_ms) / 1000.0
+            )
+
+    def clear_agent_cursor(self) -> None:
+        """清除当前活跃 Agent 光标登记（单步/批处理结束后调用，避免空闲态误触发）。"""
+        with self._state_lock:
+            self._agent_cursor_epoch += 1
+            self._agent_cursor_pos = None
+            self._agent_cursor_recorded_at = 0.0
+            self._agent_cursor_grace_until = 0.0
+
+    @contextmanager
+    def suppress_human_yield(self, grace_ms: int = 300):
+        """在 Agent 连续平滑移动/拖拽期间暂时抑制柔性让权，并在退出后刷新宽限期。"""
+        ms = max(0, int(grace_ms))
+        now = time.monotonic()
+        with self._state_lock:
+            self._agent_cursor_grace_until = max(
+                self._agent_cursor_grace_until, now + ms / 1000.0
+            )
+        try:
+            yield
+        finally:
+            end_now = time.monotonic()
+            with self._state_lock:
+                self._agent_cursor_grace_until = max(
+                    self._agent_cursor_grace_until, end_now + ms / 1000.0
+                )
+
+    def check_human_yield(self, cfg: Any = None) -> bool:
+        """检查用户是否主动移动物理鼠标接管控制权；触发时仅记录柔性让权状态，绝不写磁盘死锁文件。"""
+        if self._human_yielded.is_set():
+            return True
+        resolved_cfg = cfg if cfg is not None else load_policy_config()
+        if not bool(getattr(resolved_cfg, "human_yield_enabled", True)):
+            return False
+
+        now = time.monotonic()
+        with self._state_lock:
+            if self._agent_cursor_pos is None:
+                return False
+            # 超过 15 秒未更新的陈旧登记视为已脱离执行窗口
+            if self._agent_cursor_recorded_at > 0.0 and (now - self._agent_cursor_recorded_at) > 15.0:
+                return False
+            if now < self._agent_cursor_grace_until:
+                return False
+            ax, ay = self._agent_cursor_pos
+            captured_epoch = self._agent_cursor_epoch
+            threshold = max(8, int(getattr(resolved_cfg, "human_yield_threshold_px", 32)))
+
+        try:
+            cx, cy = get_cursor_pos()
+        except Exception:
+            return False
+
+        if math.hypot(cx - ax, cy - ay) >= float(threshold):
+            check_now = time.monotonic()
+            with self._state_lock:
+                # 复核代数令牌、活跃状态与宽限期，杜绝释放锁期间 clear_agent_cursor 造成的跨调用误报
+                if (
+                    self._agent_cursor_epoch != captured_epoch
+                    or self._agent_cursor_pos is None
+                    or check_now < self._agent_cursor_grace_until
+                ):
+                    return False
+                if not self._human_yielded.is_set():
+                    self._yield_reason = (
+                        f"检测到物理鼠标移动 ({cx},{cy}) 偏离 Agent 目标 ({ax},{ay}) 达到阈值 {threshold}px"
+                    )
+                    self._yield_time = datetime.now(timezone.utc).isoformat()
+                    self._yield_pos = (int(cx), int(cy))
+                    self._human_yielded.set()
+            return True
+        return False
+
+    def is_human_yielded(self) -> bool:
+        """返回是否已触发人机共驾柔性让权。"""
+        return self._human_yielded.is_set()
+
+    def clear_human_yield(self, clear_cursor: bool = False) -> None:
+        """清除柔性让权状态（可由下一轮操作自动恢复，无需解锁死锁文件）。"""
+        with self._state_lock:
+            self._human_yielded.clear()
+            self._yield_reason = ""
+            self._yield_time = ""
+            self._yield_pos = None
+            if clear_cursor:
+                self._agent_cursor_epoch += 1
+                self._agent_cursor_pos = None
+                self._agent_cursor_recorded_at = 0.0
+                self._agent_cursor_grace_until = 0.0
+
+    def soft_interrupt(self, reason: str = "Single Esc pressed: soft interrupt") -> None:
+        """触发单击 Esc 软中断（仅取消当前批次/等待，不写 failsafe.lock 全局锁死）。"""
+        with self._state_lock:
+            self._soft_interrupt_reason = reason
+            self._soft_interrupted.set()
+
+    def is_soft_interrupted(self) -> bool:
+        """检查是否处于软中断状态。"""
+        return self._soft_interrupted.is_set()
+
+    def consume_soft_interrupt(self) -> str | None:
+        """读取并清除软中断状态；若未触发返回 None。"""
+        with self._state_lock:
+            if not self._soft_interrupted.is_set():
+                return None
+            reason = self._soft_interrupt_reason or "Single Esc pressed: soft interrupt"
+            self._soft_interrupted.clear()
+            self._soft_interrupt_reason = ""
+            return reason
+
+    def clear_soft_interrupt(self) -> None:
+        """清空软中断标志（保留双击时间戳窗口以继续判定连击）。"""
+        with self._state_lock:
+            self._soft_interrupted.clear()
+            self._soft_interrupt_reason = ""
+
     def _is_hotkey_pressed(self, mode: str) -> bool:
         if mode == "none":
             return False
@@ -151,6 +297,28 @@ class FailsafeMonitor:
             return False
         return self._corner_armed
 
+    def _process_hotkey_rising_edge(self, cfg: Any, now: float | None = None) -> None:
+        """处理热键上升沿事件：支持 single_lock 直接硬锁与 double_lock 单击软中断/双击硬锁。"""
+        hk = getattr(cfg, "failsafe_hotkey", "esc")
+        esc_mode = getattr(cfg, "failsafe_esc_mode", "double_lock")
+        if hk == "esc" and esc_mode == "double_lock":
+            ts = time.monotonic() if now is None else float(now)
+            tap_window = max(150, int(getattr(cfg, "esc_double_tap_ms", 450))) / 1000.0
+            with self._state_lock:
+                prev_ts = self._last_esc_tap_ts
+                is_double = prev_ts > 0.0 and (ts - prev_ts) <= tap_window
+                if is_double:
+                    self._last_esc_tap_ts = 0.0
+                else:
+                    self._last_esc_tap_ts = ts
+            if is_double:
+                self.trip("Failsafe double-tap Esc triggered")
+            else:
+                self.soft_interrupt("Single Esc pressed: soft interrupt")
+            return
+
+        self.trip(f"Failsafe hotkey triggered ({hk})")
+
     def _watch_loop(self) -> None:
         while not self._stop_thread.is_set():
             try:
@@ -158,12 +326,15 @@ class FailsafeMonitor:
                     cfg = load_policy_config()
                     hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
                     if hotkey_now and not self._prev_hotkey_down:
-                        self.trip(f"Failsafe hotkey triggered ({cfg.failsafe_hotkey})")
+                        self._process_hotkey_rising_edge(cfg)
                     self._prev_hotkey_down = hotkey_now
 
                     if cfg.failsafe_corner and not self._tripped.is_set():
                         if self._is_in_corner():
                             self.trip("Failsafe top-left screen corner triggered")
+
+                    if not self._tripped.is_set():
+                        self.check_human_yield(cfg)
             except Exception:
                 pass
             self._stop_thread.wait(self._poll_interval)
@@ -196,7 +367,7 @@ class FailsafeMonitor:
                 pass
 
     def reset(self, reason: str = "manual reset") -> dict:
-        """人工确认后解除急停锁定。"""
+        """人工确认后解除急停锁定，并清理软中断与柔性让权状态。"""
         with self._state_lock:
             prev_reason = self._trip_reason
             self._tripped.clear()
@@ -204,6 +375,17 @@ class FailsafeMonitor:
             self._trip_time = ""
             self._prev_hotkey_down = False
             self._corner_armed = False
+            self._soft_interrupted.clear()
+            self._soft_interrupt_reason = ""
+            self._last_esc_tap_ts = 0.0
+            self._human_yielded.clear()
+            self._yield_reason = ""
+            self._yield_time = ""
+            self._yield_pos = None
+            self._agent_cursor_epoch += 1
+            self._agent_cursor_pos = None
+            self._agent_cursor_recorded_at = 0.0
+            self._agent_cursor_grace_until = 0.0
             if self._lock_path.exists():
                 try:
                     self._lock_path.unlink()
@@ -238,12 +420,55 @@ class FailsafeMonitor:
             if self._tripped.wait(timeout=min(step, left)):
                 return False
 
+    def sleep_with_interrupts(
+        self,
+        duration_sec: float,
+        slice_sec: float = 0.025,
+        *,
+        check_yield: bool = True,
+        check_soft_interrupt: bool = True,
+    ) -> str:
+        """支持急停、柔性让权与单击 Esc 软中断的细粒度休眠。
+
+        返回: "ok" | "tripped" | "yielded" | "soft_interrupted"
+        """
+        if self.is_tripped():
+            return "tripped"
+        if check_yield and self.check_human_yield():
+            return "yielded"
+        if check_soft_interrupt and self.is_soft_interrupted():
+            return "soft_interrupted"
+
+        remaining = max(0.0, float(duration_sec))
+        if remaining <= 0.0:
+            return "ok"
+
+        step = max(0.005, float(slice_sec))
+        deadline = time.monotonic() + remaining
+        while True:
+            if self.is_tripped():
+                return "tripped"
+            if check_yield and self.check_human_yield():
+                return "yielded"
+            if check_soft_interrupt and self.is_soft_interrupted():
+                return "soft_interrupted"
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return "ok"
+            if self._tripped.wait(timeout=min(step, left)):
+                return "tripped"
+
     def status(self) -> dict:
-        """返回当前 Failsafe 状态快照。"""
+        """返回当前 Failsafe、软中断与柔性让权状态快照。"""
         tripped = self.is_tripped()
+        soft_int = self.is_soft_interrupted()
+        yielded = self.is_human_yielded()
         return {
             "tripped": tripped,
             "reason": self._trip_reason if tripped else "",
             "tripped_at": self._trip_time if tripped else "",
             "lock_path": str(self._lock_path),
+            "soft_interrupted": soft_int,
+            "human_yielded": yielded,
+            "yield_reason": self._yield_reason if yielded else "",
         }

@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 # 不可通过配置覆盖的绝对系统级高危进程（Windows UAC/锁屏、macOS 系统鉴权弹窗）
 HARD_BLOCK_PROCESSES: frozenset[str] = frozenset(
@@ -145,6 +145,12 @@ class PolicyConfig:
     auto_focus_target: bool = True
     failsafe_hotkey: Literal["esc", "ctrl+alt+esc", "none"] = "esc"
     failsafe_corner: bool = True
+    # v0.6.0：Skydive 同款人机共驾柔性让权与单/双击 Esc 分级控制
+    human_yield_enabled: bool = True
+    human_yield_threshold_px: int = 32
+    human_yield_grace_ms: int = 280
+    failsafe_esc_mode: Literal["single_lock", "double_lock"] = "double_lock"
+    esc_double_tap_ms: int = 450
 
     def normalized(self) -> PolicyConfig:
         """统一小写基名规范化进程名列表与热键名称。"""
@@ -170,7 +176,25 @@ class PolicyConfig:
             self.cursor_idle_sec = max(0.2, min(60.0, float(self.cursor_idle_sec)))
         except (TypeError, ValueError):
             self.cursor_idle_sec = 2.0
+        self.human_yield_enabled = bool(self.human_yield_enabled)
+        try:
+            self.human_yield_threshold_px = max(8, min(500, int(self.human_yield_threshold_px)))
+        except (TypeError, ValueError):
+            self.human_yield_threshold_px = 32
+        try:
+            self.human_yield_grace_ms = max(0, min(5000, int(self.human_yield_grace_ms)))
+        except (TypeError, ValueError):
+            self.human_yield_grace_ms = 280
+        if self.failsafe_esc_mode not in ("single_lock", "double_lock"):
+            self.failsafe_esc_mode = "double_lock"
+        try:
+            self.esc_double_tap_ms = max(150, min(2000, int(self.esc_double_tap_ms)))
+        except (TypeError, ValueError):
+            self.esc_double_tap_ms = 450
         return self
+
+
+DEFAULT_POLICY: dict[str, Any] = asdict(PolicyConfig().normalized())
 
 
 _POLICY_CACHE_TTL_SEC = 0.5
@@ -240,6 +264,11 @@ def load_policy_config(path: Path | None = None) -> PolicyConfig:
                     auto_focus_target=bool(raw.get("auto_focus_target", True)),
                     failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
                     failsafe_corner=bool(raw.get("failsafe_corner", True)),
+                    human_yield_enabled=bool(raw.get("human_yield_enabled", True)),
+                    human_yield_threshold_px=int(raw.get("human_yield_threshold_px", 32)),
+                    human_yield_grace_ms=int(raw.get("human_yield_grace_ms", 280)),
+                    failsafe_esc_mode=raw.get("failsafe_esc_mode", "double_lock"),
+                    esc_double_tap_ms=int(raw.get("esc_double_tap_ms", 450)),
                 ).normalized()
         except Exception:
             cfg = PolicyConfig().normalized()

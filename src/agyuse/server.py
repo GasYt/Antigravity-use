@@ -43,11 +43,18 @@ class _NoopOverlay:
     def hide(self) -> None:
         pass
 
+    def clear(self) -> None:
+        pass
+
     def release(self) -> None:
         pass
 
     def close(self) -> None:
         pass
+
+    @property
+    def items(self) -> list[Any]:
+        return []
 
     def is_visible(self) -> bool:
         return False
@@ -72,12 +79,14 @@ if sys.platform == "darwin":
     try:
         from agyuse.macos_overlay import (  # noqa: E402,I001
             MacOSAgentCursorOverlay as _PlatformCursorOverlay,
+            MacOSAnnotationOverlay as _PlatformAnnotationOverlay,
             MacOSOverlayHUD as _PlatformOverlayHUD,
             hide_agent_cursor_macos as hide_agent_cursor,
         )
     except ImportError:
         _PlatformOverlayHUD = _NoopOverlay  # type: ignore[assignment,misc]
         _PlatformCursorOverlay = _NoopOverlay  # type: ignore[assignment,misc]
+        _PlatformAnnotationOverlay = _NoopOverlay  # type: ignore[assignment,misc]
 
         def hide_agent_cursor() -> None:
             pass
@@ -89,6 +98,9 @@ if sys.platform == "darwin":
         def release_all_inputs() -> None:
             pass
 elif sys.platform == "win32":
+    from agyuse.annotation_overlay import (  # noqa: E402,I001
+        AnnotationOverlay as _PlatformAnnotationOverlay,
+    )
     from agyuse.input_win32 import release_all_inputs  # noqa: E402,I001
     from agyuse.overlay_hud import DesktopOverlayHUD as _PlatformOverlayHUD  # noqa: E402,I001
     from agyuse.visual_indicator import (  # noqa: E402,I001
@@ -98,6 +110,7 @@ elif sys.platform == "win32":
 else:
     _PlatformOverlayHUD = _NoopOverlay  # type: ignore[assignment,misc]
     _PlatformCursorOverlay = _NoopOverlay  # type: ignore[assignment,misc]
+    _PlatformAnnotationOverlay = _NoopOverlay  # type: ignore[assignment,misc]
 
     def hide_agent_cursor() -> None:
         pass
@@ -125,6 +138,8 @@ ActionType = Literal[
     "swipe",
     "go_back",
     "go_forward",
+    "annotate",
+    "clear_annotations",
 ]
 
 
@@ -152,13 +167,26 @@ class BatchStepModel(BaseModel):
     duration_ms: int | None = None
     direction: Literal["up", "down", "left", "right"] | None = None
     magnitude: int | None = None
+    annotate_style: Literal["aurora", "step", "confirm", "laser_ring"] = "aurora"
+    annotate_label: str | None = None
+    annotate_step: int | None = None
+    annotate_box: list[float] | None = None
+    match_name: str | None = None
+    match_role: str | None = None
+    match_automation_id: str | None = None
+    wait_appear_ms: int = Field(default=1200, ge=0, le=10000)
 
 
 _hud = _PlatformOverlayHUD(idle_hide_sec=12.0)
 _cursor_overlay = _PlatformCursorOverlay()
+_annotation_overlay = _PlatformAnnotationOverlay()
 
 
 def _cleanup_overlays() -> None:
+    try:
+        _annotation_overlay.close()
+    except Exception:
+        pass
     try:
         _cursor_overlay.close()
     except Exception:
@@ -174,6 +202,7 @@ atexit.register(_cleanup_overlays)
 
 def _on_failsafe_trip() -> None:
     release_all_inputs()
+    _annotation_overlay.hide()
     _cursor_overlay.hide()
     hide_agent_cursor()
     _hud.hide()
@@ -183,7 +212,11 @@ _failsafe = FailsafeMonitor(on_trip_release_inputs=_on_failsafe_trip)
 _store = ObservationStore(max_entries=20, default_ttl_sec=30.0)
 _policy = PolicyEngine()
 _observer = Observer(
-    store=_store, failsafe=_failsafe, hud=_hud, cursor_overlay=_cursor_overlay
+    store=_store,
+    failsafe=_failsafe,
+    hud=_hud,
+    cursor_overlay=_cursor_overlay,
+    annotation_overlay=_annotation_overlay,
 )
 _executor = ActionExecutor(
     store=_store,
@@ -192,6 +225,7 @@ _executor = ActionExecutor(
     failsafe=_failsafe,
     hud=_hud,
     cursor_overlay=_cursor_overlay,
+    annotation_overlay=_annotation_overlay,
 )
 
 
@@ -300,13 +334,21 @@ def computer_act(
     duration_ms: int | None = None,
     direction: Literal["up", "down", "left", "right"] | None = None,
     magnitude: int | None = None,
+    annotate_style: Literal["aurora", "step", "confirm", "laser_ring"] = "aurora",
+    annotate_label: str | None = None,
+    annotate_step: int | None = None,
+    annotate_box: list[float] | None = None,
+    match_name: str | None = None,
+    match_role: str | None = None,
+    match_automation_id: str | None = None,
+    wait_appear_ms: int = 1200,
     allow_focus_change: bool = False,
     observe_after: bool = False,
     include_screenshot: bool = False,
     background_mode: Literal["auto", "background", "foreground"] = "auto",
     safety_acknowledgement: bool = False,
 ) -> Any:
-    """单步操作（原子输入、长按/滑屏/导航、后台无焦点及 safety_decision）。"""
+    """单步操作（原子输入、长按/滑屏/导航、极光圈注、动态选择器、后台无焦点及 safety_decision）。"""
     req = ActionRequest(
         action=action,
         ref_id=ref_id,
@@ -329,6 +371,14 @@ def computer_act(
         duration_ms=duration_ms,
         direction=direction,
         magnitude=magnitude,
+        annotate_style=annotate_style,
+        annotate_label=annotate_label,
+        annotate_step=annotate_step,
+        annotate_box=annotate_box,
+        match_name=match_name,
+        match_role=match_role,
+        match_automation_id=match_automation_id,
+        wait_appear_ms=wait_appear_ms,
     )
     payload, jpeg_bytes = _executor.execute_action(
         observation_id=observation_id,
@@ -387,6 +437,14 @@ def computer_batch(
             duration_ms=s.duration_ms,
             direction=s.direction,
             magnitude=s.magnitude,
+            annotate_style=s.annotate_style,
+            annotate_label=s.annotate_label,
+            annotate_step=s.annotate_step,
+            annotate_box=s.annotate_box,
+            match_name=s.match_name,
+            match_role=s.match_role,
+            match_automation_id=s.match_automation_id,
+            wait_appear_ms=s.wait_appear_ms,
         )
         for s in steps
     ]
@@ -488,6 +546,11 @@ def computer_policy(
             "auto_focus_target": cfg.auto_focus_target,
             "failsafe_hotkey": cfg.failsafe_hotkey,
             "failsafe_corner": cfg.failsafe_corner,
+            "human_yield_enabled": cfg.human_yield_enabled,
+            "human_yield_threshold_px": cfg.human_yield_threshold_px,
+            "human_yield_grace_ms": cfg.human_yield_grace_ms,
+            "failsafe_esc_mode": cfg.failsafe_esc_mode,
+            "esc_double_tap_ms": cfg.esc_double_tap_ms,
             "failsafe": _failsafe.status(),
             "audit_log_path": str(get_audit_log_path()),
         }
@@ -563,6 +626,7 @@ def computer_policy(
         cfg.auto_focus_target = bool(enabled)
         save_policy_config(cfg)
     elif op == "release_hud":
+        _annotation_overlay.release()
         _cursor_overlay.release()
         hide_agent_cursor()
         _hud.release()
@@ -573,6 +637,7 @@ def computer_policy(
                 "op": "release_hud",
                 "hud_visible": _hud.is_visible(),
                 "cursor_visible": _cursor_overlay.is_visible(),
+                "annotation_visible": _annotation_overlay.is_visible(),
             }
         )
     elif op == "set_confirm_title_keywords":

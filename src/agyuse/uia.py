@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import fnmatch
 import os
 import queue
 import re
@@ -562,3 +563,146 @@ def try_uia_set_value(
         )
     except Exception:
         return False
+
+
+def _match_text_score(value: str, pattern: str) -> int | None:
+    """大小写不敏感匹配：精确=0，通配符=1，包含=2，不匹配=None。"""
+    val = (value or "").strip().lower()
+    pat = (pattern or "").strip().lower()
+    if not pat:
+        return 0
+    if val == pat:
+        return 0
+    if "*" in pat or "?" in pat:
+        return 1 if fnmatch.fnmatchcase(val, pat) else None
+    if pat in val:
+        return 2
+    return None
+
+
+def find_matching_uia_node(
+    nodes: list[UiaNode],
+    *,
+    match_name: str | None = None,
+    match_role: str | None = None,
+    match_automation_id: str | None = None,
+) -> UiaNode | None:
+    """从 UIA / AX 节点列表中按语义选择器筛选最佳可见启用控件（精确 > 通配符 > 包含）。"""
+    role_pat = (match_role or "").strip().lower()
+    name_pat = (match_name or "").strip()
+    aid_pat = (match_automation_id or "").strip()
+    if not role_pat and not name_pat and not aid_pat:
+        return None
+
+    best_key: tuple[int, int, int, int] | None = None
+    best_node: UiaNode | None = None
+
+    for idx, node in enumerate(nodes):
+        if not node.enabled:
+            continue
+        if node.physical_rect.width <= 0 or node.physical_rect.height <= 0:
+            continue
+        if role_pat and node.role.strip().lower() != role_pat:
+            continue
+
+        aid_score = 0
+        if aid_pat:
+            sc = _match_text_score(node.automation_id, aid_pat)
+            if sc is None or sc == 2:
+                # AutomationId 默认要求精确或通配符匹配
+                continue
+            aid_score = sc
+
+        name_score = 0
+        if name_pat:
+            sc = _match_text_score(node.name, name_pat)
+            if sc is None:
+                continue
+            name_score = sc
+
+        non_interactive_penalty = 0 if node.role in INTERACTIVE_ROLES else 1
+        key = (name_score, aid_score, non_interactive_penalty, idx)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_node = node
+
+    return best_node
+
+
+def _walk_same_pid_popups_in_sta(
+    pid: int,
+    exclude_hwnd: int,
+    max_nodes: int,
+    deadline: float,
+    cancel_event: threading.Event,
+    raw_items: list[dict],
+) -> None:
+    root = auto.GetRootControl()
+    if root is None:
+        return
+    try:
+        top_children = root.GetChildren()
+    except Exception:
+        return
+
+    for child in top_children:
+        if cancel_event.is_set() or time.monotonic() >= deadline or len(raw_items) >= max_nodes:
+            break
+        try:
+            if int(child.ProcessId or 0) != int(pid):
+                continue
+            hwnd = int(child.NativeWindowHandle or 0)
+            if exclude_hwnd and hwnd == exclude_hwnd:
+                continue
+            if bool(child.IsOffscreen):
+                continue
+            br = child.BoundingRectangle
+            if br is None or br.width() <= 0 or br.height() <= 0:
+                continue
+            popup_rect = Rect(int(br.left), int(br.top), int(br.right), int(br.bottom))
+            if hwnd:
+                _walk_uia_tree_in_sta(
+                    hwnd,
+                    popup_rect,
+                    max_nodes,
+                    8,
+                    deadline,
+                    cancel_event,
+                    raw_items,
+                )
+        except Exception:
+            continue
+
+
+def capture_same_pid_popup_nodes(
+    pid: int,
+    exclude_hwnd: int = 0,
+    max_nodes: int = 80,
+    time_budget_sec: float = 0.45,
+) -> list[UiaNode]:
+    """快速采集同一进程新弹出的顶层菜单/对话框窗口（如 Win32 #32768 菜单）的 UIA 节点。"""
+    if sys.platform != "win32" or auto is None or pid <= 0:
+        return []
+    enable_dpi_awareness()
+    budget = max(0.15, float(time_budget_sec))
+    deadline = time.monotonic() + budget
+    raw_items: list[dict] = []
+    cancel_event = threading.Event()
+    fut = _UIA_WORKER.submit(
+        _walk_same_pid_popups_in_sta,
+        int(pid),
+        int(exclude_hwnd or 0),
+        max_nodes,
+        deadline,
+        cancel_event,
+        raw_items,
+    )
+    try:
+        fut.result(timeout=budget + 0.15)
+    except concurrent.futures.TimeoutError:
+        cancel_event.set()
+        fut.cancel()
+    except Exception:
+        cancel_event.set()
+    nodes, _ = _finalize_raw_items(raw_items, max_nodes=max_nodes, truncated=False)
+    return nodes

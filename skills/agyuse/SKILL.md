@@ -6,7 +6,7 @@ description: >-
   或通过 UIA / AXUIElement 树与高 DPI / Retina 归一化坐标执行批量桌面操作时激活本技能。
 ---
 
-# AGYUse 桌面操控指南（v0.5.0）
+# AGYUse 桌面操控指南（v0.6.0）
 
 ## 核心工作流
 
@@ -17,15 +17,17 @@ description: >-
    - 默认 `compact=true` 与 `diff=true`：首次返回单行紧凑 UIA DSL（如 `e1 Button "保存" [420,880] #focused`），连续同窗观测无变化仅返回 `unchanged (N nodes)`，有变化仅输出 `+新增 / ~变更 / -移除` 差分行（多轮累计省 94%+ 上下文）。
    - 默认不附带截图（仅 `include_screenshot=true` 或节点数为 0 时附带 960px 压缩图）；密集小控件可传 `crop_box=[x1, y1, x2, y2]`（`norm_1000`，兼容 Windows 高 DPI 与 macOS Retina）获取局部原图高清裁剪。
    - 指定 `hwnd:N` 或 `process:xxx` 时优先通过后台抓屏（Windows `PrintWindow` / macOS `Quartz CGWindow`）与原生可访问性树（Windows UIA / macOS `AXUIElement`），即使窗口被遮挡也能观测。
-2. **后台无焦点操控、原子输入与全动作批处理**
+2. **后台无焦点操控、动态选择器连招与原子输入**
    - 优先使用 `ref_id`（例如 `click(ref_id="e4")`）；坐标定位统一使用 `[0, 1000]` 归一化坐标（`norm_1000`）。
+   - **`computer_batch` 动态语义选择器连招**：当第 1 步点击展开菜单/弹窗后第 2 步尚未取得新 `ref_id` 时，可直接在步骤中传 `match_name`（支持大小写不敏感精确匹配与 `*` 通配符如 `"另存为*"`）、`match_role`、`match_automation_id` 与 `wait_appear_ms`（默认 `1200ms`），本地毫秒级轮询并自动穿透同进程弹出窗口命中控件，无需额外 RTT 回传；超时未命中返回 `error: "selector_not_found"`。
    - `computer_act` / `computer_batch` 默认 `background_mode="auto"`：目标窗口不在前台时先尝试后台无焦点操控（Windows UIA Pattern / `PostMessage` 或 macOS `AXUIElement`），若控件不支持且 `auto_focus_target=true` 则自动平滑置前白名单窗口执行（前台输入使用 `SendInput` / `CGEvent`）。
    - **单步原子输入**：优先使用 `type` / `type_text_at(x, y, text, clear_before_typing=true, press_enter=true)`，单次调用替代 3–4 轮往返；`input_method="auto"` 按 UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 非文本保护剪贴板恢复降级。
    - **移动端/投屏与导航动作**：支持 `long_press` / `long_press_at`（默认 650ms）、`swipe`（终点坐标或 `direction` + `magnitude`）、`scroll`（支持 `direction` + `magnitude` 与水平滚轮）、`go_back` / `go_forward`、`focus_window`。
    - 连续多步使用 `computer_batch`（单批最多 12 步，默认 `observe_after=true`）。
-   - 遇 `safety_decision="require_confirmation"` 需向用户说明并经确认后再传 `safety_acknowledgement=true`；遇 `safety_decision="blocked"` 立即停止，严禁绕过。
-3. **原生帧率虚拟小鼠标 & Antigravity 极光 HUD**
-   - 执行操作时默认点亮桌面四周 Antigravity 四色极光柔雾 + 深空黑曜石毛玻璃顶部 HUD（`ambient_hud=true`），并显示原生显示器刷新率（VSync `DwmFlush`）平滑滑行的虚拟小鼠标指针与动作微标签（`visual_indicator=true`，密码框自动脱敏为 `输入密码`）。
-   - **任务结束务必收尾**：调用 `computer_policy(op="release_hud")` 立即收起 HUD 与虚拟小鼠标（该操作已豁免确认弹窗）。
-   - 按物理 `Esc`（或配置的 `failsafe_hotkey`）或移至虚拟桌面外角 4px 热区立即触发 Failsafe 急停并隐藏全部覆盖层。
+   - 遇 `safety_decision="require_confirmation"` 时自动在目标区域显示琥珀金 `confirm` 高亮框，需向用户说明并经确认后再传 `safety_acknowledgement=true`；遇 `safety_decision="blocked"` 立即停止，严禁绕过。
+3. **屏幕极光圈注、虚拟小鼠标 & 人机共驾柔性让权**
+   - 执行操作时默认点亮桌面四周 Antigravity 四色极光柔雾 + 深空黑曜石毛玻璃顶部 HUD（`ambient_hud=true`）与 VSync 平滑虚拟小鼠标（`visual_indicator=true`）。
+   - **屏幕极光圈注（`annotate` / `clear_annotations`）**：支持 `annotate_style`（`"aurora"` 四色极光框、`"step"` 多步导览序号徽章+引导连线、`"confirm"` 琥珀金警示框、`"laser_ring"` 双圈流光椭圆）、`annotate_label`、`annotate_step`、`annotate_box`（或 `ref_id` / `(x, y)` / 动态选择器），截屏自动隐身防自污染。
+   - **人机共驾柔性让权与单/双击 `Esc` 分级控制**：用户主动移动物理鼠标接管时自动柔性让权并返回 `status="yielded_to_user"`（不写死锁文件，随时可继续）；默认 `double_lock` 模式下单击 `Esc` 触发软中断暂停当前批次，450ms 内双击 `Esc` 或移入虚拟桌面外角 4px 热区方才触发 `failsafe.lock` 硬锁定。
+   - **任务结束务必收尾**：调用 `computer_policy(op="release_hud")` 立即收起 HUD、虚拟小鼠标与圈注高亮层（该操作已豁免确认弹窗）。
    - 详细安全策略与全部 13 项 `computer_policy` 命令见 [security-policy.md](./references/security-policy.md)。
