@@ -266,10 +266,11 @@ def test_hot_cache_lease_auto_sleep_and_close_lifecycle() -> None:
 
 def test_hot_cache_non_windows_safe_degradation(monkeypatch: pytest.MonkeyPatch) -> None:
     """非 Windows 平台下不得触发 ctypes.windll / WINFUNCTYPE 异常，缓存逻辑保持可用。"""
-    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.delattr(ctypes, "windll", raising=False)
     monkeypatch.delattr(ctypes, "WINFUNCTYPE", raising=False)
 
+    # Linux 无原生事件驱动时监听器保持休眠降级
+    monkeypatch.setattr(sys, "platform", "linux")
     cache = HotObservationCache()
     try:
         cache.touch_lease(lease_sec=10.0)
@@ -281,6 +282,16 @@ def test_hot_cache_non_windows_safe_degradation(monkeypatch: pytest.MonkeyPatch)
         assert len(hit[0]) == 1
     finally:
         cache.close()
+
+    # macOS 下若存在真实 Quartz 会话则启用 _MacOSWindowStateDriver，无 Quartz 则静默降级
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac_cache = HotObservationCache()
+    try:
+        mac_cache.touch_lease(lease_sec=5.0)
+        assert isinstance(mac_cache.is_listener_active, bool)
+    finally:
+        mac_cache.close()
+        assert mac_cache.is_listener_active is False
 
 
 def _solid_image(luma: int, size: tuple[int, int] = (160, 90)) -> Image.Image:
