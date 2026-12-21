@@ -165,6 +165,7 @@ def test_recalibrate_norm_point_after_auto_focus_for_click_and_type_text_at(monk
     monkeypatch.setattr("agyuse.executor.get_window_at_point", lambda x, y: win_state["fg"])
     monkeypatch.setattr("agyuse.executor.click_physical", lambda x, y, **kw: clicked.append((x, y)))
     monkeypatch.setattr("agyuse.executor.type_text", lambda **kw: typed.append(kw["text"]) or "unicode")
+    monkeypatch.setattr("agyuse.dpi.clamp_point_to_monitors", lambda x, y: (x, y))
     monkeypatch.setattr(executor, "_focus_window", _fake_focus)
 
     # 1. click 使用 foreground 模式触发 _try_auto_focus + 坐标重校准
