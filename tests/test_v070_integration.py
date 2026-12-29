@@ -17,7 +17,6 @@ from agyuse.config import (
     DEFAULT_POLICY,
     PolicyConfig,
     clear_policy_cache,
-    load_policy_config,
     save_policy_config,
 )
 from agyuse.console_app import CONSOLE_APP_URI, CONSOLE_MIME_TYPE, CONSOLE_PANE_META
@@ -25,7 +24,7 @@ from agyuse.dpi import MonitorInfo, Rect
 from agyuse.executor import ActionExecutor, ActionRequest
 from agyuse.failsafe import FailsafeMonitor
 from agyuse.hot_state import HotObservationCache
-from agyuse.observer import ObservationStore, Observer, _suspend_overlays_if_needed
+from agyuse.observer import ObservationStore, Observer
 from agyuse.policy import PolicyEngine, WindowInfo
 from agyuse.scope_pin import ScopePinManager
 from agyuse.uia import UiaNode

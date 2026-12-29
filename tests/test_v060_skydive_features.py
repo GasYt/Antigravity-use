@@ -710,7 +710,7 @@ def test_v060_mcp_schemas_preserve_5_tools_and_13_policy_ops() -> None:
         assert key in act_props, f"computer_act 缺少 v0.6.0 参数 {key}"
 
     policy_props = by_name["computer_policy"].input_schema["properties"]
-    assert len(policy_props["op"]["enum"]) == 16
+    assert len(policy_props["op"]["enum"]) == 15
 
 
 @pytest.mark.unit

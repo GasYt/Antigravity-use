@@ -187,3 +187,52 @@ def test_hook_normalizes_full_windows_process_path(tmp_path: Path) -> None:
         fg_title="Google Antigravity",
     )
     assert res["decision"] == "deny"
+
+
+@pytest.mark.contract
+def test_hook_allows_foreground_batch_starting_with_non_host_focus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """前台在宿主应用时，foreground 批处理首步为 focus_window 指向非宿主白名单目标应放行。"""
+    monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
+    sys.path.insert(0, str(HOOK_SCRIPT.parent))
+    import pre_tool_use
+
+    payload_ok = {
+        "toolCall": {
+            "name": "mcp_agyuse_computer_batch",
+            "args": {
+                "background_mode": "foreground",
+                "steps": [
+                    {"action": "focus_window", "target_hwnd": 132908, "target_process": "notepad.exe"},
+                    {"action": "click", "x": 500, "y": 500},
+                ],
+            },
+        }
+    }
+    res_ok = pre_tool_use.evaluate(
+        payload_ok,
+        fg_process="Antigravity.exe",
+        fg_title="Google Antigravity",
+    )
+    assert res_ok["decision"] == "allow", res_ok
+
+    # 但首步 focus_window 仍指向宿主应用时必须继续硬拦截
+    payload_host = {
+        "toolCall": {
+            "name": "mcp_agyuse_computer_batch",
+            "args": {
+                "background_mode": "foreground",
+                "steps": [
+                    {"action": "focus_window", "target_process": "Antigravity.exe"},
+                    {"action": "click", "x": 500, "y": 500},
+                ],
+            },
+        }
+    }
+    res_host = pre_tool_use.evaluate(
+        payload_host,
+        fg_process="Antigravity.exe",
+        fg_title="Google Antigravity",
+    )
+    assert res_host["decision"] == "deny", res_host

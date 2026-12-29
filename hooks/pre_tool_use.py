@@ -866,13 +866,29 @@ def evaluate(
             if all_resolved and all_in_allowlist and screen_hit_windows:
                 screen_coord_allowlist_bypass = True
 
+    starts_with_focus = False
+    if tool_name == "computer_act" and str(args.get("action") or "").strip().lower() == "focus_window":
+        starts_with_focus = bool(
+            args.get("target_hwnd") or args.get("target_process") or args.get("target_title")
+        )
+    elif tool_name == "computer_batch":
+        raw_steps = args.get("steps")
+        if isinstance(raw_steps, list) and raw_steps and isinstance(raw_steps[0], dict):
+            first_step = raw_steps[0]
+            if str(first_step.get("action") or "").strip().lower() == "focus_window":
+                starts_with_focus = bool(
+                    first_step.get("target_hwnd")
+                    or first_step.get("target_process")
+                    or first_step.get("target_title")
+                )
+
     if proc in host_procs and protect_host and not screen_coord_allowlist_bypass:
         if (
-            bg_mode in ("auto", "background")
+            (bg_mode in ("auto", "background") or starts_with_focus)
             and not _targets_host_focus(tool_name, args, host_procs)
             and not (is_screen_obs and not focus_steps)
         ):
-            # 前台停留在宿主应用（如 Antigravity 聊天窗），但请求为后台/自动模式：
+            # 前台停留在宿主应用（如 Antigravity 聊天窗），但请求为后台/自动模式或首步明确 focus_window 切向外部窗口：
             # 结合 recent_observations.json 及进程内 PolicyEngine 对实际绑定目标窗口执行宿主保护与白名单校验。
             pass
         else:

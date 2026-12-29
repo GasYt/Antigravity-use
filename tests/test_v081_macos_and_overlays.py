@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
-import sys
 import threading
 import time
 import types
@@ -14,9 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PIL import Image
 
-from agyuse import macos_ax, macos_hud_helper, macos_overlay, macos_quartz, overlay_hud
+from agyuse import macos_ax, macos_overlay, macos_quartz, overlay_hud
 from agyuse.dpi import Rect
 from agyuse.macos_hud_helper import HelperRuntime, _coalesce_commands, run_helper
 from agyuse.macos_overlay import (

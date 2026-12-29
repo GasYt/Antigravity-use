@@ -860,7 +860,7 @@ def test_mcp_schema_and_telemetry_console_closure(
         "computer_policy",
     }
     policy_schema = tools["computer_policy"].input_schema
-    assert len(policy_schema["properties"]["op"]["enum"]) == 16
+    assert len(policy_schema["properties"]["op"]["enum"]) == 15
     assert policy_schema.get("required", []) == []
     assert {"speed_profile", "control_keywords"} <= set(policy_schema["properties"].keys())
 

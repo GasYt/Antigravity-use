@@ -30,6 +30,7 @@ dev = [
 
 [project.scripts]
 agyuse-mcp = "agyuse.server:main"
+agyuse-live = "agyuse.live_runtime:main"
 
 [project.urls]
 Homepage = "https://github.com/GasYt/Antigravity-use"
