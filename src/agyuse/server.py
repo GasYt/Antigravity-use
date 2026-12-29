@@ -38,7 +38,6 @@ from agyuse.executor import ActionExecutor, ActionRequest  # noqa: E402,I001
 from agyuse.failsafe import FailsafeMonitor  # noqa: E402,I001
 from agyuse.hot_state import HotObservationCache  # noqa: E402,I001
 from agyuse.observer import ObservationStore, Observer  # noqa: E402,I001
-from agyuse.pip_overlay import create_platform_pip_overlay  # noqa: E402,I001
 from agyuse.policy import (  # noqa: E402,I001
     PolicyEngine,
     get_window_info,
@@ -199,15 +198,11 @@ class BatchStepModel(BaseModel):
 _hud = _PlatformOverlayHUD(idle_hide_sec=12.0)
 _cursor_overlay = _PlatformCursorOverlay()
 _annotation_overlay = _PlatformAnnotationOverlay()
-try:
-    _pip_overlay: Any = create_platform_pip_overlay()
-except Exception:
-    _pip_overlay = _NoopOverlay()
 _hot_cache = HotObservationCache()
 
 
 def _cleanup_overlays() -> None:
-    for overlay in (_pip_overlay, _annotation_overlay, _cursor_overlay, _hud):
+    for overlay in (_annotation_overlay, _cursor_overlay, _hud):
         try:
             overlay.close()
         except Exception:
@@ -223,7 +218,7 @@ atexit.register(_cleanup_overlays)
 
 def _on_failsafe_trip() -> None:
     release_all_inputs()
-    for overlay in (_pip_overlay, _annotation_overlay, _cursor_overlay):
+    for overlay in (_annotation_overlay, _cursor_overlay):
         try:
             overlay.hide()
         except Exception:
@@ -232,7 +227,11 @@ def _on_failsafe_trip() -> None:
     _hud.hide()
 
 
-_failsafe = FailsafeMonitor(on_trip_release_inputs=_on_failsafe_trip)
+_failsafe = FailsafeMonitor(
+    on_trip_release_inputs=_on_failsafe_trip,
+    require_active_session=True,
+    stale_lock_ttl_sec=300.0,
+)
 _store = ObservationStore(max_entries=20, default_ttl_sec=30.0, persist_to_disk=True)
 _policy = PolicyEngine()
 _observer = Observer(
@@ -242,7 +241,6 @@ _observer = Observer(
     cursor_overlay=_cursor_overlay,
     annotation_overlay=_annotation_overlay,
     hot_cache=_hot_cache,
-    pip_overlay=_pip_overlay,
 )
 _executor = ActionExecutor(
     store=_store,
@@ -253,7 +251,6 @@ _executor = ActionExecutor(
     cursor_overlay=_cursor_overlay,
     annotation_overlay=_annotation_overlay,
     hot_cache=_hot_cache,
-    pip_overlay=_pip_overlay,
 )
 
 
@@ -313,7 +310,6 @@ PolicyOp = Literal[
     "set_auto_approve_confirm_tier",
     "set_visual_indicator",
     "set_ambient_hud",
-    "set_pip_preview",
     "set_auto_focus_target",
     "release_hud",
     "set_confirm_title_keywords",
@@ -642,7 +638,6 @@ def _build_policy_console_payload(
         "speed_profile": getattr(cfg, "speed_profile", "balanced"),
         "visual_indicator": cfg.visual_indicator,
         "ambient_hud": cfg.ambient_hud,
-        "pip_preview": cfg.pip_preview,
         "ocr_fallback": cfg.ocr_fallback,
         "hot_cache_enabled": cfg.hot_cache_enabled,
         "hot_cache_max_age_sec": cfg.hot_cache_max_age_sec,
@@ -655,6 +650,7 @@ def _build_policy_console_payload(
         "human_keyboard_yield_enabled": getattr(cfg, "human_keyboard_yield_enabled", True),
         "human_yield_threshold_px": cfg.human_yield_threshold_px,
         "human_yield_grace_ms": cfg.human_yield_grace_ms,
+        "human_yield_confirm_ms": getattr(cfg, "human_yield_confirm_ms", 120),
         "failsafe_esc_mode": cfg.failsafe_esc_mode,
         "esc_double_tap_ms": cfg.esc_double_tap_ms,
     }
@@ -721,7 +717,7 @@ def computer_policy(
     speed_profile: SpeedProfile | None = None,
     control_keywords: list[str] | None = None,
 ) -> str:
-    """查询或管理策略（白名单/宿主保护/HUD/PiP 预览/@App 靶向围栏/自动聚焦/Failsafe）。"""
+    """查询或管理策略（白名单/宿主保护/HUD/@App 靶向围栏/自动聚焦/Failsafe）。"""
     policy_path = getattr(_policy, "_config_path", None)
     pin_path = (policy_path.parent / "scope_pin.json") if policy_path is not None else None
     pin_mgr = ScopePinManager(path=pin_path)
@@ -830,20 +826,13 @@ def computer_policy(
         save_policy_config(cfg, path=policy_path)
         if not cfg.ambient_hud:
             _hud.hide()
-    elif op == "set_pip_preview":
-        if enabled is None:
-            return _invalid_policy_arg("缺少 enabled 布尔值")
-        cfg.pip_preview = bool(enabled)
-        save_policy_config(cfg, path=policy_path)
-        if not cfg.pip_preview:
-            _pip_overlay.hide()
     elif op == "set_auto_focus_target":
         if enabled is None:
             return _invalid_policy_arg("缺少 enabled 布尔值")
         cfg.auto_focus_target = bool(enabled)
         save_policy_config(cfg, path=policy_path)
     elif op == "release_hud":
-        _pip_overlay.release()
+        _failsafe.deactivate_session()
         _annotation_overlay.release()
         _cursor_overlay.release()
         hide_agent_cursor()
@@ -856,7 +845,6 @@ def computer_policy(
                 "hud_visible": _hud.is_visible(),
                 "cursor_visible": _cursor_overlay.is_visible(),
                 "annotation_visible": _annotation_overlay.is_visible(),
-                "pip_visible": _pip_overlay.is_visible(),
             }
         )
     elif op == "set_confirm_title_keywords":

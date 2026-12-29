@@ -7,8 +7,8 @@
 - 守护线程监听 ``sys.stdin`` UTF-8 JSON Lines 指令流，读到 EOF 或 ``shutdown`` 时立即通知主线程退出，
   100% 杜绝孤儿进程；
 - 主线程通过轻量 ``NSApp.nextEventMatchingMask_untilDate_inMode_dequeue_`` 泵送 Cocoa 事件与命令队列，
-  实时驱动进程内 ``MacOSOverlayHUD``、``MacOSAgentCursorOverlay``、``MacOSAnnotationOverlay``
-  与 ``MacOSPiPOverlay`` 渲染透明穿透 ``NSWindow``。
+  实时驱动进程内 ``MacOSOverlayHUD``、``MacOSAgentCursorOverlay`` 与 ``MacOSAnnotationOverlay``
+  渲染透明穿透 ``NSWindow``。
 """
 
 from __future__ import annotations
@@ -37,13 +37,6 @@ from .macos_overlay import (
     MacOSAgentCursorOverlay,
     MacOSAnnotationOverlay,
     MacOSOverlayHUD,
-)
-from .pip_overlay import (
-    DEFAULT_IDLE_TIMEOUT_SEC,
-    DEFAULT_PIP_HEIGHT,
-    DEFAULT_PIP_MARGIN,
-    DEFAULT_PIP_WIDTH,
-    MacOSPiPOverlay,
 )
 
 try:
@@ -82,7 +75,7 @@ def _decode_png_b64(frame_b64: Any) -> Image.Image | None:
 
 
 class HelperRuntime:
-    """Helper 进程内四类 macOS 原生覆盖层的生命周期与指令分发器。"""
+    """Helper 进程内三类 macOS 原生覆盖层的生命周期与指令分发器。"""
 
     def __init__(
         self,
@@ -90,16 +83,13 @@ class HelperRuntime:
         hud: Any = None,
         cursor: Any = None,
         ann: Any = None,
-        pip: Any = None,
     ) -> None:
         self.hud = hud
         self.cursor = cursor
         self.ann = ann
-        self.pip = pip
         self._hud_cfg: tuple[float, int, int, bool] | None = None
         self._cursor_cfg: bool | None = None
         self._ann_cfg: bool | None = None
-        self._pip_cfg: tuple[str, int, int, int, bool] | None = None
 
     def _ensure_hud(self, payload: dict[str, Any]) -> Any:
         idle = float(payload.get("idle_hide_sec", 12.0))
@@ -174,41 +164,6 @@ class HelperRuntime:
             )
             self._ann_cfg = exclude
         return self.ann
-
-    def _ensure_pip(self, payload: dict[str, Any]) -> Any:
-        corner = str(payload.get("corner") or "bottom_right")
-        margin = int(payload.get("margin", DEFAULT_PIP_MARGIN))
-        card_w = int(payload.get("card_width", DEFAULT_PIP_WIDTH))
-        card_h = int(payload.get("card_height", DEFAULT_PIP_HEIGHT))
-        exclude = bool(payload.get("exclude_from_capture", True))
-        cfg = (corner, margin, card_w, card_h, exclude)
-        if self.pip is None:
-            self.pip = MacOSPiPOverlay(
-                idle_timeout_sec=float(payload.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
-                corner=corner,  # type: ignore[arg-type]
-                margin=margin,
-                card_width=card_w,
-                card_height=card_h,
-                exclude_from_capture=exclude,
-                _in_helper=True,
-            )
-            self._pip_cfg = cfg
-        elif self._pip_cfg is not None and self._pip_cfg != cfg:
-            try:
-                self.pip.close()
-            except Exception:
-                pass
-            self.pip = MacOSPiPOverlay(
-                idle_timeout_sec=float(payload.get("idle_timeout_sec", DEFAULT_IDLE_TIMEOUT_SEC)),
-                corner=corner,  # type: ignore[arg-type]
-                margin=margin,
-                card_width=card_w,
-                card_height=card_h,
-                exclude_from_capture=exclude,
-                _in_helper=True,
-            )
-            self._pip_cfg = cfg
-        return self.pip
 
     def handle_command(self, payload: dict[str, Any]) -> bool:
         """执行单条 JSON 指令；收到 shutdown 时返回 False 通知主循环退出。"""
@@ -304,51 +259,11 @@ class HelperRuntime:
             if self.ann is not None:
                 self.ann.close()
 
-        # --- PiP ---
-        elif cmd == "pip_update":
-            pip = self._ensure_pip(payload)
-            raw_pt = payload.get("last_point_norm")
-            pt_norm: tuple[float, float] | None = None
-            if isinstance(raw_pt, (list, tuple)) and len(raw_pt) == 2:
-                try:
-                    pt_norm = (float(raw_pt[0]), float(raw_pt[1]))
-                except Exception:
-                    pt_norm = None
-            frame = _decode_png_b64(payload.get("frame_b64"))
-            try:
-                pip.update_preview(
-                    0,
-                    process_name=str(payload.get("process_name") or ""),
-                    action_status=str(payload.get("action_status") or ""),
-                    last_point_norm=pt_norm,
-                    frame=frame,
-                    idle_timeout_sec=payload.get("idle_timeout_sec"),
-                    work_rect=_parse_rect(payload.get("work_rect")),
-                )
-            finally:
-                if frame is not None:
-                    try:
-                        frame.close()
-                    except Exception:
-                        pass
-        elif cmd == "pip_hide":
-            if self.pip is not None:
-                self.pip.hide()
-        elif cmd == "pip_suspend":
-            if self.pip is not None:
-                self.pip.suspend_for_capture(force=bool(payload.get("force", False)))
-        elif cmd == "pip_resume":
-            if self.pip is not None:
-                self.pip.resume_after_capture()
-        elif cmd == "pip_close":
-            if self.pip is not None:
-                self.pip.close()
-
         return True
 
     def has_visible_overlays(self) -> bool:
         """返回当前是否仍有任一原生覆盖层处于逻辑可见状态。"""
-        for overlay in (self.hud, self.cursor, self.ann, self.pip):
+        for overlay in (self.hud, self.cursor, self.ann):
             if overlay is None:
                 continue
             is_vis = getattr(overlay, "is_visible", None)
@@ -363,7 +278,7 @@ class HelperRuntime:
     def check_idle_timeouts(self, now: float | None = None) -> None:
         """在主线程检查所有活跃覆盖层的空闲超时并安全触发自动隐藏。"""
         cur = time.monotonic() if now is None else float(now)
-        for overlay in (self.hud, self.cursor, self.ann, self.pip):
+        for overlay in (self.hud, self.cursor, self.ann):
             if overlay is None:
                 continue
             check_fn = getattr(overlay, "check_idle_timeout", None)
@@ -375,7 +290,7 @@ class HelperRuntime:
 
     def close_all(self) -> None:
         """关闭并清理全部已创建的覆盖层窗口资源。"""
-        for overlay in (self.hud, self.cursor, self.ann, self.pip):
+        for overlay in (self.hud, self.cursor, self.ann):
             if overlay is not None:
                 try:
                     overlay.close()
@@ -503,7 +418,7 @@ def _pump_cocoa_events(app: Any, appkit: Any, wait_sec: float = DEFAULT_ACTIVE_P
         until_date = appkit.NSDate.distantPast()
 
 
-_COALESCIBLE_CMDS = frozenset({"cursor_move", "pip_update"})
+_COALESCIBLE_CMDS = frozenset({"cursor_move"})
 
 
 def _coalesce_commands(
@@ -511,8 +426,7 @@ def _coalesce_commands(
 ) -> list[dict[str, Any] | None]:
     """合并批量队列中连续的同类高频指令，避免积压阻塞。
 
-    - 连续多条 ``cursor_move`` 仅保留最后一条；
-    - 连续多条 ``pip_update`` 仅保留最后一条（若新指令未携带 ``frame_b64`` 则继承上一条的有效帧）。
+    - 连续多条 ``cursor_move`` 仅保留最后一条。
     """
     coalesced: list[dict[str, Any] | None] = []
     for item in batch:
@@ -526,12 +440,7 @@ def _coalesce_commands(
             and cmd in _COALESCIBLE_CMDS
             and str(coalesced[-1].get("cmd") or "").strip() == cmd
         ):
-            if cmd == "pip_update" and not item.get("frame_b64") and coalesced[-1].get("frame_b64"):
-                merged = dict(item)
-                merged["frame_b64"] = coalesced[-1]["frame_b64"]
-                coalesced[-1] = merged
-            else:
-                coalesced[-1] = item
+            coalesced[-1] = item
             continue
         coalesced.append(item)
     return coalesced

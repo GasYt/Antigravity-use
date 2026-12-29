@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from agyuse import dpi as _dpi_mod
 from agyuse import policy as _policy_mod
@@ -34,6 +34,7 @@ from agyuse.observer import (
     _capture_pil_for_ocr,
 )
 from agyuse.ocr import is_native_ocr_available, recognize_image_ocr
+from agyuse.pointer_lease import LeaseState, PointerLease
 from agyuse.policy import (
     PolicyEngine,
     WindowInfo,
@@ -50,6 +51,10 @@ from agyuse.uia import (
     capture_uia_tree,
     find_matching_uia_node,
 )
+from agyuse.visual_guard import DriftCheckResult, PreClickDriftGuard, RepeatClickHint, RepeatClickTracker
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 if sys.platform == "win32":
     from agyuse import background_win32 as _bg_win32_mod
@@ -403,7 +408,6 @@ class ActionExecutor:
         cursor_overlay: AgentCursorOverlay | None = None,
         annotation_overlay: AnnotationOverlay | None = None,
         hot_cache: HotObservationCache | None = None,
-        pip_overlay: Any = None,
     ) -> None:
         self._store = store
         self._observer = observer
@@ -415,8 +419,11 @@ class ActionExecutor:
         self._hot_cache = (
             hot_cache if hot_cache is not None else getattr(observer, "_hot_cache", None)
         )
-        self._pip = pip_overlay if pip_overlay is not None else getattr(observer, "_pip_overlay", None)
         self._last_cursor_pos: tuple[int, int] | None = None
+        # v0.9.0：非独占指针借用、点击前防漂移与重复点击无反应统计器
+        self._pointer_lease = PointerLease()
+        self._drift_guard = PreClickDriftGuard()
+        self._repeat_clicks = RepeatClickTracker()
         # 写操作串行互斥锁，防止并发 execute_action / execute_batch 争抢鼠标与焦点
         self._exec_lock = threading.RLock()
         # O4：线程安全动作执行耗时与吞吐率遥测统计
@@ -425,6 +432,73 @@ class ActionExecutor:
         self._total_act_ms: float = 0.0
         self._last_act_ms: float = 0.0
         self._peak_actions_per_min: float = 0.0
+
+    @property
+    def pointer_lease(self) -> PointerLease:
+        """返回只读非独占指针借用状态机实例。"""
+        return self._pointer_lease
+
+    @property
+    def drift_guard(self) -> PreClickDriftGuard:
+        """返回只读点击前邻域像素防漂移守卫实例。"""
+        return self._drift_guard
+
+    @property
+    def repeat_clicks(self) -> RepeatClickTracker:
+        """返回只读重复点击无反应统计器实例。"""
+        return self._repeat_clicks
+
+    def check_pre_click_drift(
+        self,
+        snap: ObservationSnapshot,
+        px: int,
+        py: int,
+        current_image: Image.Image | None,
+    ) -> DriftCheckResult | None:
+        """在策略开启且具备参考帧与当前帧时，按局部像素坐标执行点击前邻域防漂移校验。"""
+        cfg = self._policy.config
+        if not bool(getattr(cfg, "pre_click_drift_guard", True)):
+            return None
+        before_image = getattr(snap, "reference_image", None)
+        if before_image is None or current_image is None:
+            return None
+
+        rect = getattr(snap, "capture_rect", None) or snap.target_rect
+        local_x = int(px) - int(rect.left)
+        local_y = int(py) - int(rect.top)
+        if (
+            rect.width > 0
+            and rect.height > 0
+            and before_image.width > 0
+            and before_image.height > 0
+            and (before_image.width != rect.width or before_image.height != rect.height)
+        ):
+            local_x = int(round(local_x * (before_image.width / float(rect.width))))
+            local_y = int(round(local_y * (before_image.height / float(rect.height))))
+
+        target_key = f"{snap.target}:{snap.target_hwnd}:{local_x // 8}:{local_y // 8}"
+        return self._drift_guard.check(
+            target_key=target_key,
+            before_image=before_image,
+            current_image=current_image,
+            cx=local_x,
+            cy=local_y,
+        )
+
+    def record_click_feedback(
+        self,
+        target_key: str,
+        px: int,
+        py: int,
+        visual_changed: bool,
+    ) -> RepeatClickHint:
+        """记录点击后的视觉反馈并返回重复点击无反应纠偏提示。"""
+        return self._repeat_clicks.record_click(
+            target_key=target_key,
+            cx=int(px),
+            cy=int(py),
+            visual_changed=bool(visual_changed),
+        )
 
     def _record_act_telemetry(self, elapsed_ms: float, action_count: int = 1) -> None:
         """记录单步或批处理动作执行耗时与折算吞吐率（actions/min）。"""
@@ -440,17 +514,35 @@ class ActionExecutor:
                 self._peak_actions_per_min = apm
 
     def get_telemetry(self) -> dict[str, Any]:
-        """返回动作执行耗时与峰值吞吐率遥测快照。"""
+        """返回动作执行耗时、峰值吞吐率与 SayHand 守护状态遥测快照。"""
         with self._telemetry_lock:
             cnt = self._act_count
             avg_ms = round(self._total_act_ms / cnt, 3) if cnt > 0 else 0.0
             last_ms = round(self._last_act_ms, 3)
             peak_apm = round(self._peak_actions_per_min, 1)
+
+        cfg = self._policy.config
+        frame_history_pages = 0
+        fh = getattr(self._observer, "frame_history", None)
+        if fh is not None and hasattr(fh, "stats"):
+            try:
+                frame_history_pages = int(fh.stats().get("pages", 0))
+            except Exception:
+                frame_history_pages = 0
+
         return {
             "act_count": cnt,
             "last_act_ms": last_ms,
             "avg_act_ms": avg_ms,
             "peak_actions_per_min": peak_apm,
+            "sayhand_guards": {
+                "pointer_lease_enabled": bool(getattr(cfg, "pointer_lease_enabled", True)),
+                "pointer_lease_active": self._pointer_lease.state != LeaseState.FREE,
+                "pointer_lease_state": self._pointer_lease.state.value,
+                "pre_click_drift_guard": bool(getattr(cfg, "pre_click_drift_guard", True)),
+                "frame_history_enabled": bool(getattr(cfg, "frame_history_enabled", True)),
+                "frame_history_pages": frame_history_pages,
+            },
         }
 
     def _resolve_speed_profile(self, req: ActionRequest | None = None) -> str:
@@ -674,14 +766,6 @@ class ActionExecutor:
                 self._annotation.release()
             elif hasattr(self._annotation, "clear"):
                 self._annotation.clear()
-        if self._pip is not None:
-            try:
-                if hasattr(self._pip, "release"):
-                    self._pip.release()
-                elif hasattr(self._pip, "hide"):
-                    self._pip.hide()
-            except Exception:
-                pass
         if self._hud is not None:
             if hasattr(self._hud, "release"):
                 self._hud.release()
@@ -698,45 +782,6 @@ class ActionExecutor:
             return
         for h in valid:
             self._hot_cache.invalidate(h)
-
-    def _update_pip_preview(
-        self,
-        bound_win: WindowInfo | None,
-        *,
-        action_status: str,
-        point_px: tuple[int, int] | None = None,
-    ) -> None:
-        """后台无焦点操控期间在右下角点亮 PiP 画中画实时预览。"""
-        if self._pip is None or bound_win is None:
-            return
-        if not bool(getattr(self._policy.config, "pip_preview", True)):
-            return
-        pt_norm: tuple[float, float] | None = None
-        if point_px is not None and bound_win.rect.width > 0 and bound_win.rect.height > 0:
-            nx = max(
-                0.0,
-                min(
-                    1000.0,
-                    round((point_px[0] - bound_win.rect.left) / float(bound_win.rect.width) * 1000.0, 1),
-                ),
-            )
-            ny = max(
-                0.0,
-                min(
-                    1000.0,
-                    round((point_px[1] - bound_win.rect.top) / float(bound_win.rect.height) * 1000.0, 1),
-                ),
-            )
-            pt_norm = (nx, ny)
-        try:
-            self._pip.update_preview(
-                bound_win.hwnd,
-                process_name=bound_win.process,
-                action_status=action_status,
-                last_point_norm=pt_norm,
-            )
-        except Exception:
-            pass
 
     def _settle_before_observe(
         self,
@@ -804,7 +849,6 @@ class ActionExecutor:
             hud=self._hud,
             cursor_overlay=self._cursor,
             annotation_overlay=self._annotation,
-            pip_overlay=self._pip,
         )
         if ocr_img is None:
             return []
@@ -1733,11 +1777,6 @@ class ActionExecutor:
                                 macos_ax = _resolve_macos_submod("macos_ax")
 
                                 if _call_macos_background_click_ax(macos_ax, bound_win.hwnd, node, px, py):
-                                    self._update_pip_preview(
-                                        bound_win,
-                                        action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
-                                        point_px=(px, py),
-                                    )
                                     res_ax: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_ax"}
                                     if matched_meta is not None:
                                         res_ax["matched_node"] = matched_meta
@@ -1745,11 +1784,6 @@ class ActionExecutor:
                             except ImportError:
                                 pass
                         elif background_click_uia is not None and background_click_uia(bound_win.hwnd, node):
-                            self._update_pip_preview(
-                                bound_win,
-                                action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
-                                point_px=(px, py),
-                            )
                             res_uia: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_uia"}
                             if matched_meta is not None:
                                 res_uia["matched_node"] = matched_meta
@@ -1766,11 +1800,6 @@ class ActionExecutor:
                             and background_click_postmessage is not None
                             and background_click_postmessage(bound_win.hwnd, px, py, button=btn)
                         ):
-                            self._update_pip_preview(
-                                bound_win,
-                                action_status=_CURSOR_ACTION_LABELS.get(act, "点击"),
-                                point_px=(px, py),
-                            )
                             res_msg: dict[str, Any] = {"ok": True, "action": act, "at": [px, py], "mode": "bg_msg"}
                             if matched_meta is not None:
                                 res_msg["matched_node"] = matched_meta
@@ -1794,11 +1823,6 @@ class ActionExecutor:
                             else:
                                 ok_scroll = bg_scroll_fn(bound_win.hwnd, px, py, dy, dx)
                             if ok_scroll:
-                                self._update_pip_preview(
-                                    bound_win,
-                                    action_status=scroll_label,
-                                    point_px=(px, py),
-                                )
                                 res_scroll_bg: dict[str, Any] = {
                                     "ok": True,
                                     "action": act,
@@ -2147,11 +2171,6 @@ class ActionExecutor:
                     else:
                         ok_bg, used_bg = False, "unsupported_platform"
                     if ok_bg:
-                        self._update_pip_preview(
-                            bound_win,
-                            action_status=type_label,
-                            point_px=click_pt,
-                        )
                         res_tbg: dict[str, Any] = {"ok": True, "action": "type", "method": used_bg, "mode": "bg"}
                         if matched_meta is not None:
                             res_tbg["matched_node"] = matched_meta
@@ -2349,7 +2368,6 @@ class ActionExecutor:
                     and background_key is not None
                     and background_key(bound_win.hwnd, nav_vk)
                 ):
-                    self._update_pip_preview(bound_win, action_status=nav_label)
                     return {"ok": True, "action": act, "mode": "bg_msg"}
                 if background_mode == "background":
                     raise RuntimeError(f"动作 {act} 不支持后台无焦点模式。")
@@ -2420,7 +2438,6 @@ class ActionExecutor:
                     except ValueError:
                         vk = 0
                     if vk and background_key(bound_win.hwnd, vk):
-                        self._update_pip_preview(bound_win, action_status=key_label)
                         return {"ok": True, "action": act, "keys": keys, "mode": "bg_msg"}
                 if background_mode == "background":
                     raise RuntimeError(f"按键 {keys} 不支持后台无焦点模式。")
@@ -2483,85 +2500,86 @@ class ActionExecutor:
             if err or snap is None:
                 return {"ok": False, "error": err}, None
 
-            self._failsafe.clear_human_yield()
-            self._failsafe.clear_soft_interrupt()
-            t0 = time.perf_counter()
-            try:
-                res = self._execute_single_step(
-                    req,
-                    snap,
-                    tool_name="computer_act",
-                    background_mode=background_mode,
-                    safety_acknowledgement=safety_acknowledgement,
-                )
-            except _HumanYieldInterrupt as exc:
-                self._hide_cursor_only()
-                self._show_or_update_hud(
-                    "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
-                )
-                return {
-                    "ok": False,
-                    "action": req.action,
-                    "status": "yielded_to_user",
-                    "yielded": True,
-                    "completed_steps": 0,
-                    "message": str(exc),
-                }, None
-            except _SoftInterrupt as exc:
-                self._hide_cursor_only()
-                self._show_or_update_hud(
-                    "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
-                )
-                return {
-                    "ok": False,
-                    "action": req.action,
-                    "status": "soft_interrupted",
-                    "completed_steps": 0,
-                    "message": str(exc),
-                }, None
-            except AssertionFailedError as exc:
-                self._release_hud()
-                self._record_act_telemetry((time.perf_counter() - t0) * 1000.0, action_count=1)
-                return {
-                    "ok": False,
-                    "action": req.action,
-                    "error": "assertion_failed",
-                    "message": str(exc),
-                }, None
-            except SelectorNotFoundError as exc:
-                self._release_hud()
-                return {
-                    "ok": False,
-                    "action": req.action,
-                    "error": "selector_not_found",
-                    "message": str(exc),
-                    "selector": exc.selector,
-                }, None
-            except SafetyDecisionError as exc:
-                if exc.safety_decision == "require_confirmation":
-                    self._handle_require_confirmation_visual(exc, snap)
-                else:
+            with self._failsafe.execution_session(grace_sec=2.5):
+                self._failsafe.clear_human_yield()
+                self._failsafe.clear_soft_interrupt()
+                t0 = time.perf_counter()
+                try:
+                    res = self._execute_single_step(
+                        req,
+                        snap,
+                        tool_name="computer_act",
+                        background_mode=background_mode,
+                        safety_acknowledgement=safety_acknowledgement,
+                    )
+                except _HumanYieldInterrupt as exc:
+                    self._hide_cursor_only()
+                    self._show_or_update_hud(
+                        "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
+                    )
+                    return {
+                        "ok": False,
+                        "action": req.action,
+                        "status": "yielded_to_user",
+                        "yielded": True,
+                        "completed_steps": 0,
+                        "message": str(exc),
+                    }, None
+                except _SoftInterrupt as exc:
+                    self._hide_cursor_only()
+                    self._show_or_update_hud(
+                        "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
+                    )
+                    return {
+                        "ok": False,
+                        "action": req.action,
+                        "status": "soft_interrupted",
+                        "completed_steps": 0,
+                        "message": str(exc),
+                    }, None
+                except AssertionFailedError as exc:
                     self._release_hud()
-                return {
-                    "ok": False,
-                    "action": req.action,
-                    "error": str(exc),
-                    "safety_decision": exc.safety_decision,
-                    "tier": exc.tier,
-                }, None
-            except Exception as exc:
-                self._release_hud()
-                if self._failsafe.is_tripped():
+                    self._record_act_telemetry((time.perf_counter() - t0) * 1000.0, action_count=1)
+                    return {
+                        "ok": False,
+                        "action": req.action,
+                        "error": "assertion_failed",
+                        "message": str(exc),
+                    }, None
+                except SelectorNotFoundError as exc:
+                    self._release_hud()
+                    return {
+                        "ok": False,
+                        "action": req.action,
+                        "error": "selector_not_found",
+                        "message": str(exc),
+                        "selector": exc.selector,
+                    }, None
+                except SafetyDecisionError as exc:
+                    if exc.safety_decision == "require_confirmation":
+                        self._handle_require_confirmation_visual(exc, snap)
+                    else:
+                        self._release_hud()
                     return {
                         "ok": False,
                         "action": req.action,
                         "error": str(exc),
-                        "safety_decision": "blocked",
-                        "tier": "failsafe",
+                        "safety_decision": exc.safety_decision,
+                        "tier": exc.tier,
                     }, None
-                return {"ok": False, "action": req.action, "error": str(exc)}, None
-            finally:
-                self._failsafe.clear_agent_cursor()
+                except Exception as exc:
+                    self._release_hud()
+                    if self._failsafe.is_tripped():
+                        return {
+                            "ok": False,
+                            "action": req.action,
+                            "error": str(exc),
+                            "safety_decision": "blocked",
+                            "tier": "failsafe",
+                        }, None
+                    return {"ok": False, "action": req.action, "error": str(exc)}, None
+                finally:
+                    self._failsafe.clear_agent_cursor()
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_act_telemetry(elapsed_ms, action_count=1)
@@ -2653,183 +2671,186 @@ class ActionExecutor:
             last_speed_profile: str | None = None
             n_steps = len(steps)
 
-            try:
-                for idx, step in enumerate(steps):
-                    try:
-                        # 每步执行前强制复检 Failsafe、柔性让权、单击软中断与前台系统安全边界
-                        if self._failsafe.is_tripped():
-                            raise SafetyDecisionError(
-                                f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
-                                safety_decision="blocked",
-                                tier="failsafe",
-                            )
-                        if self._failsafe.check_human_yield():
-                            raise _HumanYieldInterrupt(self._human_yield_message())
-                        if self._failsafe.is_soft_interrupted():
-                            self._failsafe.consume_soft_interrupt()
-                            raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
-
-                        fg_check = get_foreground_window_info()
-                        if fg_check is not None:
-                            fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
-                            if fg_tier == "hard_block":
-                                raise SafetyDecisionError(
-                                    f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
-                                    safety_decision="blocked",
-                                    tier="hard_block",
-                                )
-
-                        last_speed_profile = self._resolve_speed_profile(step)
-                        step_res = self._execute_single_step(
-                            step,
-                            snap,
-                            tool_name="computer_batch",
-                            background_mode=background_mode,
-                            safety_acknowledgement=safety_acknowledgement,
-                        )
-                        completed += 1
-                        if (
-                            str(step_res.get("action", step.action)).strip().lower()
-                            not in _VISUAL_ONLY_STEP_ACTIONS
-                        ):
-                            had_write = True
-                        if "matched_node" in step_res:
-                            matched_nodes_by_step.append(
-                                {"i": idx, "action": step.action, "matched_node": step_res["matched_node"]}
-                            )
-                        if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
-                            new_win = get_window_info(int(step_res["hwnd"]))
-                            if new_win is not None:
-                                t_lower = (snap.target or "").strip().lower()
-                                is_win_scoped = t_lower.startswith(("hwnd:", "process:"))
-                                use_new_rect = (
-                                    t_lower in {"active_window", "foreground"}
-                                    or is_win_scoped
-                                ) and new_win.rect.width > 0 and new_win.rect.height > 0
-                                snap = replace(
-                                    snap,
-                                    target=f"hwnd:{new_win.hwnd}" if is_win_scoped else snap.target,
-                                    target_rect=new_win.rect if use_new_rect else snap.target_rect,
-                                    foreground_hwnd=new_win.hwnd,
-                                    foreground_process=new_win.process,
-                                    foreground_title=new_win.title,
-                                    target_hwnd=new_win.hwnd,
-                                    target_pid=new_win.pid,
-                                    target_process=new_win.process,
-                                    target_title=new_win.title,
-                                    nodes=(
-                                        {}
-                                        if (was_expired_or_missing or new_win.hwnd != snap.target_hwnd)
-                                        else snap.nodes
-                                    ),
-                                )
-                        if idx + 1 < n_steps:
-                            inter_sec = self._resolve_inter_step_sec(step)
-                            slice_val = min(0.025, max(0.002, inter_sec))
-                            state = self._failsafe.sleep_with_interrupts(
-                                inter_sec, slice_sec=slice_val
-                            )
-                            if state == "tripped":
+            with self._failsafe.execution_session(grace_sec=2.5):
+                try:
+                    for idx, step in enumerate(steps):
+                        try:
+                            # 每步执行前强制复检 Failsafe、柔性让权、单击软中断与前台系统安全边界
+                            if self._failsafe.is_tripped():
                                 raise SafetyDecisionError(
                                     f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
                                     safety_decision="blocked",
                                     tier="failsafe",
                                 )
-                            if state == "yielded":
+                            if self._failsafe.check_human_yield():
                                 raise _HumanYieldInterrupt(self._human_yield_message())
-                            if state == "soft_interrupted":
+                            if self._failsafe.is_soft_interrupted():
                                 self._failsafe.consume_soft_interrupt()
                                 raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
-                    except _HumanYieldInterrupt as exc:
-                        self._hide_cursor_only()
-                        self._show_or_update_hud(
-                            "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
-                        )
-                        yield_result = {
-                            "ok": False,
-                            "status": "yielded_to_user",
-                            "yielded": True,
-                            "done": completed,
-                            "completed_steps": completed,
-                            "total": n_steps,
-                            "halted_at_index": idx,
-                            "ms": int(round((time.perf_counter() - t0) * 1000)),
-                            "message": str(exc),
-                        }
-                        break
-                    except _SoftInterrupt as exc:
-                        self._hide_cursor_only()
-                        self._show_or_update_hud(
-                            "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
-                        )
-                        soft_interrupt_result = {
-                            "ok": False,
-                            "status": "soft_interrupted",
-                            "done": completed,
-                            "completed_steps": completed,
-                            "total": n_steps,
-                            "halted_at_index": idx,
-                            "ms": int(round((time.perf_counter() - t0) * 1000)),
-                            "message": str(exc),
-                        }
-                        break
-                    except AssertionFailedError as exc:
-                        self._release_hud()
-                        if step.action.strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS:
-                            had_write = True
-                        assertion_error_msg = str(exc)
-                        failed_step = {
-                            "i": idx,
-                            "action": step.action,
-                            "error": "assertion_failed",
-                            "message": str(exc),
-                        }
-                        break
-                    except SelectorNotFoundError as exc:
-                        self._release_hud()
-                        selector_error_msg = str(exc)
-                        failed_step = {
-                            "i": idx,
-                            "action": step.action,
-                            "error": "selector_not_found",
-                            "message": str(exc),
-                            "selector": exc.selector,
-                        }
-                        break
-                    except SafetyDecisionError as exc:
-                        if exc.safety_decision == "require_confirmation":
-                            self._handle_require_confirmation_visual(exc, snap)
-                        else:
+
+                            fg_check = get_foreground_window_info()
+                            if fg_check is not None:
+                                fg_tier = self._policy.classify_process(fg_check.process, fg_check.is_elevated)
+                                if fg_tier == "hard_block":
+                                    raise SafetyDecisionError(
+                                        f"检测到前台窗口切换至系统安全边界 {fg_check.process}（UAC/锁屏），批处理已立即中止。",
+                                        safety_decision="blocked",
+                                        tier="hard_block",
+                                    )
+
+                            last_speed_profile = self._resolve_speed_profile(step)
+                            step_res = self._execute_single_step(
+                                step,
+                                snap,
+                                tool_name="computer_batch",
+                                background_mode=background_mode,
+                                safety_acknowledgement=safety_acknowledgement,
+                            )
+                            completed += 1
+                            if (
+                                str(step_res.get("action", step.action)).strip().lower()
+                                not in _VISUAL_ONLY_STEP_ACTIONS
+                            ):
+                                had_write = True
+                            if "matched_node" in step_res:
+                                matched_nodes_by_step.append(
+                                    {"i": idx, "action": step.action, "matched_node": step_res["matched_node"]}
+                                )
+                            if step_res.get("action") == "focus_window" and step_res.get("hwnd"):
+                                new_win = get_window_info(int(step_res["hwnd"]))
+                                if new_win is not None:
+                                    if new_win.hwnd != snap.target_hwnd:
+                                        self._failsafe.clear_agent_cursor()
+                                    t_lower = (snap.target or "").strip().lower()
+                                    is_win_scoped = t_lower.startswith(("hwnd:", "process:"))
+                                    use_new_rect = (
+                                        t_lower in {"active_window", "foreground"}
+                                        or is_win_scoped
+                                    ) and new_win.rect.width > 0 and new_win.rect.height > 0
+                                    snap = replace(
+                                        snap,
+                                        target=f"hwnd:{new_win.hwnd}" if is_win_scoped else snap.target,
+                                        target_rect=new_win.rect if use_new_rect else snap.target_rect,
+                                        foreground_hwnd=new_win.hwnd,
+                                        foreground_process=new_win.process,
+                                        foreground_title=new_win.title,
+                                        target_hwnd=new_win.hwnd,
+                                        target_pid=new_win.pid,
+                                        target_process=new_win.process,
+                                        target_title=new_win.title,
+                                        nodes=(
+                                            {}
+                                            if (was_expired_or_missing or new_win.hwnd != snap.target_hwnd)
+                                            else snap.nodes
+                                        ),
+                                    )
+                            if idx + 1 < n_steps:
+                                inter_sec = self._resolve_inter_step_sec(step)
+                                slice_val = min(0.025, max(0.002, inter_sec))
+                                state = self._failsafe.sleep_with_interrupts(
+                                    inter_sec, slice_sec=slice_val
+                                )
+                                if state == "tripped":
+                                    raise SafetyDecisionError(
+                                        f"Failsafe 急停已激活: {self._failsafe.status()['reason']}",
+                                        safety_decision="blocked",
+                                        tier="failsafe",
+                                    )
+                                if state == "yielded":
+                                    raise _HumanYieldInterrupt(self._human_yield_message())
+                                if state == "soft_interrupted":
+                                    self._failsafe.consume_soft_interrupt()
+                                    raise _SoftInterrupt("已暂停当前操作 · 双击 Esc 全局锁定")
+                        except _HumanYieldInterrupt as exc:
+                            self._hide_cursor_only()
+                            self._show_or_update_hud(
+                                "检测到手动接管 · 已自动让出鼠标", target_hwnd=snap.target_hwnd or None
+                            )
+                            yield_result = {
+                                "ok": False,
+                                "status": "yielded_to_user",
+                                "yielded": True,
+                                "done": completed,
+                                "completed_steps": completed,
+                                "total": n_steps,
+                                "halted_at_index": idx,
+                                "ms": int(round((time.perf_counter() - t0) * 1000)),
+                                "message": str(exc),
+                            }
+                            break
+                        except _SoftInterrupt as exc:
+                            self._hide_cursor_only()
+                            self._show_or_update_hud(
+                                "已暂停当前操作 · 双击 Esc 全局锁定", target_hwnd=snap.target_hwnd or None
+                            )
+                            soft_interrupt_result = {
+                                "ok": False,
+                                "status": "soft_interrupted",
+                                "done": completed,
+                                "completed_steps": completed,
+                                "total": n_steps,
+                                "halted_at_index": idx,
+                                "ms": int(round((time.perf_counter() - t0) * 1000)),
+                                "message": str(exc),
+                            }
+                            break
+                        except AssertionFailedError as exc:
                             self._release_hud()
-                        safety_decision = exc.safety_decision
-                        failed_step = {
-                            "i": idx,
-                            "action": step.action,
-                            "error": str(exc),
-                            "safety_decision": exc.safety_decision,
-                            "tier": exc.tier,
-                        }
-                        break
-                    except Exception as exc:
-                        self._release_hud()
-                        if self._failsafe.is_tripped():
-                            safety_decision = "blocked"
+                            if step.action.strip().lower() not in _VISUAL_ONLY_STEP_ACTIONS:
+                                had_write = True
+                            assertion_error_msg = str(exc)
+                            failed_step = {
+                                "i": idx,
+                                "action": step.action,
+                                "error": "assertion_failed",
+                                "message": str(exc),
+                            }
+                            break
+                        except SelectorNotFoundError as exc:
+                            self._release_hud()
+                            selector_error_msg = str(exc)
+                            failed_step = {
+                                "i": idx,
+                                "action": step.action,
+                                "error": "selector_not_found",
+                                "message": str(exc),
+                                "selector": exc.selector,
+                            }
+                            break
+                        except SafetyDecisionError as exc:
+                            if exc.safety_decision == "require_confirmation":
+                                self._handle_require_confirmation_visual(exc, snap)
+                            else:
+                                self._release_hud()
+                            safety_decision = exc.safety_decision
                             failed_step = {
                                 "i": idx,
                                 "action": step.action,
                                 "error": str(exc),
-                                "safety_decision": "blocked",
-                                "tier": "failsafe",
+                                "safety_decision": exc.safety_decision,
+                                "tier": exc.tier,
                             }
-                        else:
-                            failed_step = {
-                                "i": idx,
-                                "action": step.action,
-                                "error": str(exc),
-                            }
-                        break
-            finally:
-                self._failsafe.clear_agent_cursor()
+                            break
+                        except Exception as exc:
+                            self._release_hud()
+                            if self._failsafe.is_tripped():
+                                safety_decision = "blocked"
+                                failed_step = {
+                                    "i": idx,
+                                    "action": step.action,
+                                    "error": str(exc),
+                                    "safety_decision": "blocked",
+                                    "tier": "failsafe",
+                                }
+                            else:
+                                failed_step = {
+                                    "i": idx,
+                                    "action": step.action,
+                                    "error": str(exc),
+                                }
+                            break
+                finally:
+                    self._failsafe.clear_agent_cursor()
 
             if yield_result is not None:
                 if matched_nodes_by_step:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import os
@@ -17,7 +16,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from agyuse import macos_ax, macos_hud_helper, macos_overlay, macos_quartz, overlay_hud, pip_overlay
+from agyuse import macos_ax, macos_hud_helper, macos_overlay, macos_quartz, overlay_hud
 from agyuse.dpi import Rect
 from agyuse.macos_hud_helper import HelperRuntime, _coalesce_commands, run_helper
 from agyuse.macos_overlay import (
@@ -31,7 +30,6 @@ from agyuse.macos_overlay import (
     move_agent_cursor_immediate_macos,
     show_agent_cursor_macos,
 )
-from agyuse.pip_overlay import MacOSPiPOverlay
 from agyuse.uia import UiaNode
 
 pytestmark = pytest.mark.unit
@@ -662,50 +660,6 @@ def test_secondary_monitor_y_flip_and_cursor_quadrant_and_helpers(
     close_agent_cursor_macos()
 
 
-def test_macos_pip_captures_hwnd_and_downscales_for_helper_ipc(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """MacOSPiPOverlay 在 frame=None 且 hwnd>0 时应抓屏并缩放超大画面后发送 Helper IPC。"""
-    cap_calls: list[int] = []
-
-    def _fake_capture(hwnd: int) -> Image.Image:
-        cap_calls.append(hwnd)
-        return Image.new("RGB", (2560, 1600), (20, 160, 240))
-
-    monkeypatch.setattr(macos_quartz, "capture_window_quartz", _fake_capture)
-
-    sent_payloads: list[dict[str, Any]] = []
-    spy_client = SimpleNamespace(
-        send=lambda payload: sent_payloads.append(payload) or True,
-        send_if_running=lambda payload: sent_payloads.append(payload) or True,
-    )
-    fake_appkit = types.ModuleType("AppKit")
-    fake_appkit.__file__ = "/real/AppKit.py"
-    fake_appkit.NSWindowSharingNone = 0
-    fake_quartz = types.ModuleType("Quartz")
-    fake_quartz.__file__ = "/real/Quartz.py"
-    fake_backend = _MacOSBackend(appkit=fake_appkit, quartz=fake_quartz, apphelper=None)
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.delenv("AGYUSE_MACOS_HUD_HELPER", raising=False)
-    monkeypatch.setenv("AGYUSE_ALLOW_HELPER_IN_PYTEST", "1")
-    monkeypatch.setattr(macos_overlay, "_ORIGINAL_GET_MACOS_BACKEND", lambda: fake_backend)
-    monkeypatch.setattr(macos_overlay, "_get_macos_backend", macos_overlay._ORIGINAL_GET_MACOS_BACKEND)
-    monkeypatch.setattr(macos_overlay, "_get_hud_helper_client", lambda: spy_client)
-
-    pip = MacOSPiPOverlay(idle_timeout_sec=0.0, card_width=312, card_height=204)
-    pip.update_preview(1001, process_name="Safari", action_status="观察中")
-
-    assert cap_calls == [1001]
-    assert len(sent_payloads) == 1
-    payload = sent_payloads[0]
-    assert payload["cmd"] == "pip_update"
-    raw = base64.b64decode(payload["frame_b64"])
-    with Image.open(io.BytesIO(raw)) as dec:
-        # 2560x1600 等比缩小到 max(312*2, 640) = 640x400
-        assert dec.size == (640, 400)
-
-
 def test_helper_frame_coalescing_and_main_thread_idle_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -715,37 +669,22 @@ def test_helper_frame_coalescing_and_main_thread_idle_timeout(
         {"cmd": "cursor_move", "x": 10, "y": 10},
         {"cmd": "cursor_move", "x": 20, "y": 20},
         {"cmd": "cursor_move", "x": 30, "y": 30},
-        {"cmd": "pip_update", "process_name": "A", "frame_b64": "OLD_FRAME"},
-        {"cmd": "pip_update", "process_name": "A", "frame_b64": "NEW_FRAME"},
-        {"cmd": "pip_update", "process_name": "A", "action_status": "step2", "frame_b64": None},
         {"cmd": "hud_show", "status_text": "hi"},
         {"cmd": "cursor_move", "x": 40, "y": 40},
     ]
     coalesced = _coalesce_commands(batch)
     assert [c["cmd"] for c in coalesced if c is not None] == [
         "cursor_move",
-        "pip_update",
         "hud_show",
         "cursor_move",
     ]
     assert coalesced[0]["x"] == 30
-    assert coalesced[1]["action_status"] == "step2"
-    assert coalesced[1]["frame_b64"] == "NEW_FRAME"
-    assert coalesced[3]["x"] == 40
+    assert coalesced[2]["x"] == 40
 
-    # 2. run_helper 端到端验证：不解码被合并的旧 pip 帧，并在主线程完成 _in_helper 自动隐藏
-    decoded_frames: list[str] = []
-    monkeypatch.setattr(
-        macos_hud_helper,
-        "_decode_png_b64",
-        lambda b64: decoded_frames.append(str(b64)) or Image.new("RGBA", (16, 16), (0, 255, 0, 255)),
-    )
-
+    # 2. run_helper 端到端验证：在主线程完成 _in_helper 自动隐藏
     lines = [
         json.dumps({"cmd": "cursor_move", "x": 1, "y": 1, "idle_sec": 0.08}) + "\n",
         json.dumps({"cmd": "cursor_move", "x": 2, "y": 2, "idle_sec": 0.08}) + "\n",
-        json.dumps({"cmd": "pip_update", "process_name": "App", "frame_b64": "FRAME_1"}) + "\n",
-        json.dumps({"cmd": "pip_update", "process_name": "App", "frame_b64": "FRAME_2"}) + "\n",
     ]
 
     class _Stream:
@@ -765,7 +704,6 @@ def test_helper_frame_coalescing_and_main_thread_idle_timeout(
     # 禁止 _in_helper 模式创建后台 Timer
     timer_calls: list[Any] = []
     monkeypatch.setattr(macos_overlay.threading, "Timer", lambda *a, **kw: timer_calls.append(a))
-    monkeypatch.setattr(pip_overlay.threading, "Timer", lambda *a, **kw: timer_calls.append(a))
     monkeypatch.setattr(macos_overlay, "_get_macos_backend", lambda: None)
 
     fake_appkit = SimpleNamespace(
@@ -801,12 +739,6 @@ def test_helper_frame_coalescing_and_main_thread_idle_timeout(
     assert ann_in_helper.check_idle_timeout(now=time.monotonic() + 1.0) is True
     assert ann_in_helper.is_visible() is False
 
-    pip_in_helper = MacOSPiPOverlay(idle_timeout_sec=0.05, _in_helper=True)
-    pip_in_helper.update_preview(0, process_name="Notes")
-    assert pip_in_helper.is_visible() is True
-    assert pip_in_helper.check_idle_timeout(now=time.monotonic() + 1.0) is True
-    assert pip_in_helper.is_visible() is False
-
     exit_code = run_helper(
         stdin_stream=_Stream(),
         appkit=fake_appkit,
@@ -817,6 +749,3 @@ def test_helper_frame_coalescing_and_main_thread_idle_timeout(
     assert timer_calls == []
     assert rt.cursor is not None
     assert rt.cursor.is_visible() is False
-    # run_helper 批量队列中 FRAME_1 若与 FRAME_2 同批到达则仅解码 FRAME_2；最多只包含最后帧
-    assert "FRAME_2" in decoded_frames
-    assert len(decoded_frames) <= 2

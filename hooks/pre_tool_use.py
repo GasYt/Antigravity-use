@@ -270,26 +270,16 @@ def _normalize_hotkey(keys: list[str] | str) -> str:
     return "+".join(seen)
 
 
-def _get_foreground_window() -> tuple[str, str]:
-    """获取当前前台窗口 (进程名小写, 窗口标题)，失败时返回空字符串。"""
-    if sys.platform == "darwin":
-        try:
-            from agyuse import macos_quartz
-
-            fg = macos_quartz.get_foreground_window_info_macos()
-            if fg is not None:
-                return _normalize_process_name(fg.process), fg.title or ""
-        except Exception:
-            pass
-        return "", ""
-    if sys.platform != "win32":
+def _get_win32_window_info_by_hwnd(hwnd: int, user32: object = None, kernel32: object = None) -> tuple[str, str]:
+    """根据 Win32 HWND 查询 (归一化进程名, 窗口标题)，失败返回空字符串。"""
+    if sys.platform != "win32" or not hwnd:
         return "", ""
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if user32 is None:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if kernel32 is None:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-        user32.GetForegroundWindow.argtypes = []
-        user32.GetForegroundWindow.restype = wintypes.HWND
         user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -311,10 +301,6 @@ def _get_foreground_window() -> tuple[str, str]:
         kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
-
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return "", ""
 
         title = ""
         tlen = user32.GetWindowTextLengthW(hwnd)
@@ -338,6 +324,56 @@ def _get_foreground_window() -> tuple[str, str]:
         finally:
             kernel32.CloseHandle(hproc)
         return "", title
+    except Exception:
+        pass
+    return "", ""
+
+
+def _get_window_at_point(px: int, py: int) -> tuple[str, str]:
+    """在 Windows 上通过 WindowFromPoint + GetAncestor(GA_ROOT) 解析坐标命中的真实窗口。"""
+    if sys.platform != "win32":
+        return "", ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(px), int(py)))
+        if not hwnd:
+            return "", ""
+        GA_ROOT = 2
+        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+        return _get_win32_window_info_by_hwnd(int(root_hwnd), user32=user32, kernel32=kernel32)
+    except Exception:
+        return "", ""
+
+
+def _get_foreground_window() -> tuple[str, str]:
+    """获取当前前台窗口 (进程名小写, 窗口标题)，失败时返回空字符串。"""
+    if sys.platform == "darwin":
+        try:
+            from agyuse import macos_quartz
+
+            fg = macos_quartz.get_foreground_window_info_macos()
+            if fg is not None:
+                return _normalize_process_name(fg.process), fg.title or ""
+        except Exception:
+            pass
+        return "", ""
+    if sys.platform != "win32":
+        return "", ""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "", ""
+        return _get_win32_window_info_by_hwnd(int(hwnd), user32=user32, kernel32=kernel32)
     except Exception:
         pass
     return "", ""
@@ -457,6 +493,116 @@ def _is_common_modal_dialog_title(title: str) -> bool:
 
 
 _VISUAL_ONLY_ACTIONS = frozenset({"annotate", "clear_annotations"})
+
+_SCREEN_POINTER_ACTIONS = frozenset(
+    {
+        "click",
+        "double_click",
+        "right_click",
+        "middle_click",
+        "move",
+        "drag",
+        "swipe",
+        "long_press",
+        "long_press_at",
+        "scroll",
+        "type_text_at",
+    }
+)
+
+
+def _is_screen_level_target(target: str) -> bool:
+    """判断观测目标是否为屏幕级目标（screen / virtual_screen / monitor:*）。"""
+    t = (target or "").strip().lower()
+    return t in ("screen", "virtual_screen") or t.startswith("monitor:")
+
+
+def _parse_target_rect(raw_rect: object) -> list[int] | None:
+    """校验并解析 4 元素物理矩形 [left, top, right, bottom]。"""
+    if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+        return None
+    parsed: list[int] = []
+    for v in raw_rect:
+        if isinstance(v, bool):
+            return None
+        try:
+            parsed.append(int(round(float(v))))
+        except (TypeError, ValueError):
+            return None
+    if parsed[2] <= parsed[0] or parsed[3] <= parsed[1]:
+        return None
+    return parsed
+
+
+def _norm_to_physical_rect(nx: float, ny: float, target_rect: list[int]) -> tuple[int, int]:
+    """将 [0, 1000] 归一化坐标映射并夹紧到目标矩形物理像素坐标（与 dpi.norm_to_physical 一致）。"""
+    left, top, right, bottom = target_rect
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        return left, top
+    cnx = max(0.0, min(1000.0, float(nx)))
+    cny = max(0.0, min(1000.0, float(ny)))
+    px = round(left + (cnx / 1000.0) * (width - 1))
+    py = round(top + (cny / 1000.0) * (height - 1))
+    px = max(left, min(right - 1, int(px)))
+    py = max(top, min(bottom - 1, int(py)))
+    return px, py
+
+
+def _to_float_coord(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_screen_pointer_points(
+    tool_name: str, args: dict, raw_rect: object
+) -> list[tuple[int, int]] | None:
+    """若调用全部为带坐标指针动作，返回转换后的物理坐标列表；否则返回 None。"""
+    rect = _parse_target_rect(raw_rect)
+    if rect is None:
+        return None
+    if tool_name == "computer_act":
+        steps = [args]
+    elif tool_name == "computer_batch":
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return None
+        if not all(isinstance(s, dict) for s in raw_steps):
+            return None
+        steps = raw_steps
+    else:
+        return None
+
+    default_cs = str(args.get("coord_space") or "norm_1000").strip().lower()
+    points: list[tuple[int, int]] = []
+    for step in steps:
+        act = str(step.get("action") or "").strip().lower()
+        if act not in _SCREEN_POINTER_ACTIONS:
+            return None
+        fx = _to_float_coord(step.get("x"))
+        fy = _to_float_coord(step.get("y"))
+        if fx is None or fy is None:
+            return None
+        cs = str(step.get("coord_space") or default_cs).strip().lower()
+        if cs == "physical":
+            points.append((int(round(fx)), int(round(fy))))
+        else:
+            points.append(_norm_to_physical_rect(fx, fy, rect))
+
+        if act in ("drag", "swipe"):
+            ex = _to_float_coord(step.get("end_x") if step.get("end_x") is not None else step.get("to_x"))
+            ey = _to_float_coord(step.get("end_y") if step.get("end_y") is not None else step.get("to_y"))
+            if ex is not None and ey is not None:
+                if cs == "physical":
+                    points.append((int(round(ex)), int(round(ey))))
+                else:
+                    points.append(_norm_to_physical_rect(ex, ey, rect))
+    return points or None
 
 
 def _is_visual_only_annotation(tool_name: str, args: dict) -> bool:
@@ -685,8 +831,47 @@ def evaluate(
     bg_mode = str(args.get("background_mode") or "auto").strip().lower()
     focus_steps = _collect_focus_steps(tool_name, args)
 
-    if proc in host_procs and protect_host:
-        if bg_mode in ("auto", "background") and not _targets_host_focus(tool_name, args, host_procs):
+    obs_id = str(args.get("observation_id") or "").strip()
+    obs_entry = _load_recent_observation(obs_id) if obs_id else None
+    obs_target = str(obs_entry.get("target") or "") if obs_entry is not None else ""
+    is_screen_obs = obs_entry is not None and _is_screen_level_target(obs_target)
+
+    screen_coord_allowlist_bypass = False
+    screen_hit_windows: list[tuple[str, str]] = []
+    if is_screen_obs and obs_entry is not None:
+        points = _collect_screen_pointer_points(tool_name, args, obs_entry.get("target_rect"))
+        if points is not None:
+            all_resolved = True
+            all_in_allowlist = True
+            for px, py in points:
+                hit_proc, hit_title = _get_window_at_point(px, py)
+                hit_proc_norm = _normalize_process_name(hit_proc)
+                if not hit_proc_norm:
+                    all_resolved = False
+                    all_in_allowlist = False
+                    break
+                screen_hit_windows.append((hit_proc_norm, hit_title))
+                if hit_proc_norm in HARD_BLOCK_PROCESSES:
+                    return {
+                        "decision": "deny",
+                        "reason": f"坐标 ({px}, {py}) 命中系统安全边界进程 {hit_proc_norm}，禁止自动化操控。",
+                    }
+                if hit_proc_norm in host_procs and protect_host:
+                    return {
+                        "decision": "deny",
+                        "reason": f"宿主保护已启用（protect_host_app=true），坐标 ({px}, {py}) 命中宿主进程 {hit_proc_norm}。",
+                    }
+                if hit_proc_norm not in allowlist:
+                    all_in_allowlist = False
+            if all_resolved and all_in_allowlist and screen_hit_windows:
+                screen_coord_allowlist_bypass = True
+
+    if proc in host_procs and protect_host and not screen_coord_allowlist_bypass:
+        if (
+            bg_mode in ("auto", "background")
+            and not _targets_host_focus(tool_name, args, host_procs)
+            and not (is_screen_obs and not focus_steps)
+        ):
             # 前台停留在宿主应用（如 Antigravity 聊天窗），但请求为后台/自动模式：
             # 结合 recent_observations.json 及进程内 PolicyEngine 对实际绑定目标窗口执行宿主保护与白名单校验。
             pass
@@ -721,15 +906,21 @@ def evaluate(
     pin_data = _load_scope_pin()
     if bool(pin_data.get("pinned", False)) and bg_mode == "foreground":
         pin_proc = _normalize_process_name(str(pin_data.get("target_process") or ""))
-        if pin_proc and proc and proc != pin_proc:
+        if screen_coord_allowlist_bypass:
+            if pin_proc:
+                for hit_proc_norm, _ in screen_hit_windows:
+                    if hit_proc_norm != pin_proc:
+                        return {
+                            "decision": "deny",
+                            "reason": f"@App 靶向围栏已锁定应用 {pin_proc}，前台模式拒绝跨应用操作 {hit_proc_norm}。",
+                        }
+        elif pin_proc and proc and proc != pin_proc:
             return {
                 "decision": "deny",
                 "reason": f"@App 靶向围栏已锁定应用 {pin_proc}，前台模式拒绝跨应用操作 {proc}。",
             }
 
     # 结合 recent_observations.json 校验 observation_id 绑定的目标窗口硬边界
-    obs_id = str(args.get("observation_id") or "").strip()
-    obs_entry = _load_recent_observation(obs_id) if obs_id else None
     bound_proc = ""
     bound_title = ""
     if obs_entry is not None:
@@ -893,26 +1084,38 @@ def evaluate(
                 "reason": f"观测绑定窗口 {bound_proc} 未在 AGYUse 白名单中，请确认是否继续。",
             }
 
-    if title and title_keywords:
-        for kw in title_keywords:
-            if kw in title:
+    if screen_coord_allowlist_bypass:
+        if title_keywords:
+            for _, hit_title in screen_hit_windows:
+                ht_lower = (hit_title or "").lower()
+                if ht_lower:
+                    for kw in title_keywords:
+                        if kw in ht_lower:
+                            return {
+                                "decision": "ask",
+                                "reason": f"坐标命中窗口标题命中敏感关键词 [{kw}]，请人工确认操作。",
+                            }
+    else:
+        if title and title_keywords:
+            for kw in title_keywords:
+                if kw in title:
+                    return {
+                        "decision": "ask",
+                        "reason": f"当前窗口标题命中敏感关键词 [{kw}]，请人工确认操作。",
+                    }
+
+        if proc in confirm_req or (proc in host_procs and not protect_host):
+            if not auto_approve_confirm:
                 return {
                     "decision": "ask",
-                    "reason": f"当前窗口标题命中敏感关键词 [{kw}]，请人工确认操作。",
+                    "reason": f"目标窗口 {proc} 属于写入需确认应用，请确认允许或选择始终允许。",
                 }
 
-    if proc in confirm_req or (proc in host_procs and not protect_host):
-        if not auto_approve_confirm:
+        if proc and proc not in allowlist and proc not in confirm_req and proc not in host_procs:
             return {
                 "decision": "ask",
-                "reason": f"目标窗口 {proc} 属于写入需确认应用，请确认允许或选择始终允许。",
+                "reason": f"目标窗口 {proc} 未在 AGYUse 白名单中，请确认是否继续。",
             }
-
-    if proc and proc not in allowlist and proc not in confirm_req and proc not in host_procs:
-        return {
-            "decision": "ask",
-            "reason": f"目标窗口 {proc} 未在 AGYUse 白名单中，请确认是否继续。",
-        }
 
     if confirm_mode == "strict":
         return {

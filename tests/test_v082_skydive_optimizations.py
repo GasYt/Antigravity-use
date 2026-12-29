@@ -340,9 +340,9 @@ def test_bug07_observer_truncates_after_ocr_merge_and_sets_truncated_flag(
 # ---------------------------------------------------------------------------
 
 
-def test_bug12_console_app_initial_pip_label_version_lock_and_telemetry(tmp_path: Path) -> None:
+def test_bug12_console_app_version_lock_and_telemetry(tmp_path: Path) -> None:
     html = console_app.get_console_app_html()
-    assert 'id="tglPipPreview" type="button">开启</button>' in html
+    assert "tglPipPreview" not in html
     assert "0.8.1" in html
     assert "speedProfileBadge" in html
     assert "telemetrySummary" in html

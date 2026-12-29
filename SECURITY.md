@@ -6,7 +6,7 @@
 
 1. **物理急停哨兵（Failsafe）与键鼠双模态柔性让权**：
    - **单/双击 `Esc` 分级控制**：默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次（不写死锁文件），`450ms` 内双击 `Esc` 或将鼠标移入虚拟桌面外角 `4px` 热区方才写入 `failsafe.lock` 触发全局硬锁定（也支持配置为 `"single_lock"` 或 `"ctrl+alt+esc"`）；
-   - **键鼠双模态人工柔性让权**：前台物理操控窗口期内，一旦检测到用户主动移动物理鼠标偏离目标（默认 `32px` / `280ms`）或敲击非 `Esc` 物理键盘打字/导航键（`human_keyboard_yield_enabled: true`，严格检测 `0x8000` 实时按下上升沿并带有 Agent 自注键抑制窗口），立即返回 `yielded_to_user` 平滑让出控制权；后台无焦点并发模式（`bg_uia` / `bg_ax` / `bg_msg`）天然免受前台打字干扰。
+   - **键鼠双模态人工柔性让权**：前台物理操控窗口期内，一旦检测到用户主动移动物理鼠标偏离目标（默认 `150px` / `280ms` 宽限 / `120ms` 持续确认防误触）或敲击非 `Esc` 物理键盘打字/导航键（`human_keyboard_yield_enabled: true`，严格检测 `0x8000` 实时按下上升沿并带有 Agent 自注键抑制窗口），立即返回 `yielded_to_user` 平滑让出控制权；后台无焦点并发模式（`bg_uia` / `bg_ax` / `bg_msg`）天然免受前台打字干扰。
 2. **进程内策略引擎（`PolicyEngine`）与 `@App` 靶向围栏**：
    - 默认启用 `protect_host_app`（防止自我点击确认窗）、跨平台（Windows + macOS）`allowlist` / `confirm_required` / `HARD_BLOCK_PROCESSES` 分级、Windows UAC/UIPI 与 macOS TCC 权限边界校验、以及 `@App` 会话级靶向围栏（`ScopePinManager`）；
    - **高危控件名称语义检查点（`confirm_control_keywords`）**：除 `confirm_title_keywords` 与 `confirm_hotkeys` 外，针对不可逆高危控件名称（默认含 `"永久删除"`, `"清空回收站"`, `"格式化磁盘"`, `"确认支付"`, `"立即转账"`, `"permanently delete"`, `"empty recycle bin"`, `"format disk"`, `"confirm payment"`）自动升级为 `require_confirmation` 并点亮琥珀金警示框，杜绝在白名单应用内误触不可逆操作；

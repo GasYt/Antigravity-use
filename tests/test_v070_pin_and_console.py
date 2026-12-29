@@ -219,7 +219,7 @@ def test_build_console_state_tail_jsonl_and_corrupt_tolerance(tmp_path):
     audit_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     state = build_console_state(
-        policy_data={"allowlist": ["notepad.exe"], "confirm_mode": "balanced", "pip_preview": True},
+        policy_data={"allowlist": ["notepad.exe"], "confirm_mode": "balanced"},
         failsafe_status={"tripped": False, "human_yield_active": True},
         pin_status={"pinned": True, "target_process": "notepad.exe", "target_hwnd": 1039},
         windows=[{"hwnd": 1039, "pid": 4200, "process": "notepad.exe", "title": "Doc-39", "policy_tier": "allow"}],
@@ -233,7 +233,7 @@ def test_build_console_state_tail_jsonl_and_corrupt_tolerance(tmp_path):
     # 必须倒序最新在前
     assert entries[0]["detail"] == "step-39"
     assert entries[-1]["detail"] == "step-15"
-    assert state["policy"]["pip_preview"] is True
+    assert "pip_preview" not in state["policy"]
     assert state["failsafe"]["human_yield_active"] is True
     assert state["pin"]["pinned"] is True
 
@@ -345,7 +345,6 @@ def test_console_html_csp_and_jsonrpc_completeness():
         "allow_process",
         "set_ambient_hud",
         "set_visual_indicator",
-        "set_pip_preview",
         "set_protect_host_app",
         "set_confirm_mode",
         "Allowed",
@@ -384,7 +383,7 @@ def test_console_html_xss_sinks_and_mcp2_payload_unwrapping(tmp_path):
     assert "titleLooksSanitized" in html
     assert "if (!pinArgs.target_hwnd && rawTitle && !titleLooksSanitized)" in html
 
-    # 3. 恶意窗口标题/进程名/审计 detail 作为纯数据进入 build_console_state，且默认 pip_preview 与 config 对齐为 True
+    # 3. 恶意窗口标题/进程名/审计 detail 作为纯数据进入 build_console_state
     audit_path = tmp_path / "audit.jsonl"
     xss_title = '<img src=x onerror="window.parent.postMessage(\'pwn\',\'*\')">'
     xss_detail = "');alert(1);//<b>boom</b>"
@@ -413,7 +412,7 @@ def test_console_html_xss_sinks_and_mcp2_payload_unwrapping(tmp_path):
         windows=[{"hwnd": 555, "pid": 99, "process": "chrome.exe", "title": xss_title}],
         audit_log_path=audit_path,
     )
-    assert state["policy"]["pip_preview"] is True
+    assert "pip_preview" not in state["policy"]
     assert state["audit_count"] == 1
     assert state["audit_entries"][0]["detail"] == xss_detail
     # 窗口标题未含敏感词时会被截断至安全展示长度，不含 JS 执行上下文

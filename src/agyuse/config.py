@@ -227,23 +227,27 @@ class PolicyConfig:
     failsafe_corner: bool = True
     # v0.6.0：Skydive 同款人机共驾柔性让权与单/双击 Esc 分级控制
     human_yield_enabled: bool = True
-    human_yield_threshold_px: int = 32
+    human_yield_threshold_px: int = 150
     human_yield_grace_ms: int = 280
+    human_yield_confirm_ms: int = 120
     failsafe_esc_mode: Literal["single_lock", "double_lock"] = "double_lock"
     esc_double_tap_ms: int = 450
-    # v0.7.0：原生离线 OCR 兜底、WinEvent 热感知缓存、UI 稳态等待与后台 PiP 画中画预览
+    # v0.7.0：原生离线 OCR 兜底、WinEvent 热感知缓存与 UI 稳态等待
     ocr_fallback: Literal["auto", "always", "off"] = "auto"
     hot_cache_enabled: bool = True
     hot_cache_max_age_sec: float = 2.0
     ui_settle_enabled: bool = True
     ui_settle_max_ms: int = 320
-    pip_preview: bool = True
     # v0.8.2：Skydive Action Speed 三档调速、高危控件语义检查点与物理键盘接管让权
     speed_profile: str = "balanced"
     confirm_control_keywords: list[str] = field(
         default_factory=lambda: list(DEFAULT_CONFIRM_CONTROL_KEYWORDS)
     )
     human_keyboard_yield_enabled: bool = True
+    # v0.9.0：指针短暂借用、点击前像素防漂移与纯内存历史帧归档
+    pointer_lease_enabled: bool = True
+    pre_click_drift_guard: bool = True
+    frame_history_enabled: bool = True
 
     def normalized(self) -> PolicyConfig:
         """统一小写基名规范化进程名列表与热键名称。"""
@@ -271,13 +275,17 @@ class PolicyConfig:
             self.cursor_idle_sec = 2.0
         self.human_yield_enabled = bool(self.human_yield_enabled)
         try:
-            self.human_yield_threshold_px = max(8, min(500, int(self.human_yield_threshold_px)))
+            self.human_yield_threshold_px = max(8, min(800, int(self.human_yield_threshold_px)))
         except (TypeError, ValueError):
-            self.human_yield_threshold_px = 32
+            self.human_yield_threshold_px = 150
         try:
             self.human_yield_grace_ms = max(0, min(5000, int(self.human_yield_grace_ms)))
         except (TypeError, ValueError):
             self.human_yield_grace_ms = 280
+        try:
+            self.human_yield_confirm_ms = max(0, min(2000, int(self.human_yield_confirm_ms)))
+        except (TypeError, ValueError):
+            self.human_yield_confirm_ms = 120
         if self.failsafe_esc_mode not in ("single_lock", "double_lock"):
             self.failsafe_esc_mode = "double_lock"
         try:
@@ -296,7 +304,6 @@ class PolicyConfig:
             self.ui_settle_max_ms = max(50, min(2000, int(self.ui_settle_max_ms)))
         except (TypeError, ValueError):
             self.ui_settle_max_ms = 320
-        self.pip_preview = bool(self.pip_preview)
         norm_profile = (
             self.speed_profile.strip().lower() if isinstance(self.speed_profile, str) else ""
         )
@@ -305,6 +312,9 @@ class PolicyConfig:
             str(k).strip().lower() for k in self.confirm_control_keywords if str(k).strip()
         ]
         self.human_keyboard_yield_enabled = bool(self.human_keyboard_yield_enabled)
+        self.pointer_lease_enabled = bool(self.pointer_lease_enabled)
+        self.pre_click_drift_guard = bool(self.pre_click_drift_guard)
+        self.frame_history_enabled = bool(self.frame_history_enabled)
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -343,8 +353,9 @@ class PolicyConfig:
             failsafe_hotkey=raw.get("failsafe_hotkey", "esc"),
             failsafe_corner=bool(raw.get("failsafe_corner", True)),
             human_yield_enabled=bool(raw.get("human_yield_enabled", True)),
-            human_yield_threshold_px=int(raw.get("human_yield_threshold_px", 32)),
+            human_yield_threshold_px=int(raw.get("human_yield_threshold_px", 150)),
             human_yield_grace_ms=int(raw.get("human_yield_grace_ms", 280)),
+            human_yield_confirm_ms=int(raw.get("human_yield_confirm_ms", 120)),
             failsafe_esc_mode=raw.get("failsafe_esc_mode", "double_lock"),
             esc_double_tap_ms=int(raw.get("esc_double_tap_ms", 450)),
             ocr_fallback=raw.get("ocr_fallback", "auto"),
@@ -352,10 +363,12 @@ class PolicyConfig:
             hot_cache_max_age_sec=float(raw.get("hot_cache_max_age_sec", 2.0)),
             ui_settle_enabled=bool(raw.get("ui_settle_enabled", True)),
             ui_settle_max_ms=int(raw.get("ui_settle_max_ms", 320)),
-            pip_preview=bool(raw.get("pip_preview", True)),
             speed_profile=speed_profile,
             confirm_control_keywords=ctrl_list,
             human_keyboard_yield_enabled=bool(raw.get("human_keyboard_yield_enabled", True)),
+            pointer_lease_enabled=bool(raw.get("pointer_lease_enabled", True)),
+            pre_click_drift_guard=bool(raw.get("pre_click_drift_guard", True)),
+            frame_history_enabled=bool(raw.get("frame_history_enabled", True)),
         ).normalized()
 
 

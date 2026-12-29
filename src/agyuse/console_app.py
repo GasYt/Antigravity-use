@@ -171,14 +171,14 @@ def _sanitize_policy(policy_data: dict[str, Any]) -> dict[str, Any]:
         "speed_profile": speed_profile,
         "visual_indicator": bool(raw.get("visual_indicator", True)),
         "ambient_hud": bool(raw.get("ambient_hud", True)),
-        "pip_preview": bool(raw.get("pip_preview", True)),
         "auto_focus_target": bool(raw.get("auto_focus_target", True)),
         "failsafe_hotkey": str(raw.get("failsafe_hotkey", "esc"))[:32],
         "failsafe_corner": bool(raw.get("failsafe_corner", True)),
         "human_yield_enabled": bool(raw.get("human_yield_enabled", True)),
         "human_keyboard_yield_enabled": bool(raw.get("human_keyboard_yield_enabled", True)),
-        "human_yield_threshold_px": _safe_int(raw.get("human_yield_threshold_px", 32), 32),
+        "human_yield_threshold_px": _safe_int(raw.get("human_yield_threshold_px", 150), 150),
         "human_yield_grace_ms": _safe_int(raw.get("human_yield_grace_ms", 280), 280),
+        "human_yield_confirm_ms": _safe_int(raw.get("human_yield_confirm_ms", 120), 120),
         "failsafe_esc_mode": str(raw.get("failsafe_esc_mode", "double_lock"))[:32],
     }
     macos_perms = raw.get("macos_permissions")
@@ -806,13 +806,6 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="toggle-item">
           <div>
-            <div class="toggle-label">画中画后台小窗</div>
-            <div class="toggle-desc">后台窗口操控实时缩略预览</div>
-          </div>
-          <button id="tglPipPreview" type="button">开启</button>
-        </div>
-        <div class="toggle-item">
-          <div>
             <div class="toggle-label">宿主保护</div>
             <div class="toggle-desc">防止误触 Antigravity 宿主窗口</div>
           </div>
@@ -886,7 +879,6 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       speed_profile: "balanced",
       visual_indicator: true,
       ambient_hud: true,
-      pip_preview: true,
       human_yield_enabled: true,
       human_keyboard_yield_enabled: true
     },
@@ -997,7 +989,7 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
       var directPolicyKeys = [
         "platform", "macos_permissions", "allowlist", "confirm_required", "host_processes",
         "protect_host_app", "confirm_mode", "speed_profile", "visual_indicator", "ambient_hud",
-        "pip_preview", "human_yield_enabled", "human_keyboard_yield_enabled"
+        "human_yield_enabled", "human_keyboard_yield_enabled"
       ];
       directPolicyKeys.forEach(function (k) {
         if (Object.prototype.hasOwnProperty.call(payload, k)) {
@@ -1296,7 +1288,6 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     var p = state.policy || {};
     setToggleButton(el("tglAmbientHud"), Boolean(p.ambient_hud));
     setToggleButton(el("tglVisualIndicator"), Boolean(p.visual_indicator));
-    setToggleButton(el("tglPipPreview"), Boolean(p.pip_preview));
     setToggleButton(el("tglProtectHost"), Boolean(p.protect_host_app));
 
     var isStrict = p.confirm_mode === "strict";
@@ -1482,11 +1473,6 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
     el("tglVisualIndicator").addEventListener("click", function () {
       var nextVal = !Boolean(state.policy.visual_indicator);
       callServerTool("computer_policy", { op: "set_visual_indicator", enabled: nextVal });
-    });
-
-    el("tglPipPreview").addEventListener("click", function () {
-      var nextVal = !Boolean(state.policy.pip_preview);
-      callServerTool("computer_policy", { op: "set_pip_preview", enabled: nextVal });
     });
 
     el("tglProtectHost").addEventListener("click", function () {

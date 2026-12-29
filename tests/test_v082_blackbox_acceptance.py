@@ -224,7 +224,6 @@ def _mount_isolated_server(
     effective_cfg = cfg or PolicyConfig(
         visual_indicator=False,
         ambient_hud=False,
-        pip_preview=False,
         hot_cache_enabled=hot_cache_enabled,
         ui_settle_enabled=False,
         ocr_fallback="off",
@@ -244,7 +243,6 @@ def _mount_isolated_server(
         cursor_overlay=overlay,
         annotation_overlay=overlay,
         hot_cache=hot_cache,
-        pip_overlay=overlay,
     )
     executor = ActionExecutor(
         store=store,
@@ -255,7 +253,6 @@ def _mount_isolated_server(
         cursor_overlay=overlay,
         annotation_overlay=overlay,
         hot_cache=hot_cache,
-        pip_overlay=overlay,
     )
 
     monkeypatch.setattr(server, "_failsafe", fs)
@@ -267,7 +264,6 @@ def _mount_isolated_server(
     monkeypatch.setattr(server, "_hud", overlay)
     monkeypatch.setattr(server, "_cursor_overlay", overlay)
     monkeypatch.setattr(server, "_annotation_overlay", overlay)
-    monkeypatch.setattr(server, "_pip_overlay", overlay)
 
     return {
         "data_dir": data_dir,
@@ -365,7 +361,6 @@ def test_cross_process_fresh_install_security_closure(
         cursor_overlay=overlay,
         annotation_overlay=overlay,
         hot_cache=hot_cache,
-        pip_overlay=overlay,
     )
     executor = ActionExecutor(
         store=store,
@@ -376,7 +371,6 @@ def test_cross_process_fresh_install_security_closure(
         cursor_overlay=overlay,
         annotation_overlay=overlay,
         hot_cache=hot_cache,
-        pip_overlay=overlay,
     )
     monkeypatch.setattr(server, "_failsafe", fs)
     monkeypatch.setattr(server, "_store", store)
@@ -387,7 +381,6 @@ def test_cross_process_fresh_install_security_closure(
     monkeypatch.setattr(server, "_hud", overlay)
     monkeypatch.setattr(server, "_cursor_overlay", overlay)
     monkeypatch.setattr(server, "_annotation_overlay", overlay)
-    monkeypatch.setattr(server, "_pip_overlay", overlay)
 
     try:
         # 1) 全新环境首次通过 server.computer_observe 观测，自动落盘 recent_observations.json

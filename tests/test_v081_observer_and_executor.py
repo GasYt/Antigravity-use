@@ -499,7 +499,6 @@ def test_executor_bg_scroll_uia_type_bypass_settle_cap_batch_nodes_and_clamp(
     cfg_path = tmp_path / "policy.json"
     save_policy_config(
         PolicyConfig(
-            pip_preview=True,
             ui_settle_enabled=True,
             ui_settle_max_ms=800,
             visual_indicator=False,
@@ -517,12 +516,6 @@ def test_executor_bg_scroll_uia_type_bypass_settle_cap_batch_nodes_and_clamp(
     fg_win = _win(hwnd=4102, pid=8101, process="notepad.exe", title="Fg", is_foreground=True)
     edit_node = _node("e1", "Edit", "Editor", Rect(100, 100, 400, 200), container=fg_win.rect)
 
-    pip_calls: list[int] = []
-
-    class _SpyPiP:
-        def update_preview(self, hwnd: int, **_kw: Any) -> None:
-            pip_calls.append(hwnd)
-
     events: list[tuple[Any, ...]] = []
     monkeypatch.setattr(
         "agyuse.executor.background_scroll_postmessage",
@@ -538,7 +531,7 @@ def test_executor_bg_scroll_uia_type_bypass_settle_cap_batch_nodes_and_clamp(
     fs = FailsafeMonitor(lock_path=tmp_path / "fs.lock")
     policy = PolicyEngine(config_path=cfg_path, audit_path=tmp_path / "audit.jsonl")
     obs = Observer(store=store, failsafe=fs)
-    executor = ActionExecutor(store=store, observer=obs, policy=policy, failsafe=fs, pip_overlay=_SpyPiP())
+    executor = ActionExecutor(store=store, observer=obs, policy=policy, failsafe=fs)
 
     # 1. 后台 scroll 接入
     snap_bg = store.create("hwnd:4101", bg_win.rect, fg_win, [], target_win=bg_win)
@@ -549,7 +542,6 @@ def test_executor_bg_scroll_uia_type_bypass_settle_cap_batch_nodes_and_clamp(
     )
     assert r_sc["ok"] is True and r_sc["mode"] == "bg_msg"
     assert ("bg_scroll", 4101, 500, 400, -3, 0) in events
-    assert pip_calls == [4101]
 
     # 2. 前台 type(..., ref_id="e1", clear_before_typing=True, press_enter=True) 命中 try_uia_set_value 时跳过 Ctrl+A
     monkeypatch.setattr("agyuse.executor.get_window_at_point", lambda _x, _y: fg_win)

@@ -218,35 +218,6 @@ def test_v070_observer_ocr_fallback_modes_and_image_close(
 
 
 @pytest.mark.unit
-def test_v070_observer_suspend_overlays_includes_pip() -> None:
-    """验证 _suspend_overlays_if_needed 在未启用截屏排除时自动挂起并在结束后恢复 PiP 浮窗。"""
-
-    class _SpyPiP:
-        def __init__(self, excluded: bool) -> None:
-            self.excluded = excluded
-            self.events: list[str] = []
-
-        def is_capture_excluded(self) -> bool:
-            return self.excluded
-
-        def suspend_for_capture(self) -> None:
-            self.events.append("suspend")
-
-        def resume_after_capture(self) -> None:
-            self.events.append("resume")
-
-    pip_unexcluded = _SpyPiP(excluded=False)
-    with _suspend_overlays_if_needed(pip_overlay=pip_unexcluded):
-        assert pip_unexcluded.events == ["suspend"]
-    assert pip_unexcluded.events == ["suspend", "resume"]
-
-    pip_excluded = _SpyPiP(excluded=True)
-    with _suspend_overlays_if_needed(pip_overlay=pip_excluded):
-        pass
-    assert pip_excluded.events == []
-
-
-@pytest.mark.unit
 def test_v070_executor_scope_pin_blocks_out_of_scope_and_allows_pinned(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -426,15 +397,14 @@ def test_v070_executor_scope_pin_blocks_focus_drag_ack_and_selector_inspect(
 
 
 @pytest.mark.unit
-def test_v070_executor_background_pip_preview_and_ui_settle_before_observe(
+def test_v070_executor_background_ui_settle_before_observe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """验证后台无焦点操控点亮 PiP 实时预览，并在 observe_after=True 前触发 wait_for_ui_settle。"""
+    """验证后台无焦点操控在 observe_after=True 前触发 wait_for_ui_settle。"""
     clear_policy_cache()
     cfg_path = tmp_path / "policy.json"
     save_policy_config(
         PolicyConfig(
-            pip_preview=True,
             ui_settle_enabled=True,
             ui_settle_max_ms=150,
             ocr_fallback="off",
@@ -452,24 +422,6 @@ def test_v070_executor_background_pip_preview_and_ui_settle_before_observe(
     bg_win = _win(hwnd=3010, pid=5010, process="notepad.exe", title="BgNote", is_foreground=False)
     fg_win = _win(hwnd=3099, pid=5099, process="explorer.exe", title="Desktop", is_foreground=True)
 
-    class _SpyPiP:
-        def __init__(self) -> None:
-            self.calls: list[dict[str, Any]] = []
-            self.released = 0
-
-        def update_preview(self, hwnd: int, **kwargs: Any) -> None:
-            self.calls.append({"hwnd": hwnd, **kwargs})
-
-        def release(self) -> None:
-            self.released += 1
-
-        def hide(self) -> None:
-            pass
-
-        def is_capture_excluded(self) -> bool:
-            return True
-
-    pip_spy = _SpyPiP()
     settle_calls: list[dict[str, Any]] = []
 
     def _fake_settle(**kwargs: Any) -> dict[str, Any]:
@@ -497,9 +449,9 @@ def test_v070_executor_background_pip_preview_and_ui_settle_before_observe(
     snap = store.create("hwnd:3010", bg_win.rect, fg_win, [], target_win=bg_win)
     failsafe = FailsafeMonitor(lock_path=tmp_path / "failsafe.lock")
     policy = PolicyEngine(config_path=cfg_path, audit_path=tmp_path / "audit.jsonl")
-    observer = Observer(store=store, failsafe=failsafe, pip_overlay=pip_spy)
+    observer = Observer(store=store, failsafe=failsafe)
     executor = ActionExecutor(
-        store=store, observer=observer, policy=policy, failsafe=failsafe, pip_overlay=pip_spy
+        store=store, observer=observer, policy=policy, failsafe=failsafe
     )
 
     res, _ = executor.execute_action(
@@ -511,10 +463,6 @@ def test_v070_executor_background_pip_preview_and_ui_settle_before_observe(
     )
     assert res["ok"] is True
     assert res["mode"] == "bg_msg"
-    assert len(pip_spy.calls) == 1
-    assert pip_spy.calls[0]["hwnd"] == 3010
-    assert pip_spy.calls[0]["process_name"] == "notepad.exe"
-    assert pip_spy.calls[0]["last_point_norm"] == (250.0, 400.0)
     assert len(settle_calls) == 1
     assert "3010:BgNote" in settle_calls[0]["sig"]
 
@@ -576,20 +524,20 @@ def test_v070_executor_dynamic_selector_ocr_canvas_fallback(
 def test_v070_server_console_app_resource_meta_and_policy_ops(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """验证 5 工具契约、CONSOLE_PANE_META、控制台资源读取及 pin_target/unpin_target/set_pip_preview 闭环。"""
+    """验证 5 工具契约、CONSOLE_PANE_META、控制台资源读取及 pin_target/unpin_target 闭环。"""
     clear_policy_cache()
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
     cfg_path = tmp_path / "policy.json"
     audit_path = tmp_path / "audit.jsonl"
     save_policy_config(PolicyConfig(), path=cfg_path)
 
-    # 1. MCP 工具数严格维持 5 个，computer_policy 挂载 CONSOLE_PANE_META 且含 16 个 op
+    # 1. MCP 工具数严格维持 5 个，computer_policy 挂载 CONSOLE_PANE_META 且含 15 个 op
     tools = asyncio.run(server.mcp.list_tools())
     by_name = {t.name: t for t in tools}
     assert len(by_name) == 5
     assert by_name["computer_policy"].meta == CONSOLE_PANE_META
     op_prop = by_name["computer_policy"].input_schema["properties"]["op"]
-    assert len(op_prop["enum"]) == 16
+    assert len(op_prop["enum"]) == 15
     assert "ocr_fallback" in by_name["computer_observe"].input_schema["properties"]
 
     # 2. MCP App 资源注册与读取校验
@@ -601,28 +549,12 @@ def test_v070_server_console_app_resource_meta_and_policy_ops(
     assert len(contents) == 1
     assert "AGYUse 控制台" in contents[0].content
 
-    # 3. computer_policy 空参默认 op="get" 并返回控制台全量状态 + pin/pip 新 op 联动
+    # 3. computer_policy 空参默认 op="get" 并返回控制台全量状态 + pin 新 op 联动
     test_policy = PolicyEngine(config_path=cfg_path, audit_path=audit_path)
     test_failsafe = FailsafeMonitor(lock_path=tmp_path / "failsafe.lock")
 
-    class _DummyPiP:
-        def __init__(self) -> None:
-            self.hidden = 0
-            self.released = 0
-
-        def hide(self) -> None:
-            self.hidden += 1
-
-        def release(self) -> None:
-            self.released += 1
-
-        def is_visible(self) -> bool:
-            return False
-
-    dummy_pip = _DummyPiP()
     monkeypatch.setattr(server, "_policy", test_policy)
     monkeypatch.setattr(server, "_failsafe", test_failsafe)
-    monkeypatch.setattr(server, "_pip_overlay", dummy_pip)
     monkeypatch.setattr(
         server,
         "list_top_windows",
@@ -636,7 +568,7 @@ def test_v070_server_console_app_resource_meta_and_policy_ops(
 
     default_get = json.loads(server.computer_policy())
     assert default_get["ok"] is True
-    assert default_get["policy"]["pip_preview"] is True
+    assert "pip_preview" not in default_get["policy"]
     assert default_get["pin"]["pinned"] is False
     assert len(default_get["windows"]) == 1
     assert default_get["windows"][0]["hwnd"] == 777
@@ -648,31 +580,23 @@ def test_v070_server_console_app_resource_meta_and_policy_ops(
     assert pinned["pin"]["target_hwnd"] == 777
     assert pinned["pin"]["target_process"] == "notepad.exe"
 
-    # set_pip_preview=False 同步隐藏 PiP
-    pip_off = json.loads(server.computer_policy(op="set_pip_preview", enabled=False))
-    assert pip_off["ok"] is True
-    assert pip_off["pip_preview"] is False
-    assert dummy_pip.hidden >= 1
-
     # unpin_target 解除围栏
     unpinned = json.loads(server.computer_policy(op="unpin_target"))
     assert unpinned["ok"] is True
     assert unpinned["pin"]["pinned"] is False
 
-    # release_hud 同步释放 PiP
+    # release_hud 同步释放覆盖层
     rel = json.loads(server.computer_policy(op="release_hud"))
     assert rel["ok"] is True
-    assert rel["pip_visible"] is False
-    assert dummy_pip.released == 1
+    assert "pip_visible" not in rel
     assert DEFAULT_POLICY["ocr_fallback"] == "auto"
-    assert load_policy_config(cfg_path).pip_preview is False
 
 
 @pytest.mark.unit
-def test_v070_pre_tool_use_hook_pin_pip_ops_and_foreground_fence(
+def test_v070_pre_tool_use_hook_pin_ops_and_foreground_fence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """验证 PreToolUse Hook 对 pin_target/unpin_target/set_pip_preview 分级及前台围栏阻断。"""
+    """验证 PreToolUse Hook 对 pin_target/unpin_target 分级及前台围栏阻断。"""
     hook_path = REPO_ROOT / "hooks" / "pre_tool_use.py"
     spec = importlib.util.spec_from_file_location("pre_tool_use_v070", hook_path)
     assert spec and spec.loader
@@ -681,15 +605,12 @@ def test_v070_pre_tool_use_hook_pin_pip_ops_and_foreground_fence(
 
     monkeypatch.setenv("PLUGIN_DATA", str(tmp_path))
 
-    # pin_target 免确认放行；unpin_target / set_pip_preview 强制 force_ask
+    # pin_target 免确认放行；unpin_target 强制 force_ask
     assert mod.evaluate(
         {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "pin_target", "process_name": "notepad.exe"}}}
     )["decision"] == "allow"
     assert mod.evaluate(
         {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "unpin_target"}}}
-    )["decision"] == "force_ask"
-    assert mod.evaluate(
-        {"toolCall": {"name": "mcp_agyuse_agyuse_mcp_computer_policy", "args": {"op": "set_pip_preview", "enabled": False}}}
     )["decision"] == "force_ask"
 
     # 写入 scope_pin.json 锁定 notepad.exe

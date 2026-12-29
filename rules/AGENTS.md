@@ -6,3 +6,5 @@
 5. **内联策略免查表**：遇 `failsafe.tripped` 经用户确认后调 `computer_policy(op="reset_failsafe", reason=...)`；遇目标进程 `unlisted` 需写入时提前调 `computer_policy(op="allow_process", process_name=..., reason=...)`。
 6. **真实验证合并收尾**：汇报成功前必须核验最新截图/UIA 确认目标状态已达成（若截图被卸载为文件，将 `read_file` 与 `computer_policy(op="release_hud")` **同回合并行调用**，核实无误再回复，严禁凭 `ok:true` 臆断成功）。
 7. **安全红线**：遇 UAC/锁屏/2FA/支付密码/`blocked` 立即停止交还用户；遇 `require_confirmation` 须向用户说明并获批后再传 `safety_acknowledgement=true`。
+8. **启动桌面应用防假死**：桌面有快捷方式时优先 `computer_observe(target="screen")` + `double_click` 原生启动；若用 Shell 启动 Windows GUI 程序，须用 `explorer.exe "路径"` 并确认 `computer_windows` 出现真实 `hwnd`，严禁凭 `Start-Process` 返回 `exit 0` 假定已打开。
+9. **GUI + 文件混合协同**：遇“在 IDE/编辑器编写并运行代码”任务，长代码一律先用 `write_file`/`edit_file` 写盘，再用 `computer_batch` 刷新（`F5`）与运行，禁止往 IDE 粘贴长代码。

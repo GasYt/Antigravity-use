@@ -67,11 +67,17 @@ class FailsafeMonitor:
         lock_path: Path | None = None,
         on_trip_release_inputs: Callable[[], None] | None = None,
         poll_interval_sec: float = 0.025,
+        require_active_session: bool = False,
+        stale_lock_ttl_sec: float = 0.0,
     ) -> None:
         self._lock_path = lock_path or get_failsafe_lock_path()
         self._on_trip = on_trip_release_inputs
         self._poll_interval = poll_interval_sec
+        self._require_active_session = bool(require_active_session)
+        self._stale_lock_ttl_sec = float(stale_lock_ttl_sec)
         self._state_lock = threading.Lock()
+        self._active_session_depth: int = 0
+        self._active_session_until: float = 0.0
         self._tripped = threading.Event()
         self._stop_thread = threading.Event()
         self._thread: threading.Thread | None = None
@@ -94,6 +100,9 @@ class FailsafeMonitor:
         self._baseline_keys_down: set[int] = set()
         # 递增代数令牌：防止后台哨兵线程在 get_cursor_pos() 期间遭遇 clear/重新登记的 TOCTOU 竞态误报
         self._agent_cursor_epoch: int = 0
+        # 防误触持续确认窗口：避免单次瞬时抖动或短暂误触立即中止批处理
+        self._mouse_yield_candidate_since: float = 0.0
+        self._mouse_yield_candidate_epoch: int = 0
         self._human_yielded = threading.Event()
         self._yield_reason: str = ""
         self._yield_time: str = ""
@@ -106,16 +115,94 @@ class FailsafeMonitor:
 
         self._restore_from_disk()
 
+    def _is_lock_stale(self, tripped_at: str) -> bool:
+        """判断磁盘急停锁是否已超过陈旧自愈 TTL。"""
+        if self._stale_lock_ttl_sec <= 0.0:
+            return False
+        age_sec: float | None = None
+        raw_ts = (tripped_at or "").strip()
+        if raw_ts:
+            try:
+                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                age_sec = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+            except Exception:
+                age_sec = None
+        if age_sec is None and self._lock_path.exists():
+            try:
+                age_sec = time.time() - self._lock_path.stat().st_mtime
+            except Exception:
+                age_sec = None
+        if age_sec is None:
+            return False
+        return age_sec > self._stale_lock_ttl_sec
+
+    def _clear_stale_lock_locked(self) -> None:
+        """在持有 _state_lock 时删除陈旧锁文件并清理急停状态。"""
+        self._tripped.clear()
+        self._trip_reason = ""
+        self._trip_time = ""
+        if self._lock_path.exists():
+            try:
+                self._lock_path.unlink()
+            except Exception:
+                pass
+
     def _restore_from_disk(self) -> None:
         with self._state_lock:
             if self._lock_path.exists():
+                reason = "persisted failsafe lock"
+                tripped_at = ""
                 try:
                     data = json.loads(self._lock_path.read_text(encoding="utf-8"))
-                    self._trip_reason = str(data.get("reason", "persisted failsafe lock"))
-                    self._trip_time = str(data.get("tripped_at", ""))
+                    reason = str(data.get("reason", "persisted failsafe lock"))
+                    tripped_at = str(data.get("tripped_at", ""))
                 except Exception:
-                    self._trip_reason = "persisted failsafe lock"
+                    reason = "persisted failsafe lock"
+                    tripped_at = ""
+                if self._is_lock_stale(tripped_at):
+                    self._clear_stale_lock_locked()
+                    return
+                self._trip_reason = reason
+                self._trip_time = tripped_at
                 self._tripped.set()
+
+    def _is_session_active(self) -> bool:
+        """返回当前是否处于需要哨兵监控的活跃操控会话窗口内。"""
+        if not self._require_active_session:
+            return True
+        with self._state_lock:
+            return (
+                self._active_session_depth > 0
+                or time.monotonic() <= self._active_session_until
+            )
+
+    @contextmanager
+    def execution_session(self, grace_sec: float = 2.5):
+        """标记动作执行会话活跃期，进入前清零历史残留并在退出后保留短宽限期。"""
+        with self._state_lock:
+            self._active_session_depth += 1
+            self._corner_armed = False
+        self._drain_escape_latch()
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._active_session_depth = max(0, self._active_session_depth - 1)
+                self._active_session_until = max(
+                    self._active_session_until,
+                    time.monotonic() + max(0.0, float(grace_sec)),
+                )
+
+    def deactivate_session(self) -> None:
+        """立即结束活跃操控会话并清理哨兵边沿/角落状态。"""
+        with self._state_lock:
+            self._active_session_depth = 0
+            self._active_session_until = 0.0
+            self._corner_armed = False
+            self._prev_hotkey_down = False
+            self._last_esc_tap_ts = 0.0
 
     @staticmethod
     def _drain_escape_latch() -> None:
@@ -237,6 +324,8 @@ class FailsafeMonitor:
                 self._agent_cursor_grace_until, now + max(0, resolved_grace_ms) / 1000.0
             )
             self._baseline_keys_down = baseline
+            self._mouse_yield_candidate_since = 0.0
+            self._mouse_yield_candidate_epoch = self._agent_cursor_epoch
 
     def clear_agent_cursor(self) -> None:
         """清除当前活跃 Agent 光标登记（单步/批处理结束后调用，避免空闲态误触发）。"""
@@ -247,6 +336,8 @@ class FailsafeMonitor:
             self._agent_cursor_grace_until = 0.0
             self._agent_key_grace_until = 0.0
             self._baseline_keys_down = set()
+            self._mouse_yield_candidate_since = 0.0
+            self._mouse_yield_candidate_epoch = self._agent_cursor_epoch
 
     @contextmanager
     def suppress_human_yield(self, grace_ms: int = 300):
@@ -257,6 +348,7 @@ class FailsafeMonitor:
             self._agent_cursor_grace_until = max(
                 self._agent_cursor_grace_until, now + ms / 1000.0
             )
+            self._mouse_yield_candidate_since = 0.0
         try:
             yield
         finally:
@@ -265,6 +357,7 @@ class FailsafeMonitor:
                 self._agent_cursor_grace_until = max(
                     self._agent_cursor_grace_until, end_now + ms / 1000.0
                 )
+                self._mouse_yield_candidate_since = 0.0
 
     def check_human_yield(self, cfg: Any = None) -> bool:
         """检查用户是否主动移动物理鼠标或敲击物理键盘接管控制权；触发时仅记录柔性让权状态，绝不写磁盘死锁文件。"""
@@ -285,7 +378,8 @@ class FailsafeMonitor:
                 return False
             ax, ay = self._agent_cursor_pos
             captured_epoch = self._agent_cursor_epoch
-            threshold = max(8, int(getattr(resolved_cfg, "human_yield_threshold_px", 32)))
+            threshold = max(8, int(getattr(resolved_cfg, "human_yield_threshold_px", 150)))
+            confirm_ms = max(0, int(getattr(resolved_cfg, "human_yield_confirm_ms", 120)))
             kbd_window_ok = (
                 bool(getattr(resolved_cfg, "human_keyboard_yield_enabled", True))
                 and self._agent_cursor_recorded_at > 0.0
@@ -300,24 +394,39 @@ class FailsafeMonitor:
         except Exception:
             cx_cy = None
 
-        if cx_cy is not None and math.hypot(cx_cy[0] - ax, cx_cy[1] - ay) >= float(threshold):
-            check_now = time.monotonic()
+        if cx_cy is not None:
+            dist = math.hypot(cx_cy[0] - ax, cx_cy[1] - ay)
+            if dist >= float(threshold):
+                check_now = time.monotonic()
+                with self._state_lock:
+                    # 复核代数令牌、活跃状态与宽限期，杜绝释放锁期间 clear_agent_cursor 造成的跨调用误报
+                    if (
+                        self._agent_cursor_epoch != captured_epoch
+                        or self._agent_cursor_pos is None
+                        or check_now < self._agent_cursor_grace_until
+                    ):
+                        return False
+                    if confirm_ms > 0:
+                        if (
+                            self._mouse_yield_candidate_epoch != captured_epoch
+                            or self._mouse_yield_candidate_since <= 0.0
+                        ):
+                            self._mouse_yield_candidate_epoch = captured_epoch
+                            self._mouse_yield_candidate_since = check_now
+                            return False
+                        if (check_now - self._mouse_yield_candidate_since) < (confirm_ms / 1000.0):
+                            return False
+                    if not self._human_yielded.is_set():
+                        self._yield_reason = (
+                            f"检测到物理鼠标移动 ({cx_cy[0]},{cx_cy[1]}) 偏离 Agent 目标 ({ax},{ay}) 达到阈值 {threshold}px"
+                        )
+                        self._yield_time = datetime.now(timezone.utc).isoformat()
+                        self._yield_pos = cx_cy
+                        self._human_yielded.set()
+                return True
             with self._state_lock:
-                # 复核代数令牌、活跃状态与宽限期，杜绝释放锁期间 clear_agent_cursor 造成的跨调用误报
-                if (
-                    self._agent_cursor_epoch != captured_epoch
-                    or self._agent_cursor_pos is None
-                    or check_now < self._agent_cursor_grace_until
-                ):
-                    return False
-                if not self._human_yielded.is_set():
-                    self._yield_reason = (
-                        f"检测到物理鼠标移动 ({cx_cy[0]},{cx_cy[1]}) 偏离 Agent 目标 ({ax},{ay}) 达到阈值 {threshold}px"
-                    )
-                    self._yield_time = datetime.now(timezone.utc).isoformat()
-                    self._yield_pos = cx_cy
-                    self._human_yielded.set()
-            return True
+                if self._agent_cursor_epoch == captured_epoch:
+                    self._mouse_yield_candidate_since = 0.0
 
         if kbd_window_ok:
             key_hit = self._probe_physical_keyboard_typing()
@@ -353,6 +462,7 @@ class FailsafeMonitor:
             self._yield_reason = ""
             self._yield_time = ""
             self._yield_pos = None
+            self._mouse_yield_candidate_since = 0.0
             if clear_cursor:
                 self._agent_cursor_epoch += 1
                 self._agent_cursor_pos = None
@@ -360,6 +470,7 @@ class FailsafeMonitor:
                 self._agent_cursor_grace_until = 0.0
                 self._agent_key_grace_until = 0.0
                 self._baseline_keys_down = set()
+                self._mouse_yield_candidate_epoch = self._agent_cursor_epoch
 
     def soft_interrupt(self, reason: str = "Single Esc pressed: soft interrupt") -> None:
         """触发单击 Esc 软中断（仅取消当前批次/等待，不写 failsafe.lock 全局锁死）。"""
@@ -532,25 +643,30 @@ class FailsafeMonitor:
             while not self._stop_thread.is_set():
                 try:
                     if not self._tripped.is_set():
-                        cfg = load_policy_config()
-                        if (
-                            sys.platform == "win32"
-                            and getattr(cfg, "failsafe_hotkey", "esc") == "esc"
-                            and not self._is_hotkey_method_patched()
-                        ):
-                            self._poll_win32_esc_edge(cfg)
+                        if not self._is_session_active():
+                            with self._state_lock:
+                                self._corner_armed = False
+                                self._prev_hotkey_down = False
                         else:
-                            hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
-                            if hotkey_now and not self._prev_hotkey_down:
-                                self._process_hotkey_rising_edge(cfg)
-                            self._prev_hotkey_down = hotkey_now
+                            cfg = load_policy_config()
+                            if (
+                                sys.platform == "win32"
+                                and getattr(cfg, "failsafe_hotkey", "esc") == "esc"
+                                and not self._is_hotkey_method_patched()
+                            ):
+                                self._poll_win32_esc_edge(cfg)
+                            else:
+                                hotkey_now = self._is_hotkey_pressed(cfg.failsafe_hotkey)
+                                if hotkey_now and not self._prev_hotkey_down:
+                                    self._process_hotkey_rising_edge(cfg)
+                                self._prev_hotkey_down = hotkey_now
 
-                        if cfg.failsafe_corner and not self._tripped.is_set():
-                            if self._is_in_corner():
-                                self.trip("Failsafe top-left screen corner triggered")
+                            if cfg.failsafe_corner and not self._tripped.is_set():
+                                if self._is_in_corner():
+                                    self.trip("Failsafe top-left screen corner triggered")
 
-                        if not self._tripped.is_set():
-                            self.check_human_yield(cfg)
+                            if not self._tripped.is_set():
+                                self.check_human_yield(cfg)
                 except Exception:
                     pass
                 self._stop_thread.wait(self._poll_interval)
@@ -606,6 +722,8 @@ class FailsafeMonitor:
             self._agent_cursor_grace_until = 0.0
             self._agent_key_grace_until = 0.0
             self._baseline_keys_down = set()
+            self._mouse_yield_candidate_since = 0.0
+            self._mouse_yield_candidate_epoch = self._agent_cursor_epoch
             if self._lock_path.exists():
                 try:
                     self._lock_path.unlink()
@@ -614,12 +732,16 @@ class FailsafeMonitor:
         return {"reset": True, "previous_reason": prev_reason, "reset_reason": reason}
 
     def is_tripped(self) -> bool:
-        """检查是否处于急停锁定状态（含磁盘锁同步）。"""
+        """检查是否处于急停锁定状态（含磁盘锁同步与陈旧锁自动清理）。"""
         if self._tripped.is_set():
-            return True
+            if self._stale_lock_ttl_sec > 0.0 and self._is_lock_stale(self._trip_time):
+                with self._state_lock:
+                    if self._tripped.is_set() and self._is_lock_stale(self._trip_time):
+                        self._clear_stale_lock_locked()
+            return self._tripped.is_set()
         if self._lock_path.exists():
             self._restore_from_disk()
-            return True
+            return self._tripped.is_set()
         return False
 
     def sleep_unless_tripped(self, duration_sec: float, slice_sec: float = 0.025) -> bool:

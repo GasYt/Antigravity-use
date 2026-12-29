@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
   <p><strong>Native Windows &amp; macOS Computer Use Plugin for Google Antigravity</strong></p>
-  <p>Incremental UIA Diff (94%+ Smaller Context) · Native Offline OCR Fallback · WinEvent Hot Cache · Background PiP Workbench · @App Scope Pinning · MCP App Console</p>
+  <p>Incremental UIA Diff (94%+ Smaller Context) · Native Offline OCR Fallback · WinEvent Hot Cache · @App Scope Pinning · MCP App Console</p>
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
@@ -60,7 +60,7 @@
 | Dimension | Traditional Screenshot GUI Agents | AGYUse |
 | :--- | :--- | :--- |
 | **Perception & Context** | Full-res screenshots + verbose JSON every turn, bloating context | **Compact UIA / `AXUIElement` DSL (with Chromium/Electron `WM_GETOBJECT` wake-up & macOS menu traversal) + Incremental Diff (94%+ smaller) + WinEvent / macOS Window-Stack Hot Cache + Warm-Pipe Offline OCR (WinRT ~12.5ms / Vision) + HD `crop_box`** |
-| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` (with GPU black/transparent frame fallback to `PW_DEFAULT`/`mss`) / macOS `ScreenCaptureKit` & `Quartz CGWindow` capture + focus-free control + bottom-right PiP live preview workbench** |
+| **Background / Occluded Windows** | Switching back to chat causes focus drift and action failures | **Windows `PrintWindow` (with GPU black/transparent frame fallback to `PW_DEFAULT`/`mss`) / macOS `ScreenCaptureKit` & `Quartz CGWindow` capture + focus-free control** |
 | **Desktop + Mobile Mirroring** | Basic clicks only; typing takes 3–4 round trips | **Aligned with & surpassing OpenAI Skydive / Codex / Google Computer Use**: atomic `type_text_at`, `long_press`, `swipe`, `go_back`/`go_forward`, **3-tier `speed_profile` (`deliberate`/`balanced`/`fast`)**, **local dynamic semantic selectors**, plus **speculative step assertions (`expect_window_title`/`expect_node_name`)** |
 | **High-DPI & CJK Input** | Click offsets at 150%+ scaling or Retina displays; dropped characters in IMEs | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** mapping; **UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → dual-platform non-text-safe clipboard restore** |
 | **Visuals & Human-AI Co-Driving** | No status visibility or brittle lockouts on mouse movement | **Aurora vignette HUD + On-Screen Aurora Annotations (`aurora`/`step`/`confirm`/`laser_ring`) + virtual cursor** (dockless macOS GUI Helper + Retina 2x); **Dual-modal mouse + keyboard Soft Yield** (mouse move or foreground typing gracefully yields `yielded_to_user`, background ops stay undisturbed) + **Single/Double `Esc` graded control** + `safety_decision` |
@@ -122,7 +122,7 @@ flowchart LR
 3. **High-DPI & Retina `norm_1000` Coordinate System**:
    - Process-wide `PER_MONITOR_AWARE_V2` on Windows and native **Retina `norm_1000`** logical/physical scaling on macOS normalize any single or mixed-DPI multi-monitor setup (`100%`, `150%`, `200%`) into `[0..1000]` coordinates, paired with `crop_box` for crisp local HD inspection.
 4. **macOS Native Backend & GUI Helper Stack**:
-   - Prefers `ScreenCaptureKit` (`SCScreenshotManager`) and `Quartz CGWindow` for window enumeration and background capture, uses `AXUIElement` for accessibility tree traversal (including `AXMenu`/`AXPopover`/`AXSheet` menu traversal and `_MacOSWindowStateDriver` hot cache invalidation) and focus-free semantic actions, and injects high-precision pointer/keyboard & Unicode input via `CGEvent`; HUD/annotations/PiP render in Retina 2x via a resident dockless GUI Helper (`macos_hud_helper.py`).
+   - Prefers `ScreenCaptureKit` (`SCScreenshotManager`) and `Quartz CGWindow` for window enumeration and background capture, uses `AXUIElement` for accessibility tree traversal (including `AXMenu`/`AXPopover`/`AXSheet` menu traversal and `_MacOSWindowStateDriver` hot cache invalidation) and focus-free semantic actions, and injects high-precision pointer/keyboard & Unicode input via `CGEvent`; HUD/annotations render in Retina 2x via a resident dockless GUI Helper (`macos_hud_helper.py`).
 
 </details>
 
@@ -197,7 +197,7 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 | **`computer_act`** | Execute atomic `type_text_at`, `long_press`, `swipe`, `scroll`, `go_back`/`go_forward`, On-Screen Aurora Annotations (`annotate`/`clear_annotations`), dynamic selectors, `speed_profile`, speculative assertions, & `safety_decision` | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `speed_profile`, `expect_window_title`, `expect_node_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
 | **`computer_batch`** | Execute up to 12 steps atomically with local dynamic semantic selectors (`match_name`/`match_role`/`wait_appear_ms` + OCR fallback), step-level expectation assertions, 3-tier `speed_profile`, dual-modal soft yield, UI settle wait, & post-batch diff observation | `observation_id`, `steps[]` (with `speed_profile`, `expect_window_title`, `expect_node_name`), `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | Read-only enumeration of monitors (resolution, DPI scale, refresh rate) and visible top-level windows | `include_minimized`, `process_filter` |
-| **`computer_policy`** | Manage 16 policy ops, `@App` Scope Pinning, `telemetry`, & MCP App sidebar console (`ui://agyuse/console.html`): allowlist, host protection, confirm mode/keywords, `speed_profile`/`control_keywords` tuning, HUD/cursor/PiP preview, auto-focus, & Failsafe | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | Manage 15 policy ops, `@App` Scope Pinning, `telemetry`, & MCP App sidebar console (`ui://agyuse/console.html`): allowlist, host protection, confirm mode/keywords, `speed_profile`/`control_keywords` tuning, HUD/cursor, auto-focus, & Failsafe | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
 <summary>Click to expand all 21 <code>computer_act</code> actions &amp; 16 <code>computer_policy</code> operations</summary>
@@ -211,7 +211,7 @@ Once enabled in **Google Antigravity**, try natural-language desktop tasks such 
 - **`computer_policy` Operations (`op`)**:
   - **Query, Scope Pin & Allowlist**: `get`, `pin_target`, `unpin_target`, `allow_process`, `remove_process`
   - **Safety Gating**: `set_confirm_mode` (`balanced` / `strict`), `set_protect_host_app`, `set_auto_approve_confirm_tier`, `set_confirm_title_keywords`
-  - **HUD & UX**: `set_visual_indicator`, `set_ambient_hud`, `set_pip_preview`, `set_auto_focus_target`, `release_hud`
+  - **HUD & UX**: `set_visual_indicator`, `set_ambient_hud`, `set_auto_focus_target`, `release_hud`
   - **Failsafe**: `set_failsafe_hotkey`, `reset_failsafe`
 
 </details>
@@ -235,7 +235,7 @@ flowchart TD
 ```
 
 ### Key Safeguards
-- **Dual-Modal Soft Human Yield & Single/Double `Esc` Graded Control**: During foreground control windows, when the user moves the physical mouse away from the agent's registered point (`human_yield_threshold_px: 32`, `human_yield_grace_ms: 280`) or presses a non-`Esc` physical typing/navigation key (`human_keyboard_yield_enabled: true`, strictly detecting `0x8000` rising edges while suppressing agent-injected keys), AGYUse gracefully yields control (`status: "yielded_to_user"`) without writing a deadlock file (background focus-free actions remain completely undisturbed by foreground typing). Under the default `failsafe_esc_mode: "double_lock"`, a single `Esc` triggers a lightweight soft interrupt (`soft_interrupted`), while a double-tap `Esc` within `450ms` (or moving into the top-left 4px corner) engages the hard `failsafe.lock` (`"single_lock"` mode is also supported).
+- **Dual-Modal Soft Human Yield & Single/Double `Esc` Graded Control**: During foreground control windows, when the user deliberately moves the physical mouse away from the agent's registered point (`human_yield_threshold_px: 150`, `human_yield_grace_ms: 280`, `human_yield_confirm_ms: 120` to ignore accidental bumps) or presses a non-`Esc` physical typing/navigation key (`human_keyboard_yield_enabled: true`, strictly detecting `0x8000` rising edges while suppressing agent-injected keys), AGYUse gracefully yields control (`status: "yielded_to_user"`) without writing a deadlock file (background focus-free actions remain completely undisturbed by foreground typing). Under the default `failsafe_esc_mode: "double_lock"`, a single `Esc` triggers a lightweight soft interrupt (`soft_interrupted`), while a double-tap `Esc` within `450ms` (or moving into the top-left 4px corner) engages the hard `failsafe.lock` (`"single_lock"` mode is also supported).
 - **Destructive Control Semantic Checkpoint & Amber Pre-Highlight**: Beyond window title and hotkey guards, clicks/typing targeting irreversible controls matching `confirm_control_keywords` (e.g., `"permanently delete"`, `"empty recycle bin"`, `"format disk"`, `"confirm payment"`, `"永久删除"`, `"清空回收站"`) are intercepted in both `PreToolUse` Hook and `PolicyEngine`, returning `safety_decision: "require_confirmation"` with an amber `confirm` overlay (`"⚠ 待确认操作"`).
 - **Host Protection**: `protect_host_app` is enabled by default so the agent cannot click permission prompts inside `Antigravity.exe` / `antigravity` itself.
 - **Confirmation Tier**: Cross-platform terminals and IDEs (Windows `pwsh.exe`/`cmd.exe`/`code.exe`, macOS `terminal`/`iterm2`/`code`, etc.) trigger Antigravity's native `ask` confirmation rather than hard-blocking, or can be tuned via `auto_approve_confirm_tier: true`.
@@ -275,16 +275,16 @@ Persisted at `%PLUGIN_DATA%\policy.json` (or `%USERPROFILE%\.agyuse\policy.json`
   "failsafe_corner": true,
   "human_yield_enabled": true,
   "human_keyboard_yield_enabled": true,
-  "human_yield_threshold_px": 32,
+  "human_yield_threshold_px": 150,
   "human_yield_grace_ms": 280,
+  "human_yield_confirm_ms": 120,
   "failsafe_esc_mode": "double_lock",
   "esc_double_tap_ms": 450,
   "ocr_fallback": "auto",
   "hot_cache_enabled": true,
   "hot_cache_max_age_sec": 2.0,
   "ui_settle_enabled": true,
-  "ui_settle_max_ms": 320,
-  "pip_preview": true
+  "ui_settle_max_ms": 320
 }
 ```
 

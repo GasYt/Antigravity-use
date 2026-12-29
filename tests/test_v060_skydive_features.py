@@ -83,8 +83,9 @@ def _node(
 def test_v060_policy_config_defaults_and_persistence(tmp_path: Path) -> None:
     clear_policy_cache()
     assert DEFAULT_POLICY["human_yield_enabled"] is True
-    assert DEFAULT_POLICY["human_yield_threshold_px"] == 32
+    assert DEFAULT_POLICY["human_yield_threshold_px"] == 150
     assert DEFAULT_POLICY["human_yield_grace_ms"] == 280
+    assert DEFAULT_POLICY["human_yield_confirm_ms"] == 120
     assert DEFAULT_POLICY["failsafe_esc_mode"] == "double_lock"
     assert DEFAULT_POLICY["esc_double_tap_ms"] == 450
 
@@ -116,6 +117,7 @@ def test_human_yield_grace_period_and_soft_yield_no_lockfile(
             human_yield_enabled=True,
             human_yield_threshold_px=32,
             human_yield_grace_ms=120,
+            human_yield_confirm_ms=0,
         ),
         path=cfg_path,
     )

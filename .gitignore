@@ -5,6 +5,7 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.pytest_tmp*/
 *.jsonl
 failsafe.lock
 .DS_Store

@@ -4,7 +4,7 @@
 
 1. **Failsafe 硬急停、软中断与柔性让权（Layer 1）**
    - 默认热键：`esc`（支持 `failsafe_esc_mode`: `"double_lock"` 默认 450ms 内双击硬锁 / 单击软中断暂停当前批次；或 `"single_lock"` 单击硬锁），可选 `ctrl+alt+esc` 或 `none`（程序自身注入 `VK_ESCAPE` 期间自动屏蔽防误触）。
-   - 人机共驾柔性让权：`human_yield_enabled: true`（阈值 `32px`，宽限期 `280ms`），检测到用户物理移动鼠标时立即优雅中止并返还控制权（`status: "yielded_to_user"`），绝不写入 `failsafe.lock` 死锁文件。
+   - 人机共驾柔性让权：`human_yield_enabled: true`（阈值 `150px`，宽限期 `280ms`，持续确认 `120ms` 防误触），检测到用户主动持续移动鼠标时立即优雅中止并返还控制权（`status: "yielded_to_user"`），绝不写入 `failsafe.lock` 死锁文件。
    - 屏幕热区：虚拟桌面外角 `4x4` 物理像素区域（需鼠标先离开热区后再次移入触发）。
    - 硬锁定触发后立即写入 `failsafe.lock`、释放按键并收起 HUD、圈注层与虚拟小鼠标，阻断一切写入操作；需人工确认后调用 `computer_policy(op="reset_failsafe")` 解锁。
 
@@ -18,7 +18,7 @@
 
 3. **完整策略管理命令（`computer_policy` 全部 16 个 `op`）**
    - 查询当前策略、围栏、窗口与审计控制台状态：`computer_policy(op="get")`
-   - 释放 HUD、PiP 画中画与虚拟小鼠标（免确认）：`computer_policy(op="release_hud")`
+   - 释放 HUD 与虚拟小鼠标（免确认）：`computer_policy(op="release_hud")`
    - 锁定会话级 `@App` 靶向围栏（免确认收紧边界）：`computer_policy(op="pin_target", target_hwnd=12345, process_name="notepad.exe", target_title="Note")`
    - 解除会话级 `@App` 靶向围栏（`force_ask` 强确认）：`computer_policy(op="unpin_target")`
    - 添加白名单应用：`computer_policy(op="allow_process", process_name="wechat.exe")`
@@ -28,8 +28,7 @@
    - 自动放行需确认应用层：`computer_policy(op="set_auto_approve_confirm_tier", enabled=true)`
    - 开关虚拟小鼠标视觉反馈：`computer_policy(op="set_visual_indicator", enabled=true)`
    - 开关桌面极光氛围光 HUD：`computer_policy(op="set_ambient_hud", enabled=true)`
-   - 开关后台工作台 PiP 画中画预览：`computer_policy(op="set_pip_preview", enabled=true)`
-   - 开关后台降级自动聚焦：`computer_policy(op="set_auto_focus_target", enabled=true)`
+      - 开关后台降级自动聚焦：`computer_policy(op="set_auto_focus_target", enabled=true)`
    - 配置敏感标题关键词：`computer_policy(op="set_confirm_title_keywords", keywords=["支付", "checkout", "2fa"])`
    - 配置 Failsafe 急停热键：`computer_policy(op="set_failsafe_hotkey", failsafe_hotkey="ctrl+alt+esc")`
    - 解除 Failsafe 急停锁：`computer_policy(op="reset_failsafe", reason="用户确认恢复")`

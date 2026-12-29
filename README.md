@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="112" height="112" alt="AGYUse Logo" />
   <h1>Antigravity-use (AGYUse)</h1>
   <p><strong>原生 Google Antigravity Windows &amp; macOS 双平台桌面 Computer Use 插件</strong></p>
-  <p>增量 UIA 差分（多轮省 94%+ 上下文）· 原生离线 OCR 兜底 · WinEvent 热缓存 · 后台 PiP 工作台 · @App 靶向围栏 · MCP App 控制台</p>
+  <p>增量 UIA 差分（多轮省 94%+ 上下文）· 原生离线 OCR 兜底 · WinEvent 热缓存 · @App 靶向围栏 · MCP App 控制台</p>
 
   <p>
     <a href="https://github.com/GasYt/Antigravity-use/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GasYt/Antigravity-use/ci.yml?branch=main&style=flat-square&logo=github" alt="CI" /></a>
@@ -60,7 +60,7 @@
 | 能力维度 | 传统截图型 GUI 工具 | AGYUse |
 | :--- | :--- | :--- |
 | **桌面感知与上下文** | 每次全屏高分截图 + 冗余 JSON，上下文迅速撑爆 | **紧凑 UIA / `AXUIElement` DSL（含 Chromium/Electron `WM_GETOBJECT` 唤醒与 macOS 菜单穿透）+ 增量差分（多轮省 94%+）+ WinEvent / macOS 窗口栈热缓存 + 热管道离线 OCR（WinRT ~12.5ms / Vision）+ 按需 `crop_box`** |
-| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow`（含 GPU 坏帧自动回退 `PW_DEFAULT`/`mss`）/ macOS `ScreenCaptureKit` & `Quartz CGWindow` 后台抓屏 + 无焦点操控 + 右下角 PiP 画中画实时预览浮窗** |
+| **后台/遮挡窗口** | 切回聊天窗就报前台漂移，操作频繁中断 | **Windows `PrintWindow`（含 GPU 坏帧自动回退 `PW_DEFAULT`/`mss`）/ macOS `ScreenCaptureKit` & `Quartz CGWindow` 后台抓屏 + 无焦点操控** |
 | **桌面 + 移动端投屏** | 仅支持基础鼠标点击，输入需 3–4 轮往返 | **对标超越 OpenAI Skydive / Codex / Google Computer Use**：原子 `type_text_at`、`long_press`、`swipe`、`go_back`/`go_forward`、**三档物理节奏引擎 `speed_profile`（`deliberate`/`balanced`/`fast`）**、**本地动态语义选择器** + **步骤级预期断言熔断（`expect_window_title`/`expect_node_name`）** |
 | **高 DPI 与中文输入** | 150%+ 缩放或 Retina 屏点击偏位，输入法漏字串码 | Windows `PER_MONITOR_AWARE_V2` / macOS **Retina `norm_1000`** 坐标系；**UIA `ValuePattern` / `AXUIElement` → `KEYEVENTF_UNICODE` / `CGEvent` → 双平台非文本保护剪贴板无损恢复** |
 | **视觉反馈与人机共驾** | 无状态感知或抢鼠标直接报错锁死 | **极光柔雾 HUD + 屏幕极光圈注（`aurora`/`step`/`confirm`/`laser_ring`）+ 虚拟小鼠标**（macOS 独立无 Dock GUI Helper + Retina 2x）；**键鼠双模态物理柔性让权**（鼠标偏离或前台打字均平滑 `yielded_to_user`，后台免打扰）+ **单/双击 `Esc` 分级控制** + `safety_decision` |
@@ -122,7 +122,7 @@ flowchart LR
 3. **高 DPI 与 Retina `norm_1000` 统一坐标系**：
    - Windows 进程级启用 `PER_MONITOR_AWARE_V2`，macOS 原生适配 **Retina `norm_1000`** 逻辑/物理像素映射，无论单屏 100% 还是双屏异构 150%/200% 缩放，对外统一使用 `[0..1000]` 归一化坐标；支持 `crop_box` 局部高清原图裁剪，小图标与密集表格也能精准定位。
 4. **macOS 原生后端与 GUI Helper 技术栈**：
-   - 优先使用 `ScreenCaptureKit`（`SCScreenshotManager`）与 `Quartz CGWindow` 枚举窗口并后台捕获，`AXUIElement` 遍历可访问性控件树（支持 `AXMenu`/`AXPopover`/`AXSheet` 菜单穿透与 `_MacOSWindowStateDriver` 窗口栈热缓存）并执行无焦点语义操作，结合 `CGEvent` 注入高精度键鼠与 Unicode 文本事件；HUD/圈注/PiP 由独立无 Dock 图标常驻 GUI Helper（`macos_hud_helper.py`）以 Retina 2x 高清渲染。
+   - 优先使用 `ScreenCaptureKit`（`SCScreenshotManager`）与 `Quartz CGWindow` 枚举窗口并后台捕获，`AXUIElement` 遍历可访问性控件树（支持 `AXMenu`/`AXPopover`/`AXSheet` 菜单穿透与 `_MacOSWindowStateDriver` 窗口栈热缓存）并执行无焦点语义操作，结合 `CGEvent` 注入高精度键鼠与 Unicode 文本事件；HUD/圈注由独立无 Dock 图标常驻 GUI Helper（`macos_hud_helper.py`）以 Retina 2x 高清渲染。
 
 </details>
 
@@ -197,7 +197,7 @@ chmod +x install.sh && ./install.sh
 | **`computer_act`** | 单步受控交互：原子输入（`type_text_at`）、`long_press`/`swipe`/`scroll`/`go_back`/`go_forward`、屏幕极光圈注（`annotate`/`clear_annotations`）、动态选择器、三档调速与预期断言 | `observation_id`, `action`, `ref_id`/`(x, y)`/`match_name`, `speed_profile`, `expect_window_title`, `expect_node_name`, `annotate_style`, `background_mode`, `safety_acknowledgement` |
 | **`computer_batch`** | 顺序执行最多 12 步动作，支持本地动态语义选择器（`match_name`/`match_role`/`wait_appear_ms` + OCR 兜底）、步骤级预期断言熔断、三档节奏调速、键鼠双模态柔性让权与末步增量差分观测 | `observation_id`, `steps[]`（含 `speed_profile`, `expect_window_title`, `expect_node_name`）, `observe_after`, `background_mode`, `safety_acknowledgement` |
 | **`computer_windows`** | 纯只读枚举显示器物理参数（分辨率、DPI 缩放、刷新率）与可见顶层窗口 | `include_minimized`, `process_filter` |
-| **`computer_policy`** | 16 项策略、`@App` 靶向围栏、性能遥测（`telemetry`）与侧边栏控制台（`ui://agyuse/console.html`）：白名单、宿主保护、确认模式/关键词、三档调速配置（可选 `speed_profile`/`control_keywords`）、HUD/虚拟小鼠标/PiP 预览、自动聚焦与 Failsafe 解锁 | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
+| **`computer_policy`** | 15 项策略、`@App` 靶向围栏、性能遥测（`telemetry`）与侧边栏控制台（`ui://agyuse/console.html`）：白名单、宿主保护、确认模式/关键词、三档调速配置（可选 `speed_profile`/`control_keywords`）、HUD/虚拟小鼠标、自动聚焦与 Failsafe 解锁 | `op`, `process_name`, `target_hwnd`, `target_title`, `enabled`, `confirm_mode`, `keywords`, `speed_profile`, `control_keywords`, `failsafe_hotkey`, `reason` |
 
 <details>
 <summary>点击展开 <code>computer_act</code> 全部 21 种动作与 <code>computer_policy</code> 16 项操作清单</summary>
@@ -211,7 +211,7 @@ chmod +x install.sh && ./install.sh
 - **`computer_policy` 支持的操作（`op`）**：
   - **查询、围栏与白名单**：`get`、`pin_target`、`unpin_target`、`allow_process`、`remove_process`
   - **安全门控**：`set_confirm_mode`（`balanced` / `strict`）、`set_protect_host_app`、`set_auto_approve_confirm_tier`、`set_confirm_title_keywords`
-  - **视觉与交互体验**：`set_visual_indicator`、`set_ambient_hud`、`set_pip_preview`、`set_auto_focus_target`、`release_hud`
+  - **视觉与交互体验**：`set_visual_indicator`、`set_ambient_hud`、`set_auto_focus_target`、`release_hud`
   - **急停管理**：`set_failsafe_hotkey`、`reset_failsafe`
 
 </details>
@@ -235,7 +235,7 @@ flowchart TD
 ```
 
 ### 核心安全机制
-- **键鼠双模态柔性让权（Soft Yield）与单/双击 `Esc` 分级控制**：前台操控窗口期内，若用户主动移动物理鼠标偏离目标（默认阈值 `32px`、宽限期 `280ms`）或敲击非 `Esc` 物理键盘打字/导航键接管（`human_keyboard_yield_enabled: true`，严格检测 `0x8000` 上升沿并屏蔽 Agent 自注入按键），AGYUse 立即优雅让出控制权（`status: "yielded_to_user"`，绝不写死锁文件；后台无焦点并发模式免受前台打字干扰）；默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次，**`450ms` 内双击 `Esc`** 或移入虚拟桌面外角 4px 热区方才触发全局 `failsafe.lock` 硬锁定（也支持配置为 `"single_lock"`）。
+- **键鼠双模态柔性让权（Soft Yield）与单/双击 `Esc` 分级控制**：前台操控窗口期内，若用户主动移动物理鼠标偏离目标（默认阈值 `150px`、宽限期 `280ms`、持续确认 `120ms` 防误触）或敲击非 `Esc` 物理键盘打字/导航键接管（`human_keyboard_yield_enabled: true`，严格检测 `0x8000` 上升沿并屏蔽 Agent 自注入按键），AGYUse 立即优雅让出控制权（`status: "yielded_to_user"`，绝不写死锁文件；后台无焦点并发模式免受前台打字干扰）；默认 `failsafe_esc_mode: "double_lock"` 下，单击 `Esc` 触发轻量软中断暂停当前批次，**`450ms` 内双击 `Esc`** 或移入虚拟桌面外角 4px 热区方才触发全局 `failsafe.lock` 硬锁定（也支持配置为 `"single_lock"`）。
 - **高危控件语义检查点与自动琥珀圈注**：除窗口标题与受控热键外，点击/输入目标命中 `confirm_control_keywords`（如“永久删除”“清空回收站”“格式化磁盘”“确认支付”等不可逆控件）时同样在 `PreToolUse` Hook 与进程内双层拦截并返回 `safety_decision: "require_confirmation"`，自动在目标区域绘制 `confirm` 琥珀金警示框（`"⚠ 待确认操作"`）。
 - **宿主保护**：`protect_host_app` 默认开启，防止 Agent 操控 `Antigravity.exe` / `antigravity` 自己点击权限确认按钮；可按需手动关闭。
 - **需确认层**：双平台终端与 IDE（Windows `pwsh.exe`/`cmd.exe`/`code.exe`、macOS `terminal`/`iterm2`/`code` 等）写入时默认唤醒 Antigravity `ask` 确认（支持一次允许或“始终允许”），也可配置 `auto_approve_confirm_tier: true`。
@@ -275,16 +275,16 @@ flowchart TD
   "failsafe_corner": true,
   "human_yield_enabled": true,
   "human_keyboard_yield_enabled": true,
-  "human_yield_threshold_px": 32,
+  "human_yield_threshold_px": 150,
   "human_yield_grace_ms": 280,
+  "human_yield_confirm_ms": 120,
   "failsafe_esc_mode": "double_lock",
   "esc_double_tap_ms": 450,
   "ocr_fallback": "auto",
   "hot_cache_enabled": true,
   "hot_cache_max_age_sec": 2.0,
   "ui_settle_enabled": true,
-  "ui_settle_max_ms": 320,
-  "pip_preview": true
+  "ui_settle_max_ms": 320
 }
 ```
 

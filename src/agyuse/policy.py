@@ -445,8 +445,11 @@ def list_top_windows(
             return True
         if not info.title and info.rect.width <= 0:
             return True
-        if flt and flt not in info.process:
-            return True
+        if flt:
+            flt_stem = flt.removesuffix(".exe")
+            proc_stem = info.process.removesuffix(".exe")
+            if flt not in info.process and not (flt_stem and flt_stem in proc_stem):
+                return True
         results.append(info)
         return True
 

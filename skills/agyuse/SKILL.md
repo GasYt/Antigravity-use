@@ -44,9 +44,16 @@ description: >-
 
 ---
 
-## 3. 安全策略与中断处理速查（免查子文档）
+## 3. 应用启动与 IDE 协同规范
+
+- **启动桌面应用防假死**：桌面有快捷方式时优先 `computer_observe(target="screen")` + `double_click` 原生启动；若用 Shell 启动 Windows GUI 程序，须用 `explorer.exe "路径"` 并确认 `computer_windows` 出现真实 `hwnd`，严禁凭 `Start-Process` 返回 `exit 0` 假定已打开。
+- **GUI + 文件混合协同**：遇“在 IDE/编辑器编写并运行代码”任务，长代码一律先用 `write_file`/`edit_file` 写盘，再用 `computer_batch` 刷新（`F5`）与运行，禁止往 IDE 粘贴长代码。
+
+---
+
+## 4. 安全策略与中断处理速查（免查子文档）
 
 - **Failsafe 硬锁恢复**：见 `failsafe.tripped == true` 时先告知用户触发原因并请求解锁确认；用户同意后调 `computer_policy(op="reset_failsafe", reason="用户确认恢复")`（可与后续观测同回合并行）。
 - **柔性让权与软中断**：返回 `status="yielded_to_user"`（用户移动鼠标/敲键盘接管）或 `soft_interrupted`（单击 `Esc`）时未写死锁文件，礼貌询问用户是否继续即可。
 - **高危确认与硬阻断**：返回 `safety_decision="require_confirmation"` 时屏幕已亮起琥珀金框，向用户说明具体操作并获批后再带 `safety_acknowledgement=true` 重试；遇 `safety_decision="blocked"` / UAC / 锁屏 / 密码支付框立即停止。
-- **扩展参考**：`@App` 会话靶向围栏（`pin_target` / `unpin_target`）、PiP 画中画预览及完整 16 项策略参数详见 [security-policy.md](./references/security-policy.md)。
+- **扩展参考**：`@App` 会话靶向围栏（`pin_target` / `unpin_target`）及完整 15 项策略参数详见 [security-policy.md](./references/security-policy.md)。

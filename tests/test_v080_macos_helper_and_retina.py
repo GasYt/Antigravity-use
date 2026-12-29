@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import subprocess
@@ -28,7 +27,6 @@ from agyuse.macos_overlay import (
     _pil_image_to_nsimage,
     _should_use_macos_helper,
 )
-from agyuse.pip_overlay import MacOSPiPOverlay
 
 
 def _build_retina_fake_appkit_env() -> tuple[Any, Any, list[Any]]:
@@ -235,37 +233,6 @@ def test_all_four_macos_overlays_render_2x_retina_textures_on_1x_logical_windows
     assert a_img.pixel_size == (int(round(alw * 2)), int(round(alh * 2)))
     ann.close()
 
-    # 4. MacOSPiPOverlay：1x 逻辑卡片窗口 (312x204) + 2x 高清像素纹理 (624x408)
-    created_windows.clear()
-    pip = MacOSPiPOverlay(
-        idle_timeout_sec=0.0,
-        card_width=312,
-        card_height=204,
-        margin=18,
-        corner="bottom_right",
-        _backend=backend,
-    )
-    pip.update_preview(
-        0,
-        process_name="Safari",
-        action_status="点击 [500,400]",
-        last_point_norm=(500.0, 400.0),
-        frame=Image.new("RGB", (320, 200), (52, 168, 83)),
-    )
-    assert len(created_windows) == 1
-    pwin = created_windows[0]
-    assert (pwin.rect.origin.x, pwin.rect.origin.y, pwin.rect.size.width, pwin.rect.size.height) == (
-        1440.0 - 18.0 - 312.0,
-        40.0 + 18.0,
-        312.0,
-        204.0,
-    )
-    p_img = pwin.content_view.image
-    assert p_img.logical_size == (312.0, 204.0)
-    assert p_img.pixel_size == (624, 408)
-    assert pwin.content_view.image_scaling == 3
-    pip.close()
-
 
 @pytest.mark.unit
 def test_should_use_macos_helper_decision_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,19 +376,6 @@ def test_helper_client_lazy_spawn_broken_pipe_retry_and_overlay_routing(
     ann.clear()
     ann.close()
 
-    pip = MacOSPiPOverlay(idle_timeout_sec=0.0, corner="top_left")
-    pip.update_preview(
-        0,
-        process_name="Terminal",
-        action_status="输入命令",
-        last_point_norm=(250.0, 750.0),
-        frame=Image.new("RGB", (64, 48), (12, 180, 240)),
-    )
-    pip.suspend_for_capture(force=True)
-    pip.resume_after_capture()
-    pip.hide()
-    pip.close()
-
     cmds = [p["cmd"] for p in sent_payloads]
     assert cmds == [
         "hud_show",
@@ -434,20 +388,7 @@ def test_helper_client_lazy_spawn_broken_pipe_retry_and_overlay_routing(
         "ann_show",
         "ann_clear",
         "ann_close",
-        "pip_update",
-        "pip_suspend",
-        "pip_resume",
-        "pip_hide",
-        "pip_close",
     ]
-    pip_payload = next(p for p in sent_payloads if p["cmd"] == "pip_update")
-    assert pip_payload["corner"] == "top_left"
-    assert isinstance(pip_payload["frame_b64"], str)
-    # Helper 路由下主进程侧冗余 _frame 应已释放
-    assert pip._frame is None
-    decoded_raw = base64.b64decode(pip_payload["frame_b64"])
-    with Image.open(io.BytesIO(decoded_raw)) as dec_img:
-        assert dec_img.size == (64, 48)
 
     client.shutdown()
     assert spawned_procs[1].stdin.lines[-1] == {"cmd": "shutdown"}
@@ -455,8 +396,8 @@ def test_helper_client_lazy_spawn_broken_pipe_retry_and_overlay_routing(
 
 
 @pytest.mark.unit
-def test_helper_runtime_all_18_commands_and_eof_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证 macos_hud_helper 全 18 条指令调度、RunLoop 泵送与 stdin EOF 零孤儿自动退出。"""
+def test_helper_runtime_all_commands_and_eof_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 macos_hud_helper 全量指令调度、RunLoop 泵送与 stdin EOF 零孤儿自动退出。"""
     calls: list[tuple[str, Any]] = []
 
     class _SpyOverlay:
@@ -471,11 +412,6 @@ def test_helper_runtime_all_18_commands_and_eof_exit(monkeypatch: pytest.MonkeyP
 
         def move_to(self, *args: Any, **kwargs: Any) -> None:
             calls.append((f"{self.prefix}_move", args, kwargs))
-
-        def update_preview(self, *args: Any, **kwargs: Any) -> None:
-            frame = kwargs.get("frame")
-            px = frame.getpixel((0, 0)) if frame is not None else None
-            calls.append((f"{self.prefix}_update", kwargs.get("process_name"), px))
 
         def hide(self) -> None:
             calls.append((f"{self.prefix}_hide",))
@@ -496,12 +432,7 @@ def test_helper_runtime_all_18_commands_and_eof_exit(monkeypatch: pytest.MonkeyP
         hud=_SpyOverlay("hud"),
         cursor=_SpyOverlay("cursor"),
         ann=_SpyOverlay("ann"),
-        pip=_SpyOverlay("pip"),
     )
-
-    buf = io.BytesIO()
-    Image.new("RGB", (20, 16), (255, 128, 0)).save(buf, format="PNG")
-    frame_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
     commands = [
         {"cmd": "hud_show", "status_text": "运行中", "target_rect": [0, 0, 1440, 900]},
@@ -517,17 +448,6 @@ def test_helper_runtime_all_18_commands_and_eof_exit(monkeypatch: pytest.MonkeyP
         {"cmd": "ann_suspend"},
         {"cmd": "ann_resume"},
         {"cmd": "ann_clear"},
-        {
-            "cmd": "pip_update",
-            "process_name": "Finder",
-            "action_status": "观察中",
-            "last_point_norm": [500, 500],
-            "frame_b64": frame_b64,
-            "work_rect": [0, 25, 1440, 860],
-        },
-        {"cmd": "pip_suspend", "force": True},
-        {"cmd": "pip_resume"},
-        {"cmd": "pip_hide"},
     ]
 
     # 使用手动可控的流模拟父进程分批写指令后突然崩溃关闭管道（EOF，无 shutdown 指令）
@@ -614,34 +534,24 @@ def test_helper_runtime_all_18_commands_and_eof_exit(monkeypatch: pytest.MonkeyP
         "ann_suspend",
         "ann_resume",
         "ann_clear",
-        "pip_update",
-        "pip_suspend",
-        "pip_resume",
-        "pip_hide",
         "hud_close",
         "cursor_close",
         "ann_close",
-        "pip_close",
     ):
         assert expected_op in seen_ops
-
-    pip_call = next(c for c in calls if c[0] == "pip_update")
-    assert pip_call[1] == "Finder"
-    assert pip_call[2] == (255, 128, 0, 255)
 
     # 显式 shutdown 指令应返回 False 通知主循环终止
     assert rt.handle_command({"cmd": "shutdown"}) is False
 
 
 @pytest.mark.unit
-def test_helper_idle_poll_backoff_wakeup_and_pip_frame_close(
+def test_helper_idle_poll_backoff_wakeup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证 Helper 空闲降频(0.15s)、活跃响应(0.04s)、stdin 唤醒事件跳过与 pip 解码图像关闭。"""
+    """验证 Helper 空闲降频(0.15s)、活跃响应(0.04s)与 stdin 唤醒事件跳过。"""
     recorded_waits: list[float] = []
     sent_events: list[Any] = []
     posted_events: list[tuple[Any, bool]] = []
-    closed_flags: list[bool] = []
     is_visible_state = {"visible": False}
     cmd_event = threading.Event()
     phase_gate = threading.Event()
@@ -753,28 +663,3 @@ def test_helper_idle_poll_backoff_wakeup_and_pip_frame_close(
     assert all(at_start is True for _, at_start in posted_events)
     # 唤醒哑事件不得被误送入 sendEvent_
     assert sent_events == []
-
-    # 验证 pip_update 解码生成的临时 Pillow Image 在 finally 中关闭
-    class _TrackImage:
-        def __init__(self) -> None:
-            self.closed = False
-
-        def close(self) -> None:
-            self.closed = True
-            closed_flags.append(True)
-
-    tracked = _TrackImage()
-    monkeypatch.setattr(macos_hud_helper, "_decode_png_b64", lambda _b64: tracked)
-
-    class _FakePiP:
-        def update_preview(self, *_args: Any, **_kwargs: Any) -> None:
-            raise RuntimeError("simulated render failure")
-
-        def close(self) -> None:
-            pass
-
-    rt_pip = HelperRuntime(pip=_FakePiP())
-    with pytest.raises(RuntimeError, match="simulated render failure"):
-        rt_pip.handle_command({"cmd": "pip_update", "frame_b64": "dummy"})
-    assert tracked.closed is True
-    assert closed_flags == [True]

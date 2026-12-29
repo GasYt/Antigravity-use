@@ -29,6 +29,7 @@ from agyuse.dpi import (
     rect_to_norm,
 )
 from agyuse.failsafe import FailsafeMonitor
+from agyuse.frame_history import FrameHistoryStore
 from agyuse.hot_state import HotObservationCache
 from agyuse.ocr import (
     is_native_ocr_available,
@@ -67,14 +68,12 @@ def _suspend_overlays_if_needed(
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
-    pip_overlay: Any = None,
 ):
-    """在 mss 截屏前检查 HUD/小鼠标/圈注层/PiP 浮窗是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
+    """在 mss 截屏前检查 HUD/小鼠标/圈注层是否启用截屏排除；未排除时临时挂起并在截屏后恢复。"""
     suspended_hud = False
     suspended_cursor_obj = False
     suspended_cursor_global = False
     suspended_ann = False
-    suspended_pip = False
 
     if hud is not None:
         try:
@@ -117,25 +116,9 @@ def _suspend_overlays_if_needed(
         except Exception:
             pass
 
-    if pip_overlay is not None:
-        try:
-            if (
-                hasattr(pip_overlay, "is_capture_excluded")
-                and not pip_overlay.is_capture_excluded()
-            ):
-                pip_overlay.suspend_for_capture()
-                suspended_pip = True
-        except Exception:
-            pass
-
     try:
         yield
     finally:
-        if suspended_pip and pip_overlay is not None:
-            try:
-                pip_overlay.resume_after_capture()
-            except Exception:
-                pass
         if suspended_ann and annotation_overlay is not None:
             try:
                 annotation_overlay.resume_after_capture()
@@ -176,10 +159,17 @@ class ObservationSnapshot:
     target_title: str = ""
     obs_signature: str = ""
     nodes: dict[str, UiaNode] = field(default_factory=dict)
+    reference_image: Image.Image | None = field(default=None, repr=False, compare=False)
 
     def is_expired(self, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else now
         return t > self.expires_at
+
+
+def _is_screen_level_target(target: str) -> bool:
+    """判断目标是否为屏幕级观测目标（screen / virtual_screen / monitor:*）。"""
+    t = (target or "").strip().lower()
+    return t in ("screen", "virtual_screen") or t.startswith("monitor:")
 
 
 class ObservationStore:
@@ -216,6 +206,13 @@ class ObservationStore:
                     continue
                 remaining_ttl = max(0.0, s.expires_at - mono_now)
                 payload[s.observation_id] = {
+                    "target": s.target,
+                    "target_rect": [
+                        s.target_rect.left,
+                        s.target_rect.top,
+                        s.target_rect.right,
+                        s.target_rect.bottom,
+                    ],
                     "target_hwnd": s.target_hwnd,
                     "target_pid": s.target_pid,
                     "target_process": s.target_process,
@@ -245,9 +242,10 @@ class ObservationStore:
         ttl_sec: float | None = None,
         target_win: WindowInfo | None = None,
         obs_signature: str = "",
+        reference_image: Image.Image | None = None,
     ) -> ObservationSnapshot:
         now = time.monotonic()
-        bound_win = target_win or fg
+        bound_win = target_win if (target_win is not None or _is_screen_level_target(target)) else fg
         with self._lock:
             self._seq += 1
             seq = self._seq
@@ -267,6 +265,7 @@ class ObservationStore:
                 target_title=bound_win.title if bound_win else "",
                 obs_signature=obs_signature,
                 nodes={n.ref_id: n for n in nodes},
+                reference_image=reference_image,
             )
             self._items[obs_id] = snap
             while len(self._items) > self._max_entries:
@@ -633,9 +632,17 @@ def _finalize_jpeg_image(
     quality: int,
     norm_crop: list[float] | None,
     nodes_remapped: bool = False,
+    captured_image_out: list[Image.Image] | None = None,
 ) -> tuple[bytes, list[int]]:
-    """统一后处理管线：先 resize -> 密码区黑框遮罩 -> 再画清晰 UIA 标注 -> 单次 JPEG 编码。"""
+    """统一后处理管线：先提取独立参考帧 -> resize -> 密码区黑框遮罩 -> 再画清晰 UIA 标注 -> 单次 JPEG 编码。"""
     try:
+        mask_crop = None if nodes_remapped else norm_crop
+        if captured_image_out is not None:
+            ref_img = img.copy()
+            if nodes and any(n.is_password for n in nodes):
+                ref_img = _mask_password_regions(ref_img, nodes, crop_box=mask_crop)
+            captured_image_out.append(ref_img)
+
         w, h = img.size
         if max_dim > 0 and max(w, h) > max_dim:
             scale = max_dim / float(max(w, h))
@@ -645,7 +652,6 @@ def _finalize_jpeg_image(
             img = resized
 
         if nodes:
-            mask_crop = None if nodes_remapped else norm_crop
             img = _mask_password_regions(img, nodes, crop_box=mask_crop)
             if annotate_uia and (norm_crop is None or nodes_remapped):
                 img = _annotate_image(img, nodes)
@@ -668,7 +674,6 @@ def _capture_pil_for_ocr(
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
-    pip_overlay: Any = None,
 ) -> Image.Image | None:
     """抓取用于原生离线 OCR 兜底的目标区域 RGB PIL 图像（后台窗口失败时绝不误拍前台遮挡窗口）。"""
     enable_dpi_awareness()
@@ -715,7 +720,6 @@ def _capture_pil_for_ocr(
             hud=hud,
             cursor_overlay=cursor_overlay,
             annotation_overlay=annotation_overlay,
-            pip_overlay=pip_overlay,
         ):
             with mss.MSS() as sct:
                 shot = sct.grab(
@@ -742,9 +746,9 @@ def _capture_jpeg(
     hud: Any = None,
     cursor_overlay: Any = None,
     annotation_overlay: Any = None,
-    pip_overlay: Any = None,
     is_target_foreground: bool = True,
     nodes_remapped: bool = False,
+    captured_image_out: list[Image.Image] | None = None,
 ) -> tuple[bytes | None, list[int] | None]:
     """抓取目标画面：指定 hwnd 时优先窗口专属抓图（后台窗口失败时绝不误拍前台遮挡窗口），支持密码遮罩与重映射标注。"""
     enable_dpi_awareness()
@@ -768,6 +772,7 @@ def _capture_jpeg(
                         quality=quality,
                         norm_crop=norm_crop,
                         nodes_remapped=nodes_remapped,
+                        captured_image_out=captured_image_out,
                     )
             except Exception:
                 pass
@@ -800,6 +805,7 @@ def _capture_jpeg(
                             quality=quality,
                             norm_crop=norm_crop,
                             nodes_remapped=nodes_remapped,
+                            captured_image_out=captured_image_out,
                         )
                     return pw_bytes, pw_size
             except Exception:
@@ -820,6 +826,7 @@ def _capture_jpeg(
                         quality=quality,
                         norm_crop=norm_crop,
                         nodes_remapped=nodes_remapped,
+                        captured_image_out=captured_image_out,
                     )
             except Exception:
                 pass
@@ -835,7 +842,6 @@ def _capture_jpeg(
         hud=hud,
         cursor_overlay=cursor_overlay,
         annotation_overlay=annotation_overlay,
-        pip_overlay=pip_overlay,
     ):
         with mss.MSS() as sct:
             shot = sct.grab(
@@ -856,7 +862,11 @@ def _capture_jpeg(
         quality=quality,
         norm_crop=norm_crop,
         nodes_remapped=nodes_remapped,
+        captured_image_out=captured_image_out,
     )
+
+
+_DEFAULT_CAPTURE_JPEG = _capture_jpeg
 
 
 class Observer:
@@ -870,7 +880,7 @@ class Observer:
         cursor_overlay: Any = None,
         annotation_overlay: Any = None,
         hot_cache: HotObservationCache | None = None,
-        pip_overlay: Any = None,
+        frame_history: FrameHistoryStore | None = None,
     ) -> None:
         self._store = store
         self._failsafe = failsafe
@@ -878,12 +888,22 @@ class Observer:
         self._cursor_overlay = cursor_overlay
         self._annotation_overlay = annotation_overlay
         self._hot_cache = hot_cache if hot_cache is not None else HotObservationCache()
-        self._pip_overlay = pip_overlay
+        self.frame_history: FrameHistoryStore = (
+            frame_history if frame_history is not None else FrameHistoryStore()
+        )
         # O4：线程安全观测延迟遥测统计
         self._telemetry_lock = threading.Lock()
         self._observe_count: int = 0
         self._total_observe_ms: float = 0.0
         self._last_observe_ms: float = 0.0
+
+    def list_frame_history(self, limit: int = 8) -> list[dict[str, Any]]:
+        """返回纯内存历史页面库中最近归档的屏幕页面元数据列表。"""
+        return self.frame_history.list_earlier_pages(limit=limit)
+
+    def get_frame_history_jpeg(self, page_id: int) -> bytes | None:
+        """按 page_id 获取纯内存历史页面库中的 JPEG 字节流。"""
+        return self.frame_history.get_page_jpeg(page_id)
 
     def _record_observe_latency(self, elapsed_ms: float) -> None:
         """记录单次观测耗时（毫秒）。"""
@@ -943,7 +963,8 @@ class Observer:
                 err_payload["hot_cache_hit"] = False
             return err_payload, None
         fg = get_foreground_window_info()
-        bound_win = target_win or fg
+        is_screen_target = _is_screen_level_target(target)
+        bound_win = target_win if (target_win is not None or is_screen_target) else fg
         bound_hwnd = bound_win.hwnd if bound_win else 0
         is_target_foreground = (target_hwnd is None) or (fg is not None and fg.hwnd == target_hwnd)
 
@@ -967,11 +988,33 @@ class Observer:
         uia_truncated = False
         hot_cache_hit = False
         ocr_img: Image.Image | None = None
+        captured_ref_image: Image.Image | None = None
         capture_warning: str | None = None
         snapshot_rect = target_rect
         try:
             if include_uia:
                 uia_hwnd = target_hwnd if target_hwnd is not None else (fg.hwnd if fg else None)
+                if target_hwnd is None and is_screen_target and sys.platform == "win32":
+                    host_procs = {
+                        str(p).strip().lower() for p in cfg.host_processes if str(p).strip()
+                    }
+                    fg_proc = (fg.process or "").strip().lower() if fg else ""
+                    fg_is_host = bool(fg_proc and fg_proc in host_procs)
+                    no_intersection = fg is not None and (
+                        fg.rect.right <= target_rect.left
+                        or fg.rect.left >= target_rect.right
+                        or fg.rect.bottom <= target_rect.top
+                        or fg.rect.top >= target_rect.bottom
+                    )
+                    if fg_is_host or no_intersection:
+                        try:
+                            import ctypes
+
+                            shell_hwnd = int(ctypes.windll.user32.GetShellWindow() or 0)
+                            if shell_hwnd:
+                                uia_hwnd = shell_hwnd
+                        except Exception:
+                            pass
                 cache_key = f"{target}|{uia_hwnd or 0}|{max_nodes}|{effective_ocr}"
                 cached: tuple[list[UiaNode], bool] | None = None
 
@@ -1029,7 +1072,6 @@ class Observer:
                             hud=self._hud,
                             cursor_overlay=self._cursor_overlay,
                             annotation_overlay=self._annotation_overlay,
-                            pip_overlay=self._pip_overlay,
                         )
                         if ocr_img is not None:
                             try:
@@ -1067,6 +1109,7 @@ class Observer:
             jpeg_bytes: bytes | None = None
             image_size: list[int] | None = None
             if need_shot:
+                captured_images: list[Image.Image] = []
                 if (
                     ocr_img is not None
                     and capture_window_printwindow is _DEFAULT_CAPTURE_WINDOW_PRINTWINDOW
@@ -1083,25 +1126,59 @@ class Observer:
                         quality=72,
                         norm_crop=norm_crop,
                         nodes_remapped=nodes_remapped,
+                        captured_image_out=captured_images,
                     )
                 else:
-                    jpeg_bytes, image_size = _capture_jpeg(
-                        rect=target_rect,
-                        max_dim=image_max_dim,
-                        nodes=nodes,
-                        annotate_uia=annotate_uia,
-                        quality=72,
-                        target_hwnd=target_hwnd,
-                        crop_box=norm_crop,
-                        hud=self._hud,
-                        cursor_overlay=self._cursor_overlay,
-                        annotation_overlay=self._annotation_overlay,
-                        pip_overlay=self._pip_overlay,
-                        is_target_foreground=is_target_foreground,
-                        nodes_remapped=nodes_remapped,
-                    )
+                    capture_kwargs: dict[str, Any] = {
+                        "rect": target_rect,
+                        "max_dim": image_max_dim,
+                        "nodes": nodes,
+                        "annotate_uia": annotate_uia,
+                        "quality": 72,
+                        "target_hwnd": target_hwnd,
+                        "crop_box": norm_crop,
+                        "hud": self._hud,
+                        "cursor_overlay": self._cursor_overlay,
+                        "annotation_overlay": self._annotation_overlay,
+                        "is_target_foreground": is_target_foreground,
+                        "nodes_remapped": nodes_remapped,
+                    }
+                    if _capture_jpeg is _DEFAULT_CAPTURE_JPEG:
+                        capture_kwargs["captured_image_out"] = captured_images
+                    jpeg_bytes, image_size = _capture_jpeg(**capture_kwargs)
+
+                if captured_images:
+                    captured_ref_image = captured_images[0]
+                elif jpeg_bytes is not None:
+                    try:
+                        with Image.open(io.BytesIO(jpeg_bytes)) as decoded_img:
+                            captured_ref_image = decoded_img.convert("RGB")
+                    except Exception:
+                        pass
+
                 if jpeg_bytes is None and target_hwnd is not None and not is_target_foreground:
                     capture_warning = "background_window_capture_unavailable"
+            elif ocr_img is not None:
+                try:
+                    if norm_crop is not None:
+                        w, h = ocr_img.size
+                        if w > 0 and h > 0:
+                            cx1 = max(0, min(w - 1, int(round((norm_crop[0] / 1000.0) * w))))
+                            cy1 = max(0, min(h - 1, int(round((norm_crop[1] / 1000.0) * h))))
+                            cx2 = max(cx1 + 1, min(w, int(round((norm_crop[2] / 1000.0) * w))))
+                            cy2 = max(cy1 + 1, min(h, int(round((norm_crop[3] / 1000.0) * h))))
+                            captured_ref_image = ocr_img.crop((cx1, cy1, cx2, cy2))
+                        else:
+                            captured_ref_image = ocr_img.copy()
+                    else:
+                        captured_ref_image = ocr_img.copy()
+                    if nodes and any(n.is_password for n in nodes):
+                        mask_crop = None if nodes_remapped else norm_crop
+                        captured_ref_image = _mask_password_regions(
+                            captured_ref_image, nodes, crop_box=mask_crop
+                        )
+                except Exception:
+                    captured_ref_image = None
         finally:
             if ocr_img is not None:
                 try:
@@ -1116,7 +1193,23 @@ class Observer:
             nodes=nodes,
             target_win=target_win,
             obs_signature=obs_signature,
+            reference_image=captured_ref_image,
         )
+
+        if captured_ref_image is not None and bool(getattr(cfg, "frame_history_enabled", True)):
+            try:
+                record_title = (
+                    (bound_win.title if bound_win and bound_win.title else "")
+                    or (fg.title if fg and fg.title else "")
+                    or target
+                )
+                self.frame_history.record(
+                    captured_ref_image,
+                    title=record_title,
+                    target=target,
+                )
+            except Exception:
+                pass
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self._record_observe_latency(elapsed_ms)

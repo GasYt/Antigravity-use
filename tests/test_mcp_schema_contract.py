@@ -51,12 +51,12 @@ def test_mcp_tool_schemas_enforce_constraints() -> None:
     assert "norm_1000" in (observe_props["crop_box"].get("description") or "")
 
     policy_props = by_name["computer_policy"].input_schema["properties"]
-    assert len(policy_props["op"]["enum"]) == 16
+    assert len(policy_props["op"]["enum"]) == 15
     assert "release_hud" in policy_props["op"]["enum"]
     assert "reset_failsafe" in policy_props["op"]["enum"]
     assert "pin_target" in policy_props["op"]["enum"]
     assert "unpin_target" in policy_props["op"]["enum"]
-    assert "set_pip_preview" in policy_props["op"]["enum"]
+    assert "set_pip_preview" not in policy_props["op"]["enum"]
 
     # Entrypoint 启动会以空对象 {} 调用 computer_policy，所有参数必须均为可选
     assert by_name["computer_policy"].input_schema.get("required", []) == []
